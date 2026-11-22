@@ -25,7 +25,8 @@ def normalize(params):
     if not isinstance(params.get("prompt"), str) or not 0 < len(params["prompt"].strip()) <= 5000:
         raise ValueError("invalid_prompt")
     allowed = {"model", "prompt", "aspect_ratio", "action", "budget_limit", "reference_images",
-               "reference_artifact_ids", "source_artifact_id", "resolution", "quality", "background", "upscale"}
+               "reference_artifact_ids", "source_artifact_id", "resolution", "quality", "background", "upscale",
+               "channel_account_id"}
     if not params.get("size"):
         params = {k: v for k, v in params.items() if k != "size"}
     if any(key not in allowed and val is not None for key,val in params.items()):
@@ -49,6 +50,11 @@ def normalize(params):
         if not isinstance(up, str) or up.lower() not in UPSCALES:
             raise ValueError("unsupported_upscale")
         result["upscale"] = up.lower()
+    if params.get("channel_account_id") is not None:
+        acct_id = params["channel_account_id"]
+        if not isinstance(acct_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", acct_id):
+            raise ValueError("invalid_channel_account_id")
+        result["channel_account_id"] = acct_id
     if params.get("budget_limit") is not None:
         try:
             budget = Decimal(str(params["budget_limit"]))
@@ -120,6 +126,8 @@ class FlowChannel(ImageChannel):
                 payload = dict(idempotency_key=job.task_id,model=job.params["model"],capability="image",parameters=args)
                 if "budget_limit" in job.params:
                     payload["budget_limit"] = job.params["budget_limit"]
+                if job.params.get("channel_account_id"):
+                    payload["channel_account_id"] = job.params["channel_account_id"]
                 if not tasks.flow_intent(job.task_id):
                     return
                 response = self.client.post(self.endpoint+"/v1/calls",headers=headers,json=payload)
