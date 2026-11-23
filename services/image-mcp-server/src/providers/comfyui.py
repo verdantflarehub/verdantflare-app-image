@@ -445,7 +445,7 @@ class ComfyUIWorkflowProvider:
                     "organization_id": org_id,
                     "mount_channel": "image",
                 },
-                timeout=10.0,
+                timeout=3.0,
             )
             if resp.status_code != 200:
                 return []

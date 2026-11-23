@@ -147,6 +147,10 @@ class TaskQueueManager:
         self._queue: asyncio.Queue[TaskJob] = asyncio.Queue()
         self._worker_tasks: list[asyncio.Task] = []
         self._running = False
+        self._caps_lock = threading.Lock()
+        self._caps_cache: dict[str, Any] | None = None
+        self._caps_until: float = 0.0
+        self._caps_refreshing: bool = False
 
     async def start(self) -> None:
         if self._running:
@@ -300,7 +304,7 @@ class TaskQueueManager:
         if not origin or origin != channel.endpoint:
             raise ValueError('channel_discovery_unavailable')
 
-    def capabilities(self):
+    def _build_capabilities(self, *, probe_remote: bool = True):
         grok = self.grok_provider.capability()
         if self.grok_channel is not None:
             grok.update(enabled=True, configured=True, adapter_version='grok-channel-v1')
@@ -314,6 +318,45 @@ class TaskQueueManager:
                 "model_catalog": [dict(item) for item in GEMINI_MODEL_CATALOG],
             },
             grok]
+
+        remote_google = None
+        comfyui_cap = None
+        if probe_remote:
+            from concurrent.futures import ThreadPoolExecutor
+            need_google = self.google_channel is not None and callable(getattr(self.google_channel, 'capabilities', None))
+            if need_google:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_google = pool.submit(self.google_channel.capabilities)
+                    fut_comfy = pool.submit(self.comfyui_provider.capability)
+                    try:
+                        remote_google = fut_google.result()
+                    except Exception:
+                        remote_google = None
+                    try:
+                        comfyui_cap = fut_comfy.result()
+                    except Exception:
+                        comfyui_cap = None
+            else:
+                try:
+                    comfyui_cap = self.comfyui_provider.capability()
+                except Exception:
+                    comfyui_cap = None
+        if comfyui_cap is None:
+            configured = self.comfyui_provider.is_configured() if hasattr(self.comfyui_provider, "is_configured") else False
+            comfyui_cap = {
+                "engine": "comfyui",
+                "channel": "local",
+                "channel_name": "本地",
+                "source_badge": "本地",
+                "model": "",
+                "enabled": False,
+                "configured": configured,
+                "supported_models": [],
+                "model_catalog": [],
+                "models": [],
+                "published_workflows": [],
+            }
+
         for engine in engines:
             name, channel = {
                 'codex': ('chatgpt', self.chatgpt_channel),
@@ -328,9 +371,9 @@ class TaskQueueManager:
                     budget_limit_required=True, budget_currency='USD',
                     budget_limit_kind='reservation_ceiling',
                     project_write_authorization_required=True)
-                if engine['engine'] == 'gemini' and callable(getattr(channel, 'capabilities', None)):
+                if engine['engine'] == 'gemini' and remote_google is not None:
                     try:
-                        remote = channel.capabilities()
+                        remote = remote_google
                         if (isinstance(remote, dict)
                                 and remote.get('schema_version') == 1
                                 and remote.get('channel_id') == 'google'
@@ -379,7 +422,7 @@ class TaskQueueManager:
                                 self.channel_directory.resolve("google-flow", "image") == self.flow_channel.endpoint)),
                             budget_currency="credits", project_write_authorization_required=True))
         engines.append(self.moss_provider.capability())
-        engines.append(self.comfyui_provider.capability())
+        engines.append(comfyui_cap)
         return {
             "default_engine": "codex",
             "engines": engines,
@@ -390,6 +433,46 @@ class TaskQueueManager:
                 "add_only": True,
             },
         }
+
+    def _refresh_capabilities_bg(self) -> None:
+        try:
+            fresh = self._build_capabilities(probe_remote=True)
+            with self._caps_lock:
+                self._caps_cache = fresh
+                self._caps_until = time.monotonic() + 30.0
+        except Exception:
+            with self._caps_lock:
+                self._caps_until = time.monotonic() + 10.0
+        finally:
+            with self._caps_lock:
+                self._caps_refreshing = False
+
+    def capabilities(self, *, allow_stale: bool = False):
+        if allow_stale:
+            now = time.monotonic()
+            should_refresh = False
+            with self._caps_lock:
+                cached = self._caps_cache
+                if cached is not None and now < self._caps_until:
+                    return cached
+                if not self._caps_refreshing:
+                    self._caps_refreshing = True
+                    should_refresh = True
+            if should_refresh:
+                threading.Thread(
+                    target=self._refresh_capabilities_bg,
+                    name="image-capabilities-refresh",
+                    daemon=True,
+                ).start()
+            if cached is not None:
+                return cached
+            return self._build_capabilities(probe_remote=False)
+
+        fresh = self._build_capabilities(probe_remote=True)
+        with self._caps_lock:
+            self._caps_cache = fresh
+            self._caps_until = time.monotonic() + 30.0
+        return fresh
 
     def _get_semaphore(self, engine: str) -> asyncio.Semaphore:
         eng = engine.lower()

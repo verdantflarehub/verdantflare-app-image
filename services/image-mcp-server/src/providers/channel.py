@@ -29,14 +29,14 @@ class ImageChannel:
         self.token = token
         self.client = client
 
-    def _request(self, method, path, organization, payload=None):
+    def _request(self, method, path, organization, payload=None, *, timeout: float = 320):
         if not organization or any(c in organization for c in '\r\n'):
             raise ValueError('verified_organization_required')
         try:
             with self.client.stream(method, self.endpoint + path, headers={
                 'Authorization': 'Bearer ' + self.token,
                 'X-Organization-ID': organization, 'X-Caller-ID': 'image-mcp',
-            }, json=payload, timeout=320, follow_redirects=False) as response:
+            }, json=payload, timeout=timeout, follow_redirects=False) as response:
                 # Do not trust arbitrary HTTP failures as proof of non-acceptance.
                 if response.status_code != 200:
                     raise ChannelUnavailable('channel_response_unavailable')
@@ -83,7 +83,7 @@ class ImageChannel:
         return self._request('POST', '/v1/calls/cleanup-unknown', organization, payload)
 
     def capabilities(self, organization='system-capabilities'):
-        value = self._request('GET', '/v1/capabilities', organization)
+        value = self._request('GET', '/v1/capabilities', organization, timeout=3.0)
         if (value.get('schema_version') != 1
                 or not isinstance(value.get('channel_id'), str)
                 or not isinstance(value.get('capabilities'), list)):

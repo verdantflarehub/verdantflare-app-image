@@ -411,19 +411,34 @@ def check_auth(request: Request) -> bool:
 
 
 async def dashboard_page(request: Request) -> Response:
+    if STATIC_HTML_PATH.exists():
+        st = STATIC_HTML_PATH.stat()
+        etag = f'"img-dash-{st.st_mtime_ns}-{st.st_size}"'
+        headers = {
+            "Cache-Control": "private, no-cache",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        content = await asyncio.to_thread(STATIC_HTML_PATH.read_text, encoding="utf-8")
+        return HTMLResponse(content, headers=headers)
     headers = {
         "Cache-Control": "no-cache, no-store, must-revalidate",
         "Pragma": "no-cache",
         "Expires": "0",
         "X-Content-Type-Options": "nosniff",
     }
-    if STATIC_HTML_PATH.exists():
-        content = STATIC_HTML_PATH.read_text(encoding="utf-8")
-        return HTMLResponse(content, headers=headers)
     return HTMLResponse(DASHBOARD_HTML, headers=headers)
 
 
-def _enrich_task_dict(record: Any, artifacts_store: ArtifactStore, ratings_store: Any) -> dict[str, Any]:
+def _enrich_task_dict(
+    record: Any,
+    artifacts_store: ArtifactStore,
+    ratings_store: Any,
+    *,
+    ratings_bulk: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
     value = record.to_dict()
     sort_cursor = getattr(record, "sort_cursor", None)
     if sort_cursor:
@@ -460,14 +475,26 @@ def _enrich_task_dict(record: Any, artifacts_store: ArtifactStore, ratings_store
         except (OSError, ValueError, KeyError, ArtifactNotFound):
             pass
     if ratings_store is not None:
-        value.update(
-            ratings_store.ui_fields(
-                record.artifact_id,
-                task_id=record.task_id,
-                can_write=True,
+        if ratings_bulk is not None:
+            by_version, by_task = ratings_bulk
+            matched = (by_version.get(record.artifact_id) if record.artifact_id else None) or by_task.get(record.task_id)
+            value.update(ratings_store.format_ui_fields(matched, can_write=True))
+        else:
+            value.update(
+                ratings_store.ui_fields(
+                    record.artifact_id,
+                    task_id=record.task_id,
+                    can_write=True,
+                )
             )
-        )
     return value
+
+
+def _get_list_capabilities(queue_manager: Any) -> Any:
+    try:
+        return queue_manager.capabilities(allow_stale=True)
+    except TypeError:
+        return queue_manager.capabilities()
 
 
 async def api_list_tasks(request: Request) -> Response:
@@ -503,43 +530,57 @@ async def api_list_tasks(request: Request) -> Response:
     except ValueError:
         return JSONResponse({"error": "invalid_query"}, status_code=400)
 
-    if parsed_cursor is not None:
-        records, total = tasks_store.list_tasks(
-            project_id=project_id,
-            q=q,
-            engine=engine,
-            status=status,
-            limit=limit + 1,
-            offset=0,
-            include_nsfw=include_nsfw,
-            before_cursor=parsed_cursor,
-        )
-        has_more = len(records) > limit
-        records = records[:limit]
-    else:
-        records, total = tasks_store.list_tasks(
-            project_id=project_id,
-            q=q,
-            engine=engine,
-            status=status,
-            limit=limit,
-            offset=offset,
-            include_nsfw=include_nsfw,
-        )
-        has_more = (offset + len(records)) < total
-
     artifacts_store = request.app.state.artifacts
-    values = [_enrich_task_dict(record, artifacts_store, ratings_store) for record in records]
-    next_cursor = values[-1].get("sort_cursor") if (has_more and values) else None
-    return JSONResponse({
-        "tasks": values,
-        "capabilities": request.app.state.queue_manager.capabilities(),
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-        "has_more": has_more,
-        "next_cursor": next_cursor,
-    })
+    queue_manager = request.app.state.queue_manager
+
+    def _query_and_build() -> dict[str, Any]:
+        if parsed_cursor is not None:
+            records, total = tasks_store.list_tasks(
+                project_id=project_id,
+                q=q,
+                engine=engine,
+                status=status,
+                limit=limit + 1,
+                offset=0,
+                include_nsfw=include_nsfw,
+                before_cursor=parsed_cursor,
+            )
+            has_more = len(records) > limit
+            records = records[:limit]
+        else:
+            records, total = tasks_store.list_tasks(
+                project_id=project_id,
+                q=q,
+                engine=engine,
+                status=status,
+                limit=limit,
+                offset=offset,
+                include_nsfw=include_nsfw,
+            )
+            has_more = (offset + len(records)) < total
+
+        ratings_bulk = (
+            ratings_store.load_all_ratings()
+            if ratings_store is not None and hasattr(ratings_store, "load_all_ratings")
+            else None
+        )
+        values = [
+            _enrich_task_dict(record, artifacts_store, ratings_store, ratings_bulk=ratings_bulk)
+            for record in records
+        ]
+        next_cursor = values[-1].get("sort_cursor") if (has_more and values) else None
+        return {
+            "tasks": values,
+            "capabilities": _get_list_capabilities(queue_manager),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+            "next_cursor": next_cursor,
+        }
+
+    payload = await asyncio.to_thread(_query_and_build)
+    return JSONResponse(payload)
 
 
 async def api_get_task(request: Request) -> Response:
