@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hmac
 import importlib.metadata
 import json
 import os
 import re
+import time
 import tomllib
 import httpx
 from collections.abc import Mapping
@@ -232,6 +234,22 @@ IMAGE_TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "image.wait",
+        "description": "Long-poll until an image task reaches a terminal state (or needs_attention) and return merged status and result.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "Task ID"},
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Maximum seconds to wait before returning current status (0-120, default 90).",
+                    "default": 90,
+                },
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
         "name": "image.result",
         "description": "Retrieve final generated image artifact and download path for a completed task.",
         "inputSchema": {
@@ -251,6 +269,7 @@ for tool in IMAGE_TOOLS_SCHEMA:
         tool['inputSchema']['properties'].update({
             'channel_account_id': {'type': 'string', 'description': 'Channel account for the selected engine; omitted uses explicit default'},
             'budget_limit': {'type': 'string', 'description': 'Google Flow integer credit ceiling. Other hosted channels use USD.'},
+            'wait_seconds': {'type': 'number', 'description': 'Optional seconds (0-120) to wait for task completion before returning; 0 returns immediately.'},
         })
 
 IMAGE_TOOLS_SCHEMA.append(
@@ -510,6 +529,7 @@ async def image_generate(
     cref: str | None = None,
     cw: int | None = None,
     upscale_index: int | None = None,
+    wait_seconds: float | None = None,
 ) -> types.CallToolResult:
     """根据文本提示词生成图像。
 
@@ -632,6 +652,9 @@ async def image_generate(
             params=params,
         )
 
+    if wait_seconds is not None and float(wait_seconds) > 0:
+        return _result(await _wait_for_task(task.task_id, timeout_seconds=float(wait_seconds)))
+
     return _result(
         {
             "task_id": task.task_id,
@@ -688,6 +711,7 @@ async def image_create(
     cref: str | None = None,
     cw: int | None = None,
     upscale_index: int | None = None,
+    wait_seconds: float | None = None,
 ) -> types.CallToolResult:
     """根据 prompt 创建异步图像任务。描述目标材质、焦点和保留项；质感约束按需选用，不自动追加。
 
@@ -744,6 +768,7 @@ async def image_create(
         cref=cref,
         cw=cw,
         upscale_index=upscale_index,
+        wait_seconds=wait_seconds,
     )
 
 
@@ -768,6 +793,7 @@ async def image_edit(
     denoise: float | None = None,
     workflow_params: dict[str, Any] | None = None,
     upscale: str | None = None,
+    wait_seconds: float | None = None,
 ) -> types.CallToolResult:
     """基于既有参考底图执行多模态指令编辑、骨相锁定换装或多图融合合成。
 
@@ -838,6 +864,9 @@ async def image_edit(
             params=params,
         )
 
+    if wait_seconds is not None and float(wait_seconds) > 0:
+        return _result(await _wait_for_task(task.task_id, timeout_seconds=float(wait_seconds)))
+
     return _result(
         {
             "task_id": task.task_id,
@@ -863,6 +892,7 @@ async def image_inpaint(
     denoise: float | None = None,
     workflow_params: dict[str, Any] | None = None,
     upscale: str | None = None,
+    wait_seconds: float | None = None,
 ) -> types.CallToolResult:
     """按实际引擎能力执行遮罩局部重绘，支持可选参考图。
 
@@ -916,6 +946,9 @@ async def image_inpaint(
             action="inpaint",
             params=params,
         )
+
+    if wait_seconds is not None and float(wait_seconds) > 0:
+        return _result(await _wait_for_task(task.task_id, timeout_seconds=float(wait_seconds)))
 
     return _result(
         {
@@ -1062,34 +1095,109 @@ def _authorize_task_operation(task, *, require_write: bool) -> None:
             raise ValueError("project_access_denied")
 
 
+IMAGE_WAIT_DEFAULT_TIMEOUT_SECONDS = 90.0
+IMAGE_WAIT_MAX_TIMEOUT_SECONDS = 120.0
+_TERMINAL_TASK_STATUSES = {"completed", "failed", "canceled"}
+_ATTENTION_TASK_PHASES = {"submission_unknown", "collect_retry", "canceling"}
+
+
+def _build_status_payload(task, *, include_result: bool = False) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "task_id": task.task_id,
+        "status": task.status,
+        "created_at": task.created_at,
+        "updated_at": task.updated_at,
+        "duration_seconds": task.duration_seconds,
+        "artifact_id": task.artifact_id,
+        "error": task.error,
+        "phase": task.phase,
+        "needs_attention": task.phase in _ATTENTION_TASK_PHASES,
+    }
+    if include_result and task.status == "completed" and task.artifact_id:
+        artifact = artifacts.get(task.artifact_id, task.project_id)
+        payload["result"] = {
+            "task_id": task.task_id,
+            "artifact_id": artifact.artifact_id,
+            "project_id": artifact.project_id,
+            "filename": artifact.filename,
+            "sha256": artifact.sha256,
+            "size_bytes": artifact.size_bytes,
+            "metadata": artifact.metadata,
+            "duration_seconds": task.duration_seconds,
+            "download_path": artifacts.download_path(artifact.artifact_id),
+        }
+    return payload
+
+
+def _refresh_attention_task(task):
+    if task.status == "running" and task.phase in _ATTENTION_TASK_PHASES:
+        try:
+            if task.engine == "comfyui":
+                queue_manager.poll_comfyui_task(task.task_id)
+            else:
+                queue_manager._recover_channel_unknown(task)
+            return tasks.get(task.task_id)
+        except Exception:
+            pass
+    return task
+
+
+async def _wait_for_task(
+    task_id: str,
+    timeout_seconds: float | None = None,
+) -> dict[str, Any]:
+    raw_timeout = IMAGE_WAIT_DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    clamped = max(0.0, min(raw_timeout, IMAGE_WAIT_MAX_TIMEOUT_SECONDS))
+
+    task = tasks.get(task_id)
+    _authorize_task_operation(task, require_write=False)
+    if _is_task_nsfw(task.task_id, task.artifact_id):
+        raise TaskNotFound(f"NOT_FOUND: {task_id}")
+
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    tasks.subscribe(task_id, loop, event)
+    deadline = time.monotonic() + clamped
+    try:
+        while True:
+            event.clear()
+            task = _refresh_attention_task(tasks.get(task_id))
+            if _is_task_nsfw(task.task_id, task.artifact_id):
+                raise TaskNotFound(f"NOT_FOUND: {task_id}")
+            if task.status in _TERMINAL_TASK_STATUSES or task.phase in _ATTENTION_TASK_PHASES:
+                payload = _build_status_payload(task, include_result=True)
+                payload["timed_out"] = False
+                return payload
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                payload = _build_status_payload(task, include_result=True)
+                payload["timed_out"] = True
+                return payload
+            try:
+                await asyncio.wait_for(event.wait(), timeout=min(remaining, 5.0))
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        tasks.unsubscribe(task_id, event)
+
+
 @mcp.tool(name="image.status")
 def image_status(task_id: str) -> types.CallToolResult:
     task = tasks.get(task_id)
     _authorize_task_operation(task, require_write=False)
     if _is_task_nsfw(task.task_id, task.artifact_id):
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
-    if task.status == "running" and task.phase in {"submission_unknown", "collect_retry", "canceling"}:
-        try:
-            if task.engine == "comfyui":
-                queue_manager.poll_comfyui_task(task.task_id)
-            else:
-                queue_manager._recover_channel_unknown(task)
-            task = tasks.get(task_id)
-        except Exception:
-            pass
-    return _result(
-        {
-            "task_id": task.task_id,
-            "status": task.status,
-            "created_at": task.created_at,
-            "updated_at": task.updated_at,
-            "duration_seconds": task.duration_seconds,
-            "artifact_id": task.artifact_id,
-            "error": task.error,
-            "phase": task.phase,
-            "needs_attention": task.phase in {"submission_unknown", "collect_retry", "canceling"},
-        }
-    )
+    task = _refresh_attention_task(task)
+    return _result(_build_status_payload(task, include_result=False))
+
+
+@mcp.tool(name="image.wait")
+async def image_wait(
+    task_id: str,
+    timeout_seconds: float = IMAGE_WAIT_DEFAULT_TIMEOUT_SECONDS,
+) -> types.CallToolResult:
+    """长轮询等待图像任务进入终态（或未决态），完成后直接返回合并的 status 与 result。"""
+    return _result(await _wait_for_task(task_id, timeout_seconds=timeout_seconds))
 
 
 @mcp.tool(name="image.cancel")

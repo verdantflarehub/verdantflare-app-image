@@ -159,6 +159,32 @@ def _init_lock_for(db_path: Path) -> threading.RLock:
 class TaskStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._waiters_lock = threading.Lock()
+        self._waiters: dict[str, list[tuple[Any, Any]]] = {}
+
+    def subscribe(self, task_id: str, loop: Any, event: Any) -> None:
+        with self._waiters_lock:
+            self._waiters.setdefault(task_id, []).append((loop, event))
+
+    def unsubscribe(self, task_id: str, event: Any) -> None:
+        with self._waiters_lock:
+            waiters = self._waiters.get(task_id)
+            if not waiters:
+                return
+            remaining = [(lp, ev) for lp, ev in waiters if ev is not event]
+            if remaining:
+                self._waiters[task_id] = remaining
+            else:
+                self._waiters.pop(task_id, None)
+
+    def notify_task_updated(self, task_id: str) -> None:
+        with self._waiters_lock:
+            waiters = list(self._waiters.get(task_id, ()))
+        for loop, event in waiters:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
 
     @classmethod
     def from_environment(cls) -> TaskStore:
@@ -392,7 +418,7 @@ class TaskStore:
             )
             conn.commit()
 
-
+        self.notify_task_updated(task_id)
         return self.get(task_id)
 
     def list_tasks(
