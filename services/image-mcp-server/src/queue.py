@@ -126,6 +126,7 @@ class TaskQueueManager:
         self.chatgpt_channel = chatgpt_channel
         self.grok_channel = grok_channel
         self.apimart_channel = apimart_channel
+        self.apimart_sem = asyncio.Semaphore(max(1, int(os.getenv("APIMART_IMAGE_MAX_CONCURRENCY", "4"))))
         self.google_authorize = google_authorize
         self.channel_directory = channel_directory
         self.google_lock = threading.Lock()
@@ -216,7 +217,7 @@ class TaskQueueManager:
         await self._queue.put(job)
 
     def prepare(self, engine, project_id, params):
-        if engine not in {"codex", "gemini", "grok", "moss-image", "comfyui", "google-flow"}:
+        if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow"}:
             raise ValueError("unsupported_engine")
         params = dict(params)
         # Internal route/authority cannot be supplied in generation parameters.
@@ -557,6 +558,8 @@ class TaskQueueManager:
             return self.flow_sem
         if eng == "grok":
             return self.grok_sem
+        if eng == "apimart":
+            return self.apimart_sem
         if eng == "moss-image":
             return self.moss_sem
         if eng == "comfyui":

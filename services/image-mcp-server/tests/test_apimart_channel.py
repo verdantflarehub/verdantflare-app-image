@@ -35,6 +35,30 @@ class ApimartProviderTests(unittest.TestCase):
             normalize_apimart_params({"action": "generate", "model": "mj-v9", "prompt": "test"})
         self.assertEqual(str(ctx2.exception), "capability_not_supported")
 
+    def test_queue_prepare_and_semaphore_accept_apimart(self):
+        from src.queue import TaskQueueManager
+
+        class _DummyChannel:
+            def capabilities(self):
+                return {"channel_id": "apimart", "models": []}
+
+        q = TaskQueueManager(
+            tasks=None,
+            artifacts=None,
+            codex_provider=None,
+            gemini_provider=None,
+            apimart_channel=_DummyChannel(),
+            google_authorize=lambda pid, _: {"organization_id": "org-1", "project_id": pid},
+        )
+        prepared = q.prepare(
+            "apimart",
+            "01a11a52-f152-77fa-ab74-ef21cfefbece",
+            {"action": "generate", "prompt": "heroic sword", "model": "midjourney-v8.2", "budget_limit": "1.00"},
+        )
+        self.assertEqual(prepared["channel_runtime"], "apimart-channel-v1")
+        self.assertEqual(prepared["model"], "midjourney-v8.2")
+        self.assertIs(q._get_semaphore("apimart"), q.apimart_sem)
+
 
 if __name__ == "__main__":
     unittest.main()
