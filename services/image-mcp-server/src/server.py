@@ -69,6 +69,9 @@ grok_channel = ImageChannel(grok_url, os.environ.get('IMAGE_GROK_CHANNEL_TOKEN',
 chatgpt_url = os.environ.get('IMAGE_CHATGPT_CHANNEL_URL', '')
 chatgpt_channel = ImageChannel(chatgpt_url, os.environ.get('IMAGE_CHATGPT_CHANNEL_TOKEN', ''),
                                channel_client) if chatgpt_url else None
+apimart_url = os.environ.get('IMAGE_APIMART_CHANNEL_URL', '')
+apimart_channel = ImageChannel(apimart_url, os.environ.get('IMAGE_APIMART_CHANNEL_TOKEN', ''),
+                               channel_client) if apimart_url else None
 flow_url = os.environ.get("IMAGE_GOOGLE_FLOW_CHANNEL_URL", "")
 flow_channel = FlowChannel(flow_url, os.environ.get("IMAGE_GOOGLE_FLOW_CHANNEL_TOKEN", ""),
                            create_authority_client(timeout=120.0)) if flow_url else None
@@ -82,6 +85,7 @@ queue_manager = TaskQueueManager(
     flow_channel=flow_channel,
     grok_channel=grok_channel,
     chatgpt_channel=chatgpt_channel,
+    apimart_channel=apimart_channel,
     channel_directory=channel_discovery.directory if channel_discovery else None,
     google_authorize=lambda project_id, authority=None, *, require_write=True: authorize(
         authority_client, project_id, authority, require_write=require_write
@@ -98,7 +102,7 @@ IMAGE_TOOLS_SCHEMA = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Target scene, materials, focal detail and constraints. For natural photographic rendering, describe detail at the intended scale; preserve required texture and style. Avoid unrelated grain, repeated microtexture or sharpening halos only where unwanted. No automatic quality suffix is added."},
-                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "moss-image", "comfyui"], "default": "codex"},
+                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "moss-image", "comfyui"], "default": "codex"},
                 "model": {
                     "type": "string",
                     "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-3.1-flash-lite-image",
@@ -158,7 +162,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "mask_artifact_id": {"type": "string"},
                 "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"]},
                 "resolution": {"type": "string", "enum": ["1k", "2k", "4k"], "description": "Target resolution (1k/2k for Grok and MOSS-Image; 2k/4k for Codex)"},
-                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "moss-image", "comfyui"], "default": "codex"},
+                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "moss-image", "comfyui"], "default": "codex"},
                 "model": {"type": "string"},
                 "denoise": {"type": "number"},
                 "workflow_params": {"type": "object"},
@@ -343,7 +347,8 @@ registry = EtcdRegistry(domain="image", tools=IMAGE_TOOLS_SCHEMA, version=SERVIC
 def _channel_for_engine(engine: str):
     return {"google-flow": queue_manager.flow_channel, "gemini": queue_manager.google_channel,
             "grok": queue_manager.grok_channel,
-            "codex": queue_manager.chatgpt_channel}.get(engine.lower())
+            "codex": queue_manager.chatgpt_channel,
+            "apimart": queue_manager.apimart_channel}.get(engine.lower())
 
 
 def _result(value: dict[str, Any]) -> types.CallToolResult:

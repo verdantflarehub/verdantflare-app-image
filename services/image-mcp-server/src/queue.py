@@ -88,6 +88,13 @@ class _DynamicConcurrencyGate:
 
 
 from .providers import google_flow
+from .providers.apimart import (
+    APIMART_ASPECT_RATIOS,
+    APIMART_MODEL_CATALOG,
+    DEFAULT_APIMART_MODEL,
+    SUPPORTED_APIMART_MODELS,
+    normalize_apimart_params,
+)
 
 
 class TaskQueueManager:
@@ -101,6 +108,7 @@ class TaskQueueManager:
         google_authorize=None,
         grok_channel=None,
         chatgpt_channel=None,
+        apimart_channel=None,
         channel_directory=None,
         moss_provider: MossProvider | None = None,
         moss_gpu: GpuCoordinator | None = None,
@@ -117,6 +125,7 @@ class TaskQueueManager:
         self.google_channel = google_channel
         self.chatgpt_channel = chatgpt_channel
         self.grok_channel = grok_channel
+        self.apimart_channel = apimart_channel
         self.google_authorize = google_authorize
         self.channel_directory = channel_directory
         self.google_lock = threading.Lock()
@@ -252,6 +261,8 @@ class TaskQueueManager:
             )
         if engine == 'grok':
             params = self.grok_provider.normalize(params, project_id, self.artifacts, channel=self.grok_channel is not None)
+        if engine == 'apimart':
+            params = normalize_apimart_params(params)
         if engine == 'gemini':
             if params.get('action') == 'inpaint' or params.get('mask_artifact_id') is not None or params.get('mask') is not None:
                 raise ValueError('unsupported_parameter')
@@ -259,7 +270,7 @@ class TaskQueueManager:
                 raise ValueError('capability_not_supported')
             if params.get('model') in GEMINI_MODEL_ALIASES:
                 params['model'] = GEMINI_MODEL_ALIASES[params['model']]
-        channel = {'gemini': self.google_channel, 'grok': self.grok_channel, 'codex': self.chatgpt_channel}.get(engine)
+        channel = {'gemini': self.google_channel, 'grok': self.grok_channel, 'codex': self.chatgpt_channel, 'apimart': self.apimart_channel}.get(engine)
         if self.channel_directory is not None and channel is None:
             raise ValueError('channel_not_configured')
         if channel is not None:
@@ -287,10 +298,10 @@ class TaskQueueManager:
             except InvalidOperation:
                 raise ValueError('invalid_budget_limit') from None
             params['channel_authority'] = self.google_authorize(project_id, None)
-            params['channel_runtime'] = {'gemini': 'google-channel-v1', 'grok': 'grok-channel-v1', 'codex': 'chatgpt-channel-v1'}[engine]
+            params['channel_runtime'] = {'gemini': 'google-channel-v1', 'grok': 'grok-channel-v1', 'codex': 'chatgpt-channel-v1', 'apimart': 'apimart-channel-v1'}[engine]
         elif params.get('channel_account_id') is not None or params.get('budget_limit') is not None:
             raise ValueError('channel_parameters_not_supported')
-        if engine == "grok":
+        if engine in ("grok", "apimart"):
             return params
         params["quality"] = params.get("quality") or ("high" if params["action"] == "generate" else "auto")
         return params
@@ -298,7 +309,7 @@ class TaskQueueManager:
     def _check_channel_discovery(self, engine, action, channel):
         if self.channel_directory is None:
             return
-        name = {'gemini': 'google', 'codex': 'chatgpt', 'grok': 'grok', 'google-flow': 'google-flow'}[engine]
+        name = {'gemini': 'google', 'codex': 'chatgpt', 'grok': 'grok', 'google-flow': 'google-flow', 'apimart': 'apimart'}[engine]
         capability = 'image.generate' if action == 'generate' else 'image.edit'
         origin = self.channel_directory.resolve(name, "image" if engine == "google-flow" else capability)
         if not origin or origin != channel.endpoint:
@@ -317,7 +328,21 @@ class TaskQueueManager:
                 "supported_models": list(ADVERTISED_GEMINI_MODELS),
                 "model_catalog": [dict(item) for item in GEMINI_MODEL_CATALOG],
             },
-            grok]
+            grok,
+            {
+                "engine": "apimart",
+                "channel": "apimart",
+                "channel_name": "APIMart",
+                "model": DEFAULT_APIMART_MODEL,
+                "enabled": self.apimart_channel is not None,
+                "configured": self.apimart_channel is not None,
+                "modes": ["generate", "edit"],
+                "aspect_ratios": list(APIMART_ASPECT_RATIOS),
+                "max_reference_images": 4,
+                "inpaint": False,
+                "supported_models": list(SUPPORTED_APIMART_MODELS),
+                "model_catalog": [dict(item) for item in APIMART_MODEL_CATALOG],
+            }]
 
         remote_google = None
         comfyui_cap = None
@@ -362,6 +387,7 @@ class TaskQueueManager:
                 'codex': ('chatgpt', self.chatgpt_channel),
                 'gemini': ('google', self.google_channel),
                 'grok': ('grok', self.grok_channel),
+                'apimart': ('apimart', self.apimart_channel),
             }[engine['engine']]
             if self.channel_directory is not None and channel is None:
                 engine['enabled'] = False
@@ -505,7 +531,7 @@ class TaskQueueManager:
                 loop = asyncio.get_running_loop()
 
                 try:
-                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', google_flow.RUNTIME}:
+                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
                         await loop.run_in_executor(None, self._execute_channel, job)
                         continue
                     elif job.engine == "grok":
@@ -530,7 +556,7 @@ class TaskQueueManager:
                     print(f"[TaskQueue] 任务成功: {job.task_id} (action: {job.action}, engine: {job.engine}) 耗时: {duration}s", flush=True)
                 except Exception as exc:
                     duration = round(time.time() - start_time, 2)
-                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', google_flow.RUNTIME}:
+                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
                         record = self.tasks.get(job.task_id)
                         # This worker owns the claimed task. The submit fence is
                         # persisted before any POST, so a missing phase proves
@@ -648,6 +674,7 @@ class TaskQueueManager:
                 'google-channel-v1': ('google', self.google_channel),
                 'grok-channel-v1': ('grok', self.grok_channel),
                 'chatgpt-channel-v1': ('chatgpt', self.chatgpt_channel),
+                'apimart-channel-v1': ('apimart', self.apimart_channel),
             }.get(runtime, ('unknown', None))
             if channel is None or self.google_authorize is None:
                 raise ChannelUnavailable('channel_not_configured')
@@ -688,6 +715,15 @@ class TaskQueueManager:
                         payload['image'] = images[0]
                     else:
                         payload['aspect_ratio'] = job.params['aspect_ratio']
+                if runtime == 'apimart-channel-v1':
+                    effective_action = 'edit' if images else 'generate'
+                    payload = {
+                        'prompt': job.params['prompt'],
+                        'action': effective_action,
+                        'aspect_ratio': job.params.get('aspect_ratio') or '1:1',
+                        'speed': job.params.get('speed') or 'fast',
+                        'images': images,
+                    }
                 if is_chatgpt:
                     p = job.params
                     res_lower = (p.get('resolution') or '2k').lower()
@@ -711,7 +747,7 @@ class TaskQueueManager:
                 self._check_channel_discovery(job.engine, effective_action, channel)
                 self.tasks.update_status(job.task_id, 'running', phase='submitting')
                 result = channel.submit(organization, job.task_id, job.task_id,
-                    job.params.get('model') or (DEFAULT_IMAGE_MODEL if is_chatgpt else DEFAULT_GEMINI_MODEL),
+                    job.params.get('model') or (DEFAULT_IMAGE_MODEL if is_chatgpt else DEFAULT_APIMART_MODEL if runtime == 'apimart-channel-v1' else DEFAULT_GEMINI_MODEL),
                     payload,
                     job.params.get('channel_account_id'), job.params.get('budget_limit'))
             if is_chatgpt and isinstance(result, dict) and 'concurrent_limit' in result:
@@ -752,7 +788,7 @@ class TaskQueueManager:
             await asyncio.sleep(15)
             records, _ = self.tasks.list_tasks(status='running', limit=10000, include_nsfw=True)
             for record in records:
-                if record.request_params.get('channel_runtime') not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', google_flow.RUNTIME}:
+                if record.request_params.get('channel_runtime') not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
                     continue
                 try:
                     await asyncio.to_thread(self._execute_channel, TaskJob(record.task_id,
@@ -771,6 +807,7 @@ class TaskQueueManager:
             "google-channel-v1": ("google", self.google_channel),
             "grok-channel-v1": ("grok", self.grok_channel),
             "chatgpt-channel-v1": ("chatgpt", self.chatgpt_channel),
+            "apimart-channel-v1": ("apimart", self.apimart_channel),
         }.get(runtime, ("unknown", None))
         if channel is None:
             return
@@ -825,7 +862,7 @@ class TaskQueueManager:
             still_unknown: list[TaskRecord] = []
             for rec in unknown_records:
                 runtime = rec.request_params.get("channel_runtime")
-                if runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1", google_flow.RUNTIME}:
+                if runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1", "apimart-channel-v1", google_flow.RUNTIME}:
                     try:
                         self._recover_channel_unknown(rec)
                     except Exception:
@@ -871,7 +908,7 @@ class TaskQueueManager:
             by_channel_org: dict[tuple[str, str], list[str]] = {}
             for rec in still_unknown:
                 runtime = rec.request_params.get("channel_runtime")
-                if runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1"}:
+                if runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1", "apimart-channel-v1"}:
                     org = (rec.request_params.get("channel_authority") or {}).get("organization_id")
                     if org:
                         by_channel_org.setdefault((runtime, org), []).append(rec.task_id)
@@ -881,6 +918,7 @@ class TaskQueueManager:
                     "google-channel-v1": self.google_channel,
                     "grok-channel-v1": self.grok_channel,
                     "chatgpt-channel-v1": self.chatgpt_channel,
+                    "apimart-channel-v1": self.apimart_channel,
                 }.get(runtime)
                 if channel is not None and hasattr(channel, "cleanup_unknown"):
                     try:

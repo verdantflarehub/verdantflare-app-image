@@ -722,7 +722,8 @@ async def api_create_task(request: Request) -> Response:
         if "budget_limit" not in params and queue_mgr is not None:
             ch = {"gemini": queue_mgr.google_channel,
                   "grok": queue_mgr.grok_channel,
-                  "codex": queue_mgr.chatgpt_channel}.get(engine)
+                  "codex": queue_mgr.chatgpt_channel,
+                  "apimart": queue_mgr.apimart_channel}.get(engine)
             if ch is not None:
                 params["budget_limit"] = os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1")
         params = queue_mgr.prepare(engine, project_id, params)
@@ -1061,11 +1062,12 @@ async def api_delete_task(request: Request) -> Response:
         if rec.phase in ("submission_unknown", "collect_retry") or rec.error == "submission_unknown":
             runtime = rec.request_params.get("channel_runtime")
             org = (rec.request_params.get("channel_authority") or {}).get("organization_id")
-            if queue_mgr is not None and runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1"} and org:
+            if queue_mgr is not None and runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1", "apimart-channel-v1"} and org:
                 channel = {
                     "google-channel-v1": queue_mgr.google_channel,
                     "grok-channel-v1": queue_mgr.grok_channel,
                     "chatgpt-channel-v1": queue_mgr.chatgpt_channel,
+                    "apimart-channel-v1": queue_mgr.apimart_channel,
                 }.get(runtime)
                 if channel is not None and hasattr(channel, "cleanup_unknown"):
                     try:

@@ -38,7 +38,7 @@ class ChannelDiscoveryClient:
         if not endpoint and not scope:
             return None
         origins = {}
-        for name in ('google', 'chatgpt', 'grok', 'google-flow'):
+        for name in ('google', 'chatgpt', 'grok', 'google-flow', 'apimart'):
             variable = 'IMAGE_' + name.upper().replace('-', '_') + '_CHANNEL_URL'
             configured = os.getenv(variable, '').rstrip('/')
             if configured:
