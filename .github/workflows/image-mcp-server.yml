@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: image-mcp-server
-  VERSION: 0.2.76
+  VERSION: 0.2.77
 jobs:
   build:
     runs-on: ubuntu-latest

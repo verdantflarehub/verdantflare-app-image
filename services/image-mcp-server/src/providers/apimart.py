@@ -1,6 +1,8 @@
 """APIMart Midjourney v8.2 / Niji 8 metadata and parameter normalization."""
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 DEFAULT_APIMART_MODEL = "midjourney-v8.2"
 SUPPORTED_APIMART_MODELS = ("midjourney-v8.2", "midjourney-niji-8")
 APIMART_ASPECT_RATIOS = ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3")
@@ -47,4 +49,28 @@ def normalize_apimart_params(params: dict) -> dict:
         p["speed"] = speed.lower()
     else:
         p["speed"] = "fast"
+    for key, low, high in (("stylize", 0, 1000), ("chaos", 0, 100), ("seed", 0, 4294967295), ("cw", 0, 100), ("upscale_index", 1, 4)):
+        val = p.get(key)
+        if val is not None:
+            if isinstance(val, bool) or not isinstance(val, int) or val < low or val > high:
+                raise ValueError("unsupported_parameter")
+    for key in ("sref", "cref"):
+        val = p.get(key)
+        if val is not None and val != "":
+            if not isinstance(val, str):
+                raise ValueError("unsupported_parameter")
+            parsed = urlsplit(val.strip())
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise ValueError("unsupported_parameter")
+            p[key] = val.strip()
+    if p.get("upscale") is not None:
+        raw_up = p["upscale"]
+        if isinstance(raw_up, bool):
+            p["upscale"] = raw_up
+        elif isinstance(raw_up, str) and raw_up.strip().lower() in {"2k", "4k", "true", "1", "yes"}:
+            p["upscale"] = True
+        elif isinstance(raw_up, str) and raw_up.strip().lower() in {"", "false", "0", "no"}:
+            p["upscale"] = False
+        else:
+            raise ValueError("unsupported_parameter")
     return p

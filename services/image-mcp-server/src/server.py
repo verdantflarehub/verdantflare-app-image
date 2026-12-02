@@ -139,7 +139,15 @@ IMAGE_TOOLS_SCHEMA = [
                 "scheduler": {"type": "string", "description": "Scheduler name (default simple for moss-image)"},
                 "shift": {"type": "number", "description": "ModelSamplingFlux/AuraFlow shift (default 5.0 for moss-image)"},
                 "skip_single_layers": {"type": "string", "description": "SkipLayerGuidanceDiTSimple single_layers (default '22' for moss-image)"},
-                "seed": {"type": "integer", "description": "Random seed (moss-image / comfyui)"},
+                "seed": {"type": "integer", "description": "Random seed (moss-image / comfyui / apimart)"},
+                "speed": {"type": "string", "enum": ["fast", "relax", "turbo"], "description": "Midjourney speed tier (apimart)"},
+                "stylize": {"type": "integer", "description": "Midjourney --stylize [0, 1000] (apimart)"},
+                "chaos": {"type": "integer", "description": "Midjourney --chaos [0, 100] (apimart)"},
+                "sref": {"type": "string", "description": "Midjourney --sref HTTPS style reference URL (apimart)"},
+                "cref": {"type": "string", "description": "Midjourney --cref HTTPS character reference URL (apimart)"},
+                "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] character weight (apimart)"},
+                "upscale": {"type": "string", "description": "Optional upscale mode (2k/4k for google-flow; true/2k for apimart)"},
+                "upscale_index": {"type": "integer", "description": "Midjourney upscale quadrant 1-4 (apimart, default 1)"},
                 "denoise": {"type": "number", "description": "Denoise strength (comfyui)"},
                 "workflow_params": {"type": "object", "description": "Optional exposed_inputs parameter map for published ComfyUI workflow APIs"},
                 "layout": {"type": "object", "description": "Experimental JSON layout (abs_centralized yxyx, <=32 items, moss-image)"},
@@ -494,7 +502,14 @@ async def image_generate(
     reference_images: list[str] | None = None,
     mask: str | None = None,
     prefer_4k: bool | None = None,
-    upscale: str | None = None,
+    upscale: str | bool | None = None,
+    speed: str | None = None,
+    stylize: int | None = None,
+    chaos: int | None = None,
+    sref: str | None = None,
+    cref: str | None = None,
+    cw: int | None = None,
+    upscale_index: int | None = None,
 ) -> types.CallToolResult:
     """根据文本提示词生成图像。
 
@@ -530,9 +545,12 @@ async def image_generate(
     if instructions:
         params["instructions"] = str(instructions).strip()
     if upscale is not None:
-        if engine.lower() != "google-flow":
+        if engine.lower() not in ("google-flow", "apimart"):
             raise ValueError("unsupported_upscale")
         params["upscale"] = upscale
+    for key, val in (("speed", speed), ("stylize", stylize), ("chaos", chaos), ("sref", sref), ("cref", cref), ("cw", cw), ("upscale_index", upscale_index)):
+        if val is not None:
+            params[key] = val
     if channel_account_id is not None:
         params["channel_account_id"] = channel_account_id
     effective_budget = budget_limit if budget_limit is not None else (
@@ -662,7 +680,14 @@ async def image_create(
     reference_images: list[str] | None = None,
     mask: str | None = None,
     prefer_4k: bool | None = None,
-    upscale: str | None = None,
+    upscale: str | bool | None = None,
+    speed: str | None = None,
+    stylize: int | None = None,
+    chaos: int | None = None,
+    sref: str | None = None,
+    cref: str | None = None,
+    cw: int | None = None,
+    upscale_index: int | None = None,
 ) -> types.CallToolResult:
     """根据 prompt 创建异步图像任务。描述目标材质、焦点和保留项；质感约束按需选用，不自动追加。
 
@@ -711,6 +736,14 @@ async def image_create(
         reference_images=reference_images,
         mask=mask,
         prefer_4k=prefer_4k,
+        upscale=upscale,
+        speed=speed,
+        stylize=stylize,
+        chaos=chaos,
+        sref=sref,
+        cref=cref,
+        cw=cw,
+        upscale_index=upscale_index,
     )
 
 

@@ -53,10 +53,24 @@ class ApimartProviderTests(unittest.TestCase):
         prepared = q.prepare(
             "apimart",
             "01a11a52-f152-77fa-ab74-ef21cfefbece",
-            {"action": "generate", "prompt": "heroic sword", "model": "midjourney-v8.2", "budget_limit": "1.00"},
+            {
+                "action": "generate",
+                "prompt": "heroic sword",
+                "model": "midjourney-v8.2",
+                "budget_limit": "1.00",
+                "stylize": 250,
+                "chaos": 10,
+                "sref": "https://cdn.example.com/style.png",
+                "cref": "https://cdn.example.com/char.png",
+                "cw": 90,
+                "upscale": "2k",
+                "upscale_index": 1,
+            },
         )
         self.assertEqual(prepared["channel_runtime"], "apimart-channel-v1")
         self.assertEqual(prepared["model"], "midjourney-v8.2")
+        self.assertEqual(prepared["stylize"], 250)
+        self.assertTrue(prepared["upscale"])
         self.assertIs(q._get_semaphore("apimart"), q.apimart_sem)
 
 
