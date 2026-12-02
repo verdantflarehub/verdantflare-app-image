@@ -320,9 +320,16 @@ class TaskQueueManager:
         if self.grok_channel is not None:
             grok.update(enabled=True, configured=True, adapter_version='grok-channel-v1')
         engines = [
-            {"engine": "codex", "model": DEFAULT_IMAGE_MODEL, "enabled": True},
+            {
+                "engine": "codex",
+                "channel_name": "ChatGPT",
+                "model": DEFAULT_IMAGE_MODEL,
+                "supported_models": ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"],
+                "enabled": True,
+            },
             {
                 "engine": "gemini",
+                "channel_name": "Google",
                 "model": DEFAULT_GEMINI_MODEL,
                 "enabled": True,
                 "supported_models": list(ADVERTISED_GEMINI_MODELS),
@@ -340,30 +347,33 @@ class TaskQueueManager:
                 "aspect_ratios": list(APIMART_ASPECT_RATIOS),
                 "max_reference_images": 4,
                 "inpaint": False,
-                "supported_models": list(SUPPORTED_APIMART_MODELS),
-                "model_catalog": [dict(item) for item in APIMART_MODEL_CATALOG],
+                "supported_models": [],
+                "model_catalog": [],
             }]
 
         remote_google = None
+        remote_apimart = None
         comfyui_cap = None
         if probe_remote:
             from concurrent.futures import ThreadPoolExecutor
             need_google = self.google_channel is not None and callable(getattr(self.google_channel, 'capabilities', None))
-            if need_google:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_google = pool.submit(self.google_channel.capabilities)
-                    fut_comfy = pool.submit(self.comfyui_provider.capability)
+            need_apimart = self.apimart_channel is not None and callable(getattr(self.apimart_channel, 'capabilities', None))
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fut_google = pool.submit(self.google_channel.capabilities) if need_google else None
+                fut_apimart = pool.submit(self.apimart_channel.capabilities) if need_apimart else None
+                fut_comfy = pool.submit(self.comfyui_provider.capability)
+                if fut_google is not None:
                     try:
                         remote_google = fut_google.result()
                     except Exception:
                         remote_google = None
+                if fut_apimart is not None:
                     try:
-                        comfyui_cap = fut_comfy.result()
+                        remote_apimart = fut_apimart.result()
                     except Exception:
-                        comfyui_cap = None
-            else:
+                        remote_apimart = None
                 try:
-                    comfyui_cap = self.comfyui_provider.capability()
+                    comfyui_cap = fut_comfy.result()
                 except Exception:
                     comfyui_cap = None
         if comfyui_cap is None:
@@ -440,10 +450,51 @@ class TaskQueueManager:
                                 engine['supported_models'] = seen_models
                     except Exception:
                         pass
+                if engine['engine'] == 'apimart' and remote_apimart is not None:
+                    try:
+                        remote = remote_apimart
+                        if (isinstance(remote, dict)
+                                and remote.get('schema_version') == 1
+                                and remote.get('channel_id') == 'apimart'
+                                and isinstance(remote.get('capabilities'), list)):
+                            if isinstance(remote.get('channel_name'), str) and remote['channel_name'].strip():
+                                engine['channel_name'] = remote['channel_name'].strip()
+                            if isinstance(remote.get('version'), str) and remote['version'].strip():
+                                engine['channel_version'] = 'v' + remote['version'].strip().lstrip('v')
+                            merged_by_model: dict[str, dict[str, Any]] = {}
+                            seen_models = []
+                            for cap in remote['capabilities']:
+                                if not isinstance(cap, dict) or cap.get('type') != 'image':
+                                    continue
+                                mid = cap.get('model_id')
+                                if not isinstance(mid, str) or not mid:
+                                    continue
+                                if mid not in merged_by_model:
+                                    seen_models.append(mid)
+                                    merged_by_model[mid] = {
+                                        'model_id': mid,
+                                        'display_name': cap.get('display_name') or cap.get('card_title') or mid,
+                                        'card_title': cap.get('card_title') or cap.get('display_name') or mid,
+                                        'card_group': cap.get('card_group') or mid,
+                                        'mark': 'MJ' if 'midjourney' in mid and 'niji' not in mid else 'NJ' if 'niji' in mid else mid[:3].upper(),
+                                        'biz': '图像生成',
+                                        'operations': [],
+                                        'execution_state': cap.get('execution_state') or 'enabled',
+                                        'input_summary': '最多 4张参考图 · 支持 --ar / --stylize / --hd',
+                                    }
+                                op = cap.get('operation')
+                                if isinstance(op, str) and op and op not in merged_by_model[mid]['operations']:
+                                    merged_by_model[mid]['operations'].append(op)
+                            if merged_by_model:
+                                engine['model_catalog'] = [merged_by_model[m] for m in seen_models]
+                                engine['supported_models'] = seen_models
+                    except Exception:
+                        pass
                 if self.channel_directory is not None:
                     engine['enabled'] = self.channel_directory.resolve(name, 'image.generate') == channel.endpoint
-        engines.append(dict(engine="google-flow", channel="google-flow", model=google_flow.MODELS[0],
-                            supported_models=list(google_flow.MODELS), adapter_version=google_flow.RUNTIME,
+        engines.append(dict(engine="google-flow", channel="google-flow", channel_name="Google Flow",
+                            model=google_flow.MODELS[0], supported_models=list(google_flow.MODELS),
+                            adapter_version=google_flow.RUNTIME,
                             enabled=bool(self.flow_channel and (self.channel_directory is None or
                                 self.channel_directory.resolve("google-flow", "image") == self.flow_channel.endpoint)),
                             budget_currency="credits", project_write_authorization_required=True))

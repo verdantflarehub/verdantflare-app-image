@@ -1840,7 +1840,7 @@
          ======================================================================= -->
     <section class="tab-view" id="view-models" role="tabpanel">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
-        <p class="service-note" style="margin-bottom:0;">分渠道展示模型服务卡片（本地 / Google / Google Flow / ChatGPT / Grok / APIMart）：不重复外层渠道名、不展示无业务查看按钮；直接展示支持能力（T2I / I2I / INPAINT / R2I / LAYOUT / FACESWAP）、参考图配额、单任务最大容量（≤ 50MB）与底部 3 项输出规格胶囊。</p>
+        <p class="service-note" style="margin-bottom:0;">分渠道实时展示已发现的模型服务卡片（全部由 etcd 渠道发现与各渠道 /v1/capabilities 动态下发）：不重复外层渠道名、不展示无业务查看按钮；直接展示支持能力（T2I / I2I / INPAINT / R2I / LAYOUT / FACESWAP）、参考图配额与输出规格。</p>
         <span class="physics-pill num" id="modelSummaryBadge">分渠道零冗余目录</span>
       </div>
       <div class="filter-chips" id="modelChannelTabs" role="group" aria-label="模型渠道筛选"></div>
@@ -2188,7 +2188,8 @@
       return localChannelLogo;
     }
 
-    function channelDisplayName(ch) {
+    function channelDisplayName(ch, explicitName) {
+      if (explicitName && String(explicitName).trim()) return String(explicitName).trim();
       const s = String(ch || '').toLowerCase();
       if (!s || s === 'local' || s === '本地' || s.includes('faceswap') || s.includes('facefusion') || s.includes('comfy') || s.includes('moss')) return '本地';
       if (s === 'google-flow' || s === 'google flow') return 'Google Flow';
@@ -2196,7 +2197,7 @@
       if (s.includes('chatgpt') || s.includes('openai') || s.includes('codex')) return 'ChatGPT';
       if (s.includes('grok')) return 'Grok';
       if (s.includes('apimart') || s.includes('midjourney')) return 'APIMart';
-      return '本地';
+      return String(ch);
     }
 
     const PNG_MODEL_LOGOS = { 'nano-banana.png': 'data:image/png;base64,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' };
@@ -3626,108 +3627,45 @@
       } catch (_) {}
     };
 
-    // Channel-Grouped Zero-Redundancy Model Catalog (本地 / Google / Google Flow / ChatGPT / Grok)
-    // No channel name repeated inside cards, no "查看" button on model cards!
-    const baseChannelCatalog = [
-      {
-        id: 'local',
-        name: '本地',
-        fullName: '本地',
-        version: 'v0.2.38',
-        kindLabel: '本地 5090 自托管算力 · MOSS Image 多模态海报与角色参考生图',
-        billing: '本地算力队列 · 免外部积分',
-        models: [
-          { mark: 'MI', displayName: 'MOSS Image', modelId: 'moss-image-sft-int8-convrot', officialName: 'MOSS-Image + Qwen3.5-9B Vision', releaseMeta: 'RTX 5090 GPU 租约按需推理', pricingLine: '本地 GPU 算力队列（零外部 API 费用）', title: 'moss-image-sft-int8-convrot', biz: '图像生成', res: '2K', fps: 'PNG', maxSize: '50MB', caps: [['T2I', '文生图'], ['R2I', '参考生图'], ['LAYOUT', '版式控制']], refQuota: '最多 3张角色/视觉参考图 (Qwen3.5-9B Vision)', desc: '本地 5090 自托管 MOSS Image (moss-image-sft-int8-convrot) 中英文密集文字海报、原生 JSON 版式控制与 Qwen3.5-9B 多模态视觉参考角色一致性生图引擎。' }
-        ]
-      },
-      {
-        id: 'google-flow', name: 'Google Flow', fullName: 'Google Flow', version: '',
-        kindLabel: 'Google Flow 会员图像渠道', billing: '按实际积分结算', models: []
-      },
-      {
-        id: 'google',
-        name: 'Google',
-        fullName: 'Google',
-        version: 'v0.1.24',
-        kindLabel: 'Google AI Studio · Nano Banana 全系列原生多模态图像渠道',
-        billing: '按量计费 (Google Cloud Credits · 内置官方价格表结算)',
-        models: [
-          { mark: 'NB2', displayName: 'Nano Banana 2.1', modelId: 'gemini-nano-banana-2.1', modelLogo: 'nano-banana.png', officialName: 'Gemini Nano Banana 2.1', releaseMeta: '发布 2026-10-06 · 知识截止 2025-01 · New · Paid · 默认', pricingLine: '按量计费 (Google Cloud Credits)', title: 'gemini-nano-banana-2.1', biz: '主力图像生成（默认）', res: '4K', fps: 'PNG', maxSize: '24MB', caps: [['T2I', '文生图'], ['I2I', '图生图'], ['R2I', '多参考生图']], refQuota: '最多 6张参考图 · 0张蒙版', desc: 'Google 新一代 Flash 级高保真多模态生图与编辑模型 (Gemini Nano Banana 2.1)，兼具增强事实准确性、高视觉保真度与多轮一致性。' },
-          { mark: 'NBP', displayName: 'Nano Banana Pro', modelId: 'gemini-3-pro-image', modelLogo: 'nano-banana.png', officialName: 'Gemini 3 Pro Image', releaseMeta: '发布 2026-05-29 · 知识截止 2025-01 · Paid', pricingLine: '按量计费 (Google Cloud Credits)', title: 'gemini-3-pro-image', biz: '旗舰图像生成', res: '4K', fps: 'PNG', maxSize: '24MB', caps: [['T2I', '文生图'], ['I2I', '图生图'], ['R2I', '多参考定妆']], refQuota: '最多 6张参考图 · 0张蒙版', desc: 'Google 旗舰光学摄影感多模态生图与编辑模型 (Gemini 3 Pro Image)，具备强空间肢体理解与复杂长提示词遵循能力。' },
-          { mark: 'NB2', displayName: 'Nano Banana 2', modelId: 'gemini-3.1-flash-image', modelLogo: 'nano-banana.png', officialName: 'Gemini 3.1 Flash Image', releaseMeta: '发布 2026-05-29 · 知识截止 2025-01 · Paid', pricingLine: '按量计费 (Google Cloud Credits)', title: 'gemini-3.1-flash-image', biz: '极速图像生成', res: '4K', fps: 'PNG', maxSize: '24MB', caps: [['T2I', '文生图'], ['I2I', '图生图'], ['R2I', '多参考生图']], refQuota: '最多 6张参考图 · 0张蒙版', desc: 'Google Pro 级视觉智能与 Flash 级效率生图底座 (Gemini 3.1 Flash Image)，支持多参考图融合与现实锚定生成。' },
-          { mark: 'NBL', displayName: 'Nano Banana 2 Lite', modelId: 'gemini-3.1-flash-lite-image', modelLogo: 'nano-banana.png', officialName: 'Gemini 3.1 Flash Lite Image', releaseMeta: '发布 2026-07-01 · 知识截止 2025-01 · 高性价比', pricingLine: '按量计费 (Google Cloud Credits)', title: 'gemini-3.1-flash-lite-image', biz: '轻量规模生成', res: '1K', fps: 'PNG', maxSize: '24MB', caps: [['T2I', '文生图'], ['I2I', '图生图'], ['R2I', '多参考生图']], refQuota: '最多 6张参考图 · 0张蒙版', desc: 'Google 最具性价比的轻量级图像生成与编辑底座 (Gemini 3.1 Flash Lite Image)，面向大规模高并发草图与分镜出图。' },
-          { mark: 'NB1', displayName: 'Nano Banana', modelId: 'gemini-2.5-flash-image', modelLogo: 'nano-banana.png', officialName: 'Gemini 2.5 Flash Image', releaseMeta: '知识截止 2025-01 · Paid · 经典兼容底座', pricingLine: 'Paid · 按 Google Cloud 账单计费', title: 'gemini-2.5-flash-image', biz: '经典图像生成', res: '1K', fps: 'PNG', maxSize: '24MB', caps: [['T2I', '文生图'], ['I2I', '图生图'], ['R2I', '多参考生图']], refQuota: '最多 6张参考图 · 0张蒙版', desc: 'Google 经典原生多模态图像生成与编辑模型 (Gemini 2.5 Flash Image)，支持文生图与多参考图连续微调。' }
-        ]
-      },
-      {
-        id: 'chatgpt',
-        name: 'ChatGPT',
-        fullName: 'ChatGPT',
-        version: 'v0.1.18',
-        kindLabel: 'OpenAI 多模态图像生成与指令编辑渠道',
-        billing: '按 Token / 张数计费 (USD)',
-        models: [
-          { mark: 'SB', displayName: 'GPT Image 2.6 Sunburst', modelId: 'gpt-image-2.6-sunburst', officialName: 'OpenAI GPT Image 2.6 Sunburst', title: 'gpt-image-2.6-sunburst', biz: '图像生成', res: '4K', fps: 'PNG/WebP/SVG/GIF', maxSize: '10MB', caps: [['T2I', '文生图'], ['I2I', '图生图'], ['R2I', '多参考组合'], ['INPAINT', '局部重绘']], refQuota: '最多 8张参考图 · 1张 Alpha 蒙版 · 支持透明背景直出', desc: '具备强世界知识、复杂空间排版与多轮编辑一致性能力，支持最多 8 张参考资产组合创作与 4K 高清输出。' },
-          { mark: 'FL', displayName: 'GPT Image 2.6 Flare', modelId: 'gpt-image-2.6-flare', officialName: 'OpenAI GPT Image 2.6 Flare', title: 'gpt-image-2.6-flare', biz: '图像生成', res: '2K', fps: 'PNG', maxSize: '10MB', caps: [['T2I', '文生图'], ['I2I', '图生图']], refQuota: '最多 2张参考图 · 纯文本提示词直传', desc: '极速低延迟概念设计与分镜草图生成底座（较上一代提速约 50%）。' }
-        ]
-      },
-      {
-        id: 'grok',
-        name: 'Grok',
-        fullName: 'Grok',
-        version: 'v0.1.12',
-        kindLabel: 'xAI Grok Imagine · 文生图与单参考图编辑渠道',
-        billing: '按张数计费 (USD)',
-        models: [
-          { mark: 'GRK', displayName: 'Grok Imagine Image 2.0', modelId: 'grok-imagine-image-2.0', officialName: 'xAI Grok Imagine 2.0', title: 'grok-imagine-image-2.0', biz: '图像生成', res: '2K', fps: 'PNG/JPEG/WebP', maxSize: '10MB', caps: [['T2I', '文生图'], ['I2I', '图生图']], refQuota: '最多 1张参考底图 (I2I)', desc: 'xAI Grok Imagine 2.0 图像生成与单参考图编辑渠道，支持 1K/2K 分辨率与多画幅比例。' }
-        ]
-      },
-      {
-        id: 'apimart',
-        name: 'APIMart',
-        fullName: 'APIMart',
-        version: 'v0.1.2',
-        kindLabel: 'APIMart · Midjourney v8.2 / Niji 8 异步生图渠道',
-        billing: '按次积分计费 (USD / Credits)',
-        models: [
-          { mark: 'MJ', displayName: 'Midjourney v8.2', modelId: 'midjourney-v8.2', officialName: 'Midjourney v8.2 (APIMart)', title: 'midjourney-v8.2', biz: '图像生成', res: '2K (--hd)', fps: 'PNG/WebP', maxSize: '10MB', caps: [['T2I', '文生图'], ['I2I', '图生图']], refQuota: '最多 4张参考图 · 支持 --ar / --stylize / --hd', desc: '经 APIMart 接入的 Midjourney v8.2 旗舰写实与艺术图像生成模型，支持 fast / relax / turbo 速度档位与多画幅。' },
-          { mark: 'NJ', displayName: 'Midjourney Niji 8', modelId: 'midjourney-niji-8', officialName: 'Midjourney Niji 8 (APIMart)', title: 'midjourney-niji-8', biz: '图像生成', res: '2K (--hd)', fps: 'PNG/WebP', maxSize: '10MB', caps: [['T2I', '文生图'], ['I2I', '图生图']], refQuota: '最多 4张参考图 · 默认注入 --niji 8', desc: '经 APIMart 接入的 Midjourney Niji 8 二次元与动漫美学专精模型，支持角色插画与参考图风格迁移。' }
-        ]
-      }
-    ];
-
+    // Fully dynamic channel-grouped model catalog driven by runtime etcd discovery + channel /v1/capabilities.
     function renderChannelCatalog() {
       const deck = document.getElementById('modelDeck');
       const tabsEl = document.getElementById('modelChannelTabs');
       const badgeEl = document.getElementById('modelSummaryBadge');
       if (!deck) return;
 
-      const groups = baseChannelCatalog.map(ch => ({
-        ...ch,
-        items: ch.models.map(m => ({ ...m }))
-      }));
+      const groups = [];
+      const LOCAL_ENGINES = new Set(['local', 'moss-image', 'comfyui', 'face-fusion', 'faceswap']);
 
-      // Enrich with live runtime engine declarations from /api/tasks
+      // Build channel groups dynamically from live runtime engine declarations (etcd + /v1/capabilities)
       for (const eng of latestRuntimeEngines) {
         if (!eng || !eng.engine) continue;
         const eName = String(eng.engine).toLowerCase();
+        const chRaw = String(eng.channel || '').toLowerCase();
         const statusLabel = eng.configured === false ? '未配置' : eng.enabled === false ? '未启用' : eng.verification_status === 'verified' ? '已验证' : eng.configured === true ? '已配置' : '已声明';
-        let targetId = 'local';
-        if (eName === 'google-flow') targetId = 'google-flow';
-        else if (eName.includes('gemini') || eName.includes('google')) targetId = 'google';
-        else if (eName.includes('codex') || eName.includes('chatgpt') || eName.includes('openai')) targetId = 'chatgpt';
-        else if (eName.includes('grok')) targetId = 'grok';
-        else if (eName.includes('apimart')) targetId = 'apimart';
+        let targetId = chRaw || eName;
+        if (chRaw === 'local' || LOCAL_ENGINES.has(eName)) targetId = 'local';
+        else if (eName === 'google-flow' || chRaw === 'google-flow') targetId = 'google-flow';
+        else if (eName === 'gemini' || chRaw === 'google') targetId = 'google';
+        else if (eName === 'codex' || chRaw === 'chatgpt') targetId = 'chatgpt';
 
         let grp = groups.find(g => g.id === targetId);
         if (!grp) {
+          const dispName = channelDisplayName(targetId, eng.channel_name);
+          const billing = targetId === 'local'
+            ? '本地算力队列 · 免外部积分'
+            : eng.budget_currency === 'credits'
+              ? '按实际积分结算'
+              : eng.budget_currency === 'USD'
+                ? '按量/按次计费 (USD)'
+                : '按渠道规则计费';
           grp = {
             id: targetId,
-            name: channelDisplayName(eng.engine),
-            fullName: channelDisplayName(eng.engine),
-            version: 'v0.2.38',
-            kindLabel: '实时声明推理渠道',
-            billing: '按渠道规则计费',
+            name: dispName,
+            fullName: dispName,
+            version: eng.channel_version || eng.adapter_version || '',
+            kindLabel: targetId === 'local' ? '本地 5090 自托管算力渠道' : `${dispName} · etcd 实时发现渠道`,
+            billing,
             items: []
           };
           groups.push(grp);
@@ -3764,9 +3702,9 @@
               return [['T2I', '文生图'], ['I2I', '图生图']];
             }
             const outCaps = [];
-            if (ops.includes('generate')) outCaps.push(['T2I', '文生图']);
-            if (ops.includes('edit')) outCaps.push(['I2I', '图生图']);
-            if (ops.includes('inpaint')) outCaps.push(['INPAINT', '局部重绘']);
+            if (ops.includes('generate') || ops.includes('image.generate')) outCaps.push(['T2I', '文生图']);
+            if (ops.includes('edit') || ops.includes('image.edit')) outCaps.push(['I2I', '图生图']);
+            if (ops.includes('inpaint') || ops.includes('image.inpaint')) outCaps.push(['INPAINT', '局部重绘']);
             if (ops.includes('layout')) outCaps.push(['LAYOUT', '版式控制']);
             if (ops.includes('faceswap')) outCaps.push(['FACESWAP', '人脸融合']);
             return outCaps.length > 0 ? outCaps : [['I2I', '图生图']];
@@ -3802,7 +3740,7 @@
               res: targetId === 'google-flow' ? '按实际输出' : (lowerCode.includes('lite') || lowerCode.includes('2.5')) ? '1K' : ((targetId === 'google' || lowerCode.includes('sunburst')) ? '4K' : '2K'),
               fps: targetId === 'google-flow' ? 'PNG/JPEG/WebP' : 'PNG',
               maxSize: targetId === 'google-flow' ? '48 MiB' : targetId === 'google' ? '24MB' : '10MB',
-              caps: isComfyUIDynamic ? deriveCapsFromOperations(resolvedOps) : [['T2I', '文生图'], ['I2I', '图生图']],
+              caps: deriveCapsFromOperations(resolvedOps),
               refQuota: (catalogItem && catalogItem.input_summary) || (targetId === 'google-flow' ? '最多 3 张参考图 · 0 张蒙版' : targetId === 'google' ? '最多 6张参考图 · 0张蒙版' : '最多 1张参考底图 (I2I)'),
               desc: String((catalogItem && catalogItem.desc) || '服务端实时声明可用图像生成与编辑底座，产物尺寸与耗时以实际执行结果为准。').replace(/（\$[0-9.]+\/张）/g, '')
             });
