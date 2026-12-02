@@ -638,7 +638,7 @@ async def api_create_task(request: Request) -> Response:
     engine = raw_engine or ("comfyui" if model.startswith("comfyui:") else "codex")
     if engine == "codex" and not raw_engine and model.startswith("comfyui:"):
         engine = "comfyui"
-    if engine not in ("codex", "gemini", "google-flow", "grok", "moss-image", "comfyui"):
+    if engine not in ("codex", "gemini", "google-flow", "grok", "apimart", "moss-image", "comfyui"):
         return JSONResponse({"error": "unsupported_engine"}, status_code=400)
 
     aspect_ratio = str(body.get("aspect_ratio", "1:1" if engine == "moss-image" else "16:9")).strip()
@@ -660,6 +660,8 @@ async def api_create_task(request: Request) -> Response:
         resolution = body.get("resolution")
     if engine == "grok":
         resolved_model = model or request.app.state.queue_manager.grok_provider.model
+    if engine == "apimart":
+        resolved_model = model or "midjourney-v8.2"
         quality = body.get("quality")
 
     source_artifact_id = str(body.get("source_artifact_id", "")).strip()

@@ -516,7 +516,7 @@ async def image_generate(
         engine = "comfyui"
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params: dict[str, Any] = {
         "action": "generate",
@@ -754,7 +754,7 @@ async def image_edit(
         raise ValueError("INVALID_ARGUMENT: moss_mode requires moss-image")
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params = {
         "action": "edit",
@@ -840,7 +840,7 @@ async def image_inpaint(
         engine = "comfyui"
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2"}.get(engine.lower(), "")
     )
     params = {
         "action": "inpaint",
