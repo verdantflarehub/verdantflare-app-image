@@ -271,6 +271,48 @@ for tool in IMAGE_TOOLS_SCHEMA:
             'budget_limit': {'type': 'string', 'description': 'Google Flow integer credit ceiling. Other hosted channels use USD.'},
             'wait_seconds': {'type': 'number', 'description': 'Optional seconds (0-120) to wait for task completion before returning; 0 returns immediately.'},
         })
+    if tool['name'] in {'image.create', 'image.generate', 'image.edit'}:
+        tool['inputSchema']['properties'].update({
+            'session_id': {'type': 'string', 'description': 'Optional ChatGPT session ID to lock account and chain context across turns.'},
+            'continue_from_task_id': {'type': 'string', 'description': 'Optional previous task ID whose session_id should be reused.'},
+            'session_mode': {'type': 'string', 'enum': ['auto', 'ws_native', 'history_replay'], 'description': 'ChatGPT session chaining mode (default auto).'},
+            'allow_multi_image': {'type': 'boolean', 'description': 'Allow unpacking multiple images returned in a single ChatGPT turn.'},
+        })
+
+IMAGE_TOOLS_SCHEMA.append(
+    {
+        "name": "image.create_set",
+        "description": "Sequentially generate a coherent set of 1-12 images within a shared ChatGPT session context.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "Project ID"},
+                "prompts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "description": "Ordered list of 1-12 prompts generated sequentially in the same session.",
+                },
+                "idempotency_key": {"type": "string", "description": "Base idempotency key; per-turn keys append -01, -02, ..."},
+                "session_id": {"type": "string", "description": "Optional explicit ChatGPT session ID to start or resume."},
+                "session_mode": {"type": "string", "enum": ["auto", "ws_native", "history_replay"], "default": "auto"},
+                "engine": {"type": "string", "enum": ["codex"], "default": "codex"},
+                "model": {"type": "string", "description": "Optional Codex model ID (e.g. gpt-image-2.6-sunburst)."},
+                "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"], "default": "16:9"},
+                "resolution": {"type": "string", "enum": ["1k", "2k", "4k"]},
+                "quality": {"type": "string"},
+                "background": {"type": "string", "enum": ["auto", "transparent", "opaque"], "default": "auto"},
+                "instructions": {"type": "string"},
+                "reference_artifact_ids": {"type": "array", "items": {"type": "string"}},
+                "channel_account_id": {"type": "string"},
+                "budget_limit": {"type": "string"},
+                "per_image_timeout_seconds": {"type": "number", "default": 240.0},
+            },
+            "required": ["project_id", "prompts"],
+        },
+    }
+)
 
 IMAGE_TOOLS_SCHEMA.append(
     {
