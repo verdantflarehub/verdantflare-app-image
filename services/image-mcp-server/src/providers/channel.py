@@ -90,18 +90,35 @@ class ImageChannel:
             raise ChannelUnavailable('invalid_channel_capabilities')
         return value
 
-    def result(self, organization, task_id, call_id):
+    @staticmethod
+    def _decode_image_entry(output):
+        data = base64.b64decode(output['data'], validate=True)
+        with Image.open(io.BytesIO(data)) as decoded:
+            if Image.MIME.get(decoded.format) != output['mime_type']:
+                raise ValueError()
+            decoded.verify()
+        return data, output['mime_type']
+
+    def results(self, organization, task_id, call_id):
         value = self._status(self._request('GET', '/v1/calls/' +
                             quote(call_id, safe='') + '/result', organization), task_id)
         if value['call_id'] != call_id or value.get('state') != 'completed' or value['accepted'] is not True:
             raise ChannelUnavailable('result_not_available')
         try:
-            output = value['image']
-            data = base64.b64decode(output['data'], validate=True)
-            with Image.open(io.BytesIO(data)) as decoded:
-                if Image.MIME.get(decoded.format) != output['mime_type']:
-                    raise ValueError()
-                decoded.verify()
-            return data, output['mime_type']
+            raw_list = value.get('images')
+            if isinstance(raw_list, list) and raw_list:
+                decoded_images = [self._decode_image_entry(item) for item in raw_list]
+            else:
+                decoded_images = [self._decode_image_entry(value['image'])]
+            meta = {}
+            if isinstance(value.get('session_id'), str) and value['session_id']:
+                meta['session_id'] = value['session_id']
+            if isinstance(value.get('provider_response_id'), str) and value['provider_response_id']:
+                meta['provider_response_id'] = value['provider_response_id']
+            return decoded_images, meta
         except (KeyError, TypeError, ValueError, OSError, Image.DecompressionBombError):
             raise ChannelUnavailable('invalid_channel_image') from None
+
+    def result(self, organization, task_id, call_id):
+        decoded_images, _ = self.results(organization, task_id, call_id)
+        return decoded_images[0]

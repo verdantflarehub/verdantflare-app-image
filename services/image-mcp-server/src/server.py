@@ -531,6 +531,10 @@ async def image_generate(
     cref: str | None = None,
     cw: int | None = None,
     upscale_index: int | None = None,
+    session_id: str | None = None,
+    continue_from_task_id: str | None = None,
+    session_mode: str | None = None,
+    allow_multi_image: bool | None = None,
     wait_seconds: float | None = None,
 ) -> types.CallToolResult:
     """根据文本提示词生成图像。
@@ -636,6 +640,14 @@ async def image_generate(
         params["mask"] = mask
     if prefer_4k is not None:
         params["prefer_4k"] = prefer_4k
+    if session_id:
+        params["session_id"] = str(session_id).strip()
+    if continue_from_task_id:
+        params["continue_from_task_id"] = str(continue_from_task_id).strip()
+    if session_mode:
+        params["session_mode"] = str(session_mode).strip()
+    if allow_multi_image is not None:
+        params["allow_multi_image"] = bool(allow_multi_image)
     params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
     task = await asyncio.to_thread(
         tasks.create,
@@ -714,12 +726,17 @@ async def image_create(
     cref: str | None = None,
     cw: int | None = None,
     upscale_index: int | None = None,
+    session_id: str | None = None,
+    continue_from_task_id: str | None = None,
+    session_mode: str | None = None,
+    allow_multi_image: bool | None = None,
     wait_seconds: float | None = None,
 ) -> types.CallToolResult:
     """根据 prompt 创建异步图像任务。描述目标材质、焦点和保留项；质感约束按需选用，不自动追加。
 
     保留真实纹理与既定颗粒／光影风格。独立 negative_prompt 仅用于 moss-image；
     instructions 是中介指令，不是通用画质或负向通道。
+    支持传入 session_id / continue_from_task_id / session_mode（auto/ws_native/history_replay）在 ChatGPT 渠道内续接同一会话上下文。
     """
     import uuid
     if engine in ("grok", "google-flow") and not idempotency_key:
@@ -771,7 +788,110 @@ async def image_create(
         cref=cref,
         cw=cw,
         upscale_index=upscale_index,
+        session_id=session_id,
+        continue_from_task_id=continue_from_task_id,
+        session_mode=session_mode,
+        allow_multi_image=allow_multi_image,
         wait_seconds=wait_seconds,
+    )
+
+
+@mcp.tool(name="image.create_set")
+async def image_create_set(
+    project_id: str,
+    prompts: list[str],
+    idempotency_key: str = "",
+    session_id: str | None = None,
+    session_mode: str = "auto",
+    engine: str = "codex",
+    model: str = "",
+    aspect_ratio: str = "16:9",
+    resolution: str | None = None,
+    quality: str | None = None,
+    background: str = "auto",
+    instructions: str | None = None,
+    reference_artifact_ids: list[str] | None = None,
+    channel_account_id: str | None = None,
+    budget_limit: str | None = None,
+    per_image_timeout_seconds: float = 240.0,
+) -> types.CallToolResult:
+    """在同一 ChatGPT 会话上下文中顺序生成一组风格与身份连贯的图片（1–12 张）。
+
+    每张图拥有独立幂等键（{idempotency_key}-01, -02 ...）并共享同一 session_id；
+    若中途某张失败，保留前面已完成的产物并停止后续生成，可使用同一 idempotency_key 与 session_id 断点续跑。
+    """
+    import uuid
+    if not isinstance(prompts, list) or not 1 <= len(prompts) <= 12:
+        raise ValueError("INVALID_ARGUMENT: prompts must be a list of 1 to 12 non-empty strings")
+    cleaned_prompts = []
+    for item in prompts:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("INVALID_ARGUMENT: each prompt must be a non-empty string")
+        cleaned_prompts.append(item.strip())
+    if engine.lower() != "codex":
+        raise ValueError("INVALID_ARGUMENT: image.create_set currently requires engine='codex'")
+    base_idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else f"set_{uuid.uuid4().hex[:12]}"
+    resolved_session = session_id.strip() if isinstance(session_id, str) and session_id.strip() else f"set-{uuid.uuid4().hex[:12]}"
+    items_out: list[dict[str, Any]] = []
+    artifact_ids: list[str] = []
+    completed_count = 0
+    failed_count = 0
+    for idx, item_prompt in enumerate(cleaned_prompts, start=1):
+        turn_idem = f"{base_idem}-{idx:02d}"
+        turn_refs = list(reference_artifact_ids) if (idx == 1 and reference_artifact_ids) else None
+        raw_res = await image_generate(
+            project_id=project_id,
+            idempotency_key=turn_idem,
+            prompt=item_prompt,
+            engine=engine,
+            model=model,
+            aspect_ratio=aspect_ratio,
+            resolution=resolution,
+            quality=quality,
+            background=background,
+            instructions=instructions,
+            channel_account_id=channel_account_id,
+            budget_limit=budget_limit,
+            reference_artifact_ids=turn_refs,
+            session_id=resolved_session,
+            session_mode=session_mode,
+            wait_seconds=per_image_timeout_seconds,
+        )
+        turn_data = json.loads(raw_res.content[0].text) if raw_res.content else {}
+        status = turn_data.get("status")
+        res_block = turn_data.get("result") or {}
+        art_id = res_block.get("artifact_id") or turn_data.get("artifact_id")
+        meta = res_block.get("metadata") or {}
+        extra_ids = meta.get("extra_artifact_ids") or []
+        entry = {
+            "index": idx,
+            "idempotency_key": turn_idem,
+            "task_id": turn_data.get("task_id"),
+            "status": status,
+            "artifact_id": art_id,
+            "extra_artifact_ids": extra_ids,
+            "download_path": res_block.get("download_path"),
+            "error": turn_data.get("error"),
+        }
+        items_out.append(entry)
+        if status == "completed" and art_id:
+            completed_count += 1
+            artifact_ids.append(art_id)
+            artifact_ids.extend(extra_ids)
+        else:
+            failed_count += 1
+            break
+    return _result(
+        {
+            "session_id": resolved_session,
+            "session_mode": session_mode,
+            "idempotency_key": base_idem,
+            "total": len(cleaned_prompts),
+            "completed": completed_count,
+            "failed": failed_count,
+            "artifact_ids": artifact_ids,
+            "items": items_out,
+        }
     )
 
 
@@ -796,6 +916,10 @@ async def image_edit(
     denoise: float | None = None,
     workflow_params: dict[str, Any] | None = None,
     upscale: str | None = None,
+    session_id: str | None = None,
+    continue_from_task_id: str | None = None,
+    session_mode: str | None = None,
+    allow_multi_image: bool | None = None,
     wait_seconds: float | None = None,
 ) -> types.CallToolResult:
     """基于既有参考底图执行多模态指令编辑、骨相锁定换装或多图融合合成。
@@ -849,6 +973,14 @@ async def image_edit(
     )
     if effective_budget is not None:
         params["budget_limit"] = effective_budget
+    if session_id:
+        params["session_id"] = str(session_id).strip()
+    if continue_from_task_id:
+        params["continue_from_task_id"] = str(continue_from_task_id).strip()
+    if session_mode:
+        params["session_mode"] = str(session_mode).strip()
+    if allow_multi_image is not None:
+        params["allow_multi_image"] = bool(allow_multi_image)
     params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
     task = await asyncio.to_thread(
         tasks.create,

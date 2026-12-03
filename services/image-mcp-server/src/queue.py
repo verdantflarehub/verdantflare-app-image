@@ -28,6 +28,7 @@ from .providers.moss import DEFAULT_MOSS_MODEL, MossProvider
 from .providers.comfyui import ComfyUICancelResult, ComfyUIProviderError, ComfyUIWorkflowProvider
 from .tasks import TaskRecord, TaskStore
 from .providers.grok import GrokImageProvider, GrokError
+from .providers.channel import ImageChannel
 from .providers.google_channel import ChannelUnavailable
 
 
@@ -919,6 +920,28 @@ class TaskQueueManager:
                         'background': p.get('background') or 'auto'}
                     if p.get('instructions') is not None:
                         payload['instructions'] = p['instructions']
+                    if p.get('session_id'):
+                        payload['session_id'] = p['session_id']
+                    if p.get('previous_call_id'):
+                        payload['previous_call_id'] = p['previous_call_id']
+                    elif p.get('continue_from_task_id'):
+                        prev_task = self.tasks.get(p['continue_from_task_id'])
+                        if prev_task.project_id != job.project_id:
+                            raise ValueError('continue_from_task_project_mismatch')
+                        prev_meta = {}
+                        if prev_task.artifact_id:
+                            prev_art = self.artifacts.get(prev_task.artifact_id, job.project_id)
+                            prev_meta = prev_art.metadata or {}
+                        prev_call_id = prev_meta.get('channel_call_id')
+                        prev_session_id = prev_meta.get('session_id') or (prev_task.request_params or {}).get('session_id')
+                        if prev_call_id:
+                            payload['previous_call_id'] = prev_call_id
+                        if prev_session_id and 'session_id' not in payload:
+                            payload['session_id'] = prev_session_id
+                    if p.get('session_mode'):
+                        payload['session_mode'] = p['session_mode']
+                    if p.get('allow_multi_image'):
+                        payload['allow_multi_image'] = True
                     if p.get('mask_artifact_id'):
                         mask = self.artifacts.get(p['mask_artifact_id'], job.project_id)
                         data = self.artifacts.content_path(mask).read_bytes()
@@ -939,13 +962,16 @@ class TaskQueueManager:
                     error=err, phase='failed')
             elif result.get('state') == 'completed' and result['accepted'] is True:
                 self.tasks.update_status(job.task_id, 'running', phase='collecting')
-                data, media_type = channel.result(organization, job.task_id, result['call_id'])
-                extension = {'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp'}[media_type]
-                artifact = self.artifacts.create_from_bytes(project_id=job.project_id,
-                    artifact_id='art-' + hashlib.sha256(job.task_id.encode()).hexdigest()[:16],
-                    filename=job.task_id + extension, data=data, media_type=media_type,
-                    metadata={'engine': job.engine, 'channel': channel_name,
-                              'channel_call_id': result['call_id'], 'task_id': job.task_id})
+                artifact = self._store_channel_outputs(
+                    channel=channel,
+                    channel_name=channel_name,
+                    organization=organization,
+                    project_id=job.project_id,
+                    task_id=job.task_id,
+                    engine=job.engine,
+                    call_id=result['call_id'],
+                    submit_result=result,
+                )
                 self.tasks.update_status(job.task_id, 'completed', artifact_id=artifact.artifact_id,
                                          error='', phase='completed')
             else:
@@ -1054,20 +1080,15 @@ class TaskQueueManager:
             return
         if result.get("state") == "completed" and result.get("accepted") is True:
             self.tasks.update_status(rec.task_id, "running", phase="collecting")
-            data, media_type = channel.result(org, rec.task_id, result["call_id"])
-            extension = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[media_type]
-            artifact = self.artifacts.create_from_bytes(
+            artifact = self._store_channel_outputs(
+                channel=channel,
+                channel_name=channel_name,
+                organization=org,
                 project_id=rec.project_id,
-                artifact_id="art-" + hashlib.sha256(rec.task_id.encode()).hexdigest()[:16],
-                filename=rec.task_id + extension,
-                data=data,
-                media_type=media_type,
-                metadata={
-                    "engine": rec.engine,
-                    "channel": channel_name,
-                    "channel_call_id": result["call_id"],
-                    "task_id": rec.task_id,
-                },
+                task_id=rec.task_id,
+                engine=rec.engine,
+                call_id=result["call_id"],
+                submit_result=result,
             )
             self.tasks.update_status(
                 rec.task_id,
@@ -1076,6 +1097,68 @@ class TaskQueueManager:
                 error="",
                 phase="completed",
             )
+
+    def _store_channel_outputs(
+        self,
+        *,
+        channel,
+        channel_name: str,
+        organization: str,
+        project_id: str,
+        task_id: str,
+        engine: str,
+        call_id: str,
+        submit_result: dict[str, Any] | None = None,
+    ):
+        ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
+        channel_meta: dict[str, Any] = {}
+        if isinstance(channel, ImageChannel):
+            images_out, channel_meta = channel.results(organization, task_id, call_id)
+        else:
+            data, media_type = channel.result(organization, task_id, call_id)
+            images_out = [(data, media_type)]
+        if isinstance(submit_result, dict):
+            if submit_result.get("session_id") and "session_id" not in channel_meta:
+                channel_meta["session_id"] = submit_result["session_id"]
+            if submit_result.get("provider_response_id") and "provider_response_id" not in channel_meta:
+                channel_meta["provider_response_id"] = submit_result["provider_response_id"]
+        extra_artifact_ids: list[str] = []
+        for idx, (extra_data, extra_mime) in enumerate(images_out[1:], start=2):
+            extra_ext = ext_map[extra_mime]
+            extra_art = self.artifacts.create_from_bytes(
+                project_id=project_id,
+                artifact_id="art-" + hashlib.sha256(f"{task_id}:{idx}".encode()).hexdigest()[:16],
+                filename=f"{task_id}_{idx}{extra_ext}",
+                data=extra_data,
+                media_type=extra_mime,
+                metadata={
+                    "engine": engine,
+                    "channel": channel_name,
+                    "channel_call_id": call_id,
+                    "task_id": task_id,
+                    "image_index": idx,
+                    **channel_meta,
+                },
+            )
+            extra_artifact_ids.append(extra_art.artifact_id)
+        primary_data, primary_mime = images_out[0]
+        primary_meta = {
+            "engine": engine,
+            "channel": channel_name,
+            "channel_call_id": call_id,
+            "task_id": task_id,
+            **channel_meta,
+        }
+        if extra_artifact_ids:
+            primary_meta["extra_artifact_ids"] = extra_artifact_ids
+        return self.artifacts.create_from_bytes(
+            project_id=project_id,
+            artifact_id="art-" + hashlib.sha256(task_id.encode()).hexdigest()[:16],
+            filename=task_id + ext_map[primary_mime],
+            data=primary_data,
+            media_type=primary_mime,
+            metadata=primary_meta,
+        )
 
     def cleanup_tasks(self, *, clean_unknown: bool = True, clean_failed: bool = False) -> dict[str, Any]:
         recovered_ids: list[str] = []

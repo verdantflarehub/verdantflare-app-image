@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 from PIL import Image
 from src.artifacts import ArtifactStore
-from src.providers.channel import ChannelUnavailable
+from src.providers.channel import ChannelUnavailable, ImageChannel
 from src.providers.codex import DEFAULT_IMAGE_MODEL
 from src.queue import TaskJob, TaskQueueManager
 from src.tasks import TaskStore
@@ -266,6 +266,65 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
         self.assertEqual(after.status, 'failed')
         self.assertEqual(after.phase, 'failed')
         self.assertEqual(after.error, 'channel_call_failed: image_safety: 抱歉，无法按原描述生成。')
+
+    def test_session_fields_and_continue_from_task_id_forwarded_to_chatgpt_channel(self):
+        self.channel.submit.return_value = {
+            'accepted': True,
+            'state': 'completed',
+            'call_id': 'call-turn-1',
+            'session_id': 'sess-mv-01',
+            'provider_response_id': 'resp_turn_1',
+        }
+        job1 = self.job(session_id='sess-mv-01', session_mode='auto', allow_multi_image=True)
+        self.queue._execute_channel(job1)
+        payload1 = self.channel.submit.call_args.args[4]
+        self.assertEqual(payload1['session_id'], 'sess-mv-01')
+        self.assertEqual(payload1['session_mode'], 'auto')
+        self.assertTrue(payload1['allow_multi_image'])
+        rec1 = self.tasks.get(job1.task_id)
+        art1 = self.artifacts.get(rec1.artifact_id, 'project-test')
+        self.assertEqual(art1.metadata['session_id'], 'sess-mv-01')
+        self.assertEqual(art1.metadata['provider_response_id'], 'resp_turn_1')
+
+        # Second turn continues from task 1 without repeating session_id explicitly
+        params2 = self.queue.prepare('codex', 'project-test', {
+            'action': 'generate', 'prompt': 'Next frame', 'budget_limit': '1',
+            'continue_from_task_id': job1.task_id, 'session_mode': 'ws_native',
+        })
+        rec2 = self.tasks.create('project-test', 'op-turn-2', 'codex', params2)
+        self.tasks.claim_task(rec2.task_id)
+        self.queue._execute_channel(TaskJob(rec2.task_id, 'project-test', 'codex', 'generate', params2))
+        payload2 = self.channel.submit.call_args.args[4]
+        self.assertEqual(payload2['previous_call_id'], 'call-turn-1')
+        self.assertEqual(payload2['session_id'], 'sess-mv-01')
+        self.assertEqual(payload2['session_mode'], 'ws_native')
+
+    def test_multi_image_channel_result_stores_primary_and_extra_artifacts(self):
+        img2_buf = io.BytesIO()
+        Image.new('RGB', (4, 4), 'blue').save(img2_buf, format='PNG')
+        img2 = img2_buf.getvalue()
+        real_channel = ImageChannel('https://chatgpt.example.invalid', 't' * 40, Mock())
+        real_channel.submit = Mock(return_value={
+            'accepted': True,
+            'state': 'completed',
+            'call_id': 'call-multi-1',
+            'session_id': 'sess-multi',
+            'provider_response_id': 'resp_multi',
+        })
+        real_channel.results = Mock(return_value=(
+            [(self.image, 'image/png'), (img2, 'image/png')],
+            {'session_id': 'sess-multi', 'provider_response_id': 'resp_multi'},
+        ))
+        self.queue.chatgpt_channel = real_channel
+        job = self.job(session_id='sess-multi', allow_multi_image=True)
+        self.queue._execute_channel(job)
+        rec = self.tasks.get(job.task_id)
+        primary = self.artifacts.get(rec.artifact_id, 'project-test')
+        extra_ids = primary.metadata.get('extra_artifact_ids')
+        self.assertEqual(len(extra_ids), 1)
+        extra = self.artifacts.get(extra_ids[0], 'project-test')
+        self.assertEqual(self.artifacts.content_path(extra).read_bytes(), img2)
+        self.assertEqual(extra.metadata['session_id'], 'sess-multi')
 
 
 class ChannelWorkerFailureTests(unittest.IsolatedAsyncioTestCase):
