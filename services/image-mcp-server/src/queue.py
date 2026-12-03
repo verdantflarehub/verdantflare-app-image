@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import time
 import hashlib
 import json
 import threading
 import base64
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Coroutine
 
 from .artifacts import ArtifactStore
@@ -52,26 +54,54 @@ def _image_storage_type(data: bytes) -> tuple[str, str]:
 
 
 class _DynamicConcurrencyGate:
-    """Thread-safe dynamic concurrency gate (1..20, default 4) synced from ChatGPT channel."""
+    """Thread-safe & async-aware dynamic concurrency gate (1..20, default 4) synced from ChatGPT channel."""
 
     def __init__(self, initial_limit: int = 4) -> None:
         self._cond = threading.Condition()
         self._limit = max(1, min(20, int(initial_limit)))
         self._active = 0
+        self._async_active = 0
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._async_cond: asyncio.Condition | None = None
+
+    def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        with self._cond:
+            if self._loop is not loop:
+                self._loop = loop
+                self._async_cond = asyncio.Condition()
 
     @property
     def limit(self) -> int:
         with self._cond:
             return self._limit
 
+    def _notify_async_on_loop(self) -> None:
+        cond = self._async_cond
+        if cond is None:
+            return
+        async def _wake() -> None:
+            async with cond:
+                cond.notify_all()
+        try:
+            asyncio.get_running_loop().create_task(_wake())
+        except RuntimeError:
+            pass
+
     def update_limit(self, new_limit: Any) -> None:
         if isinstance(new_limit, bool) or not isinstance(new_limit, int):
             return
         clamped = max(1, min(20, new_limit))
+        loop_to_notify: asyncio.AbstractEventLoop | None = None
         with self._cond:
             if clamped != self._limit:
                 self._limit = clamped
                 self._cond.notify_all()
+                loop_to_notify = self._loop
+        if loop_to_notify is not None:
+            try:
+                loop_to_notify.call_soon_threadsafe(self._notify_async_on_loop)
+            except RuntimeError:
+                pass
 
     @contextmanager
     def hold(self):
@@ -85,6 +115,23 @@ class _DynamicConcurrencyGate:
             with self._cond:
                 self._active -= 1
                 self._cond.notify_all()
+
+    @asynccontextmanager
+    async def hold_async(self):
+        loop = asyncio.get_running_loop()
+        self.bind_loop(loop)
+        cond = self._async_cond
+        assert cond is not None
+        async with cond:
+            while self._async_active >= self.limit:
+                await cond.wait()
+            self._async_active += 1
+        try:
+            yield
+        finally:
+            async with cond:
+                self._async_active -= 1
+                cond.notify_all()
 
 
 from .providers import google_flow
@@ -121,12 +168,14 @@ class TaskQueueManager:
         self.codex_provider = codex_provider
         self.gemini_provider = gemini_provider
         self.flow_channel = flow_channel
-        self.flow_sem = asyncio.Semaphore(1)
+        flow_limit = max(1, int(os.getenv("GOOGLE_FLOW_IMAGE_MAX_CONCURRENCY", "2")))
+        self.flow_sem = asyncio.Semaphore(flow_limit)
         self.google_channel = google_channel
         self.chatgpt_channel = chatgpt_channel
         self.grok_channel = grok_channel
         self.apimart_channel = apimart_channel
-        self.apimart_sem = asyncio.Semaphore(max(1, int(os.getenv("APIMART_IMAGE_MAX_CONCURRENCY", "4"))))
+        apimart_limit = max(1, int(os.getenv("APIMART_IMAGE_MAX_CONCURRENCY", "4")))
+        self.apimart_sem = asyncio.Semaphore(apimart_limit)
         self.google_authorize = google_authorize
         self.channel_directory = channel_directory
         self.google_lock = threading.Lock()
@@ -134,7 +183,8 @@ class TaskQueueManager:
         self._task_locks_guard = threading.Lock()
         self._task_locks: dict[str, threading.Lock] = {}
         self.grok_provider = GrokImageProvider()
-        self.grok_sem = asyncio.Semaphore(max(1, int(os.getenv("XAI_IMAGE_MAX_CONCURRENCY", "1"))))
+        grok_limit = max(1, int(os.getenv("XAI_IMAGE_MAX_CONCURRENCY", "1")))
+        self.grok_sem = asyncio.Semaphore(grok_limit)
         self.grok_lock = threading.Lock()
         self.moss_provider = moss_provider or MossProvider()
         self.moss_gpu = moss_gpu or GpuCoordinator.from_environment()
@@ -142,19 +192,46 @@ class TaskQueueManager:
         if getattr(self.tasks, "db_path", None):
             from pathlib import Path
             self.scheduler.configure_journal(Path(self.tasks.db_path).parent / "gpu_pending_releases.json")
-        self.moss_sem = asyncio.Semaphore(max(1, int(os.getenv("MOSS_IMAGE_MAX_CONCURRENCY", "1"))))
+        moss_limit = max(1, int(os.getenv("MOSS_IMAGE_MAX_CONCURRENCY", "1")))
+        self.moss_sem = asyncio.Semaphore(moss_limit)
         self.comfyui_provider = comfyui_provider or ComfyUIWorkflowProvider()
-        self.comfyui_sem = asyncio.Semaphore(max(1, int(os.getenv("COMFYUI_IMAGE_MAX_CONCURRENCY", "4"))))
+        comfyui_limit = max(1, int(os.getenv("COMFYUI_IMAGE_MAX_CONCURRENCY", "4")))
+        self.comfyui_sem = asyncio.Semaphore(comfyui_limit)
 
         codex_limit = max(1, min(20, int(os.environ.get("CODEX_MAX_CONCURRENCY", "20"))))
-        gemini_limit = int(os.environ.get("GEMINI_MAX_CONCURRENCY", "5"))
+        gemini_limit = max(1, int(os.environ.get("GEMINI_MAX_CONCURRENCY", "5")))
         worker_count = max(1, int(os.environ.get("IMAGE_QUEUE_WORKERS", "20")))
 
         self.codex_sem = asyncio.Semaphore(codex_limit)
         self.gemini_sem = asyncio.Semaphore(gemini_limit)
         self.worker_count = worker_count
+        self._channel_worker_counts: dict[str, int] = {
+            "codex": codex_limit,
+            "gemini": gemini_limit,
+            "apimart": apimart_limit,
+            "grok": grok_limit,
+            "google-flow": flow_limit,
+            "moss-image": moss_limit,
+            "comfyui": comfyui_limit,
+        }
+        min_exec_threads = sum(self._channel_worker_counts.values()) + 4
+        exec_threads = max(32, min_exec_threads, int(os.environ.get("IMAGE_EXEC_THREADS", "32")))
+        self._exec_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=exec_threads,
+            thread_name_prefix="img-exec",
+        )
+        self._stale_reconcile_seconds = max(
+            60.0, float(os.environ.get("IMAGE_STALE_RECONCILE_SECONDS", "1800"))
+        )
+        self._low_freq_reconcile_seconds = max(
+            5.0, min(60.0, float(os.environ.get("IMAGE_LOW_FREQ_RECONCILE_SECONDS", "60")))
+        )
+        self._last_low_freq_reconcile_at: float = 0.0
 
         self._queue: asyncio.Queue[TaskJob] = asyncio.Queue()
+        self._channel_queues: dict[str, asyncio.Queue[TaskJob]] = {
+            eng: asyncio.Queue() for eng in self._channel_worker_counts
+        }
         self._worker_tasks: list[asyncio.Task] = []
         self._running = False
         self._caps_lock = threading.Lock()
@@ -166,6 +243,7 @@ class TaskQueueManager:
         if self._running:
             return
         self._running = True
+        self.chatgpt_gate.bind_loop(asyncio.get_running_loop())
 
         # 1. 恢复异常退出的运行中任务
         recovered = self.tasks.recover_hanging_tasks()
@@ -174,12 +252,15 @@ class TaskQueueManager:
         if recovered > 0:
             print(f"⚠️ [TaskQueue] 保留 {recovered} 个原调用结果未知的任务；未重新提交")
 
-        # 2. 启动 Worker 协程池（移除 15s 后台定时轮询 _collect_grok / _collect_channels，改为手动统一清理）
-        for i in range(self.worker_count):
-            task = asyncio.create_task(self._worker_loop(i))
-            self._worker_tasks.append(task)
+        # 2. 按渠道启动独立 Worker 协程池，杜绝跨渠道队头阻塞
+        for eng, count in self._channel_worker_counts.items():
+            q = self._channel_queues[eng]
+            for i in range(count):
+                task = asyncio.create_task(self._worker_loop(i, engine=eng, queue=q))
+                self._worker_tasks.append(task)
         if self.flow_channel:
             self._worker_tasks.append(asyncio.create_task(self._collect_flow()))
+        self._worker_tasks.append(asyncio.create_task(self._collect_channels()))
         self._worker_tasks.append(asyncio.create_task(self._idle_moss()))
 
         # 3. 恢复历史未消费的 queued 任务
@@ -188,7 +269,7 @@ class TaskQueueManager:
             action = rec.request_params.get("action", "generate")
             await self.enqueue(rec.task_id, rec.project_id, rec.engine, action, rec.request_params)
 
-        print(f"[TaskQueue] 队列调度器启动完毕 (Workers: {self.worker_count})")
+        print(f"[TaskQueue] 队列调度器启动完毕 (Per-Channel Workers: {sum(self._channel_worker_counts.values())})")
 
     async def stop(self) -> None:
         self._running = False
@@ -214,7 +295,12 @@ class TaskQueueManager:
             action=action,
             params=params,
         )
-        await self._queue.put(job)
+        eng = engine.lower()
+        if self._worker_tasks:
+            target_queue = self._channel_queues.get(eng, self._queue)
+        else:
+            target_queue = self._queue
+        await target_queue.put(job)
 
     def prepare(self, engine, project_id, params):
         if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow"}:
@@ -568,103 +654,139 @@ class TaskQueueManager:
             raise ValueError("unsupported_engine")
         return self.gemini_sem if eng == "gemini" else self.codex_sem
 
-    async def _worker_loop(self, worker_id: int) -> None:
+    async def _worker_loop(
+        self,
+        worker_id: int,
+        *,
+        engine: str | None = None,
+        queue: asyncio.Queue[TaskJob] | None = None,
+    ) -> None:
+        active_queue = queue if queue is not None else self._queue
         while self._running:
             try:
-                job = await self._queue.get()
+                job = await active_queue.get()
             except asyncio.CancelledError:
                 break
 
             sem = self._get_semaphore(job.engine)
-            # 等待对应 AI 通道的并发槽位
-            async with sem:
+            is_chatgpt_channel = job.params.get("channel_runtime") == "chatgpt-channel-v1"
+            slot_ctx = self.chatgpt_gate.hold_async() if is_chatgpt_channel else sem
+            # 在事件循环侧异步等待目标渠道并发槽位，绝不在执行线程内阻塞
+            async with slot_ctx:
                 start_time = time.time()
-                if not self.tasks.claim_task(job.task_id):
-                    self._queue.task_done()
-                    continue
                 loop = asyncio.get_running_loop()
+                if not await loop.run_in_executor(self._exec_pool, self.tasks.claim_task, job.task_id):
+                    active_queue.task_done()
+                    continue
 
                 try:
                     if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
-                        await loop.run_in_executor(None, self._execute_channel, job)
+                        await loop.run_in_executor(self._exec_pool, self._execute_channel, job)
                         continue
                     elif job.engine == "grok":
-                        await loop.run_in_executor(None, self._execute_grok, job)
+                        await loop.run_in_executor(self._exec_pool, self._execute_grok, job)
                     elif job.engine == "moss-image":
-                        await loop.run_in_executor(None, self._execute_moss, job)
+                        await loop.run_in_executor(self._exec_pool, self._execute_moss, job)
                     elif job.engine == "comfyui":
-                        await loop.run_in_executor(None, self._execute_comfyui, job)
+                        await loop.run_in_executor(self._exec_pool, self._execute_comfyui, job)
                     elif job.action == "generate":
-                        await loop.run_in_executor(None, self._execute_generate, job)
+                        await loop.run_in_executor(self._exec_pool, self._execute_generate, job)
                     elif job.action in ("edit", "inpaint"):
-                        await loop.run_in_executor(None, self._execute_edit, job)
+                        await loop.run_in_executor(self._exec_pool, self._execute_edit, job)
                     else:
                         raise ValueError(f"未知的任务动作: {job.action}")
 
                     duration = round(time.time() - start_time, 2)
-                    self.tasks.update_status(
-                        job.task_id,
-                        status="completed",
-                        duration_seconds=duration,
+                    await loop.run_in_executor(
+                        self._exec_pool,
+                        lambda: self.tasks.update_status(
+                            job.task_id,
+                            status="completed",
+                            duration_seconds=duration,
+                        ),
                     )
                     print(f"[TaskQueue] 任务成功: {job.task_id} (action: {job.action}, engine: {job.engine}) 耗时: {duration}s", flush=True)
                 except Exception as exc:
                     duration = round(time.time() - start_time, 2)
                     if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
-                        record = self.tasks.get(job.task_id)
+                        record = await loop.run_in_executor(self._exec_pool, self.tasks.get, job.task_id)
                         # This worker owns the claimed task. The submit fence is
                         # persisted before any POST, so a missing phase proves
                         # this attempt failed before sending. Never apply this
                         # inference to recovered tasks after a process restart.
                         if record.phase is None:
-                            self.tasks.update_status(job.task_id, 'failed',
-                                error='channel_preparation_failed', phase='failed',
-                                duration_seconds=duration)
+                            await loop.run_in_executor(
+                                self._exec_pool,
+                                lambda: self.tasks.update_status(
+                                    job.task_id, 'failed',
+                                    error='channel_preparation_failed', phase='failed',
+                                    duration_seconds=duration,
+                                ),
+                            )
                         elif record.status == 'running':
-                            self.tasks.update_status(job.task_id, 'running',
-                                error='channel_recovery_pending',
-                                phase='collecting' if record.phase == 'collecting' else 'submission_unknown')
+                            await loop.run_in_executor(
+                                self._exec_pool,
+                                lambda: self.tasks.update_status(
+                                    job.task_id, 'running',
+                                    error='channel_recovery_pending',
+                                    phase='collecting' if record.phase == 'collecting' else 'submission_unknown',
+                                ),
+                            )
                         continue
                     if job.engine == "grok":
                         code = exc.code if isinstance(exc, GrokError) else "collection_unavailable"
                         uncertain = not isinstance(exc, GrokError) or exc.uncertain
                         journal = self._grok_journal(job.task_id)
                         phase = "collect_retry" if journal.with_suffix(".json").exists() else "submission_unknown"
-                        self.tasks.update_status(job.task_id, "running" if uncertain else "failed",
-                                                 error=code, phase=phase if uncertain else "failed")
+                        await loop.run_in_executor(
+                            self._exec_pool,
+                            lambda: self.tasks.update_status(
+                                job.task_id, "running" if uncertain else "failed",
+                                error=code, phase=phase if uncertain else "failed",
+                            ),
+                        )
                         continue
                     if job.engine == "comfyui":
                         code = exc.code if isinstance(exc, ComfyUIProviderError) else "comfyui_execution_failed"
                         uncertain = isinstance(exc, ComfyUIProviderError) and exc.uncertain
                         journal = self._comfyui_journal(job.task_id)
                         cancel_marker = journal.with_suffix(".cancel")
-                        cur_rec = self.tasks.get(job.task_id)
+                        cur_rec = await loop.run_in_executor(self._exec_pool, self.tasks.get, job.task_id)
                         cancel_requested = cancel_marker.exists() or cur_rec.error == "cancel_requested" or cur_rec.phase == "canceling"
                         if not uncertain and cancel_requested and code in {"canceled_by_caller", "comfyui_execution_cancelled"}:
-                            self.tasks.update_status(
-                                job.task_id,
-                                "canceled",
-                                error="canceled_by_caller",
-                                phase="canceled",
-                                duration_seconds=duration,
+                            await loop.run_in_executor(
+                                self._exec_pool,
+                                lambda: self.tasks.update_status(
+                                    job.task_id,
+                                    "canceled",
+                                    error="canceled_by_caller",
+                                    phase="canceled",
+                                    duration_seconds=duration,
+                                ),
                             )
                             continue
                         if uncertain and cancel_requested:
-                            self.tasks.update_status(
-                                job.task_id,
-                                "running",
-                                error="cancel_requested",
-                                phase="canceling",
-                                duration_seconds=None,
+                            await loop.run_in_executor(
+                                self._exec_pool,
+                                lambda: self.tasks.update_status(
+                                    job.task_id,
+                                    "running",
+                                    error="cancel_requested",
+                                    phase="canceling",
+                                    duration_seconds=None,
+                                ),
                             )
                             continue
                         phase = "collect_retry" if journal.exists() else "submission_unknown"
-                        self.tasks.update_status(
-                            job.task_id,
-                            "running" if uncertain else "failed",
-                            error=code,
-                            phase=phase if uncertain else "failed",
-                            duration_seconds=None if uncertain else duration,
+                        await loop.run_in_executor(
+                            self._exec_pool,
+                            lambda: self.tasks.update_status(
+                                job.task_id,
+                                "running" if uncertain else "failed",
+                                error=code,
+                                phase=phase if uncertain else "failed",
+                                duration_seconds=None if uncertain else duration,
+                            ),
                         )
                         continue
                     err_msg = (
@@ -673,15 +795,18 @@ class TaskQueueManager:
                         else str(exc)
                     )
                     print(f"[TaskQueue] 任务失败: {job.task_id} (action: {job.action}, engine: {job.engine}, model: {job.params.get('model')}) 耗时: {duration}s, 错误详情: {err_msg}", flush=True)
-                    self.tasks.update_status(
-                        job.task_id,
-                        status="failed",
-                        error=err_msg,
-                        phase="failed",
-                        duration_seconds=duration,
+                    await loop.run_in_executor(
+                        self._exec_pool,
+                        lambda: self.tasks.update_status(
+                            job.task_id,
+                            status="failed",
+                            error=err_msg,
+                            phase="failed",
+                            duration_seconds=duration,
+                        ),
                     )
                 finally:
-                    self._queue.task_done()
+                    active_queue.task_done()
 
     @staticmethod
     def _format_channel_failure(result: dict[str, Any]) -> str:
@@ -714,12 +839,11 @@ class TaskQueueManager:
     def _execute_channel(self, job, recovery=False):
         if job.engine == "google-flow":
             return self.flow_channel.execute(self, job, recovery)
-        # The worker and collector serialize collection per task; ChatGPT channel
-        # tasks run concurrently up to the channel-configured concurrent_limit (1..20, default 4).
+        # Channel concurrency is governed asynchronously on the event loop;
+        # execution threads only hold per-task locks to serialize submit/recover.
         runtime = job.params.get('channel_runtime')
         is_chatgpt = runtime == 'chatgpt-channel-v1'
-        outer_ctx = self.chatgpt_gate.hold() if is_chatgpt else self.google_lock
-        with outer_ctx, self._task_lock(job.task_id):
+        with self._task_lock(job.task_id):
             record = self.tasks.get(job.task_id)
             if record.status != 'running':
                 return
@@ -829,31 +953,80 @@ class TaskQueueManager:
                     error='submission_unknown' if result['accepted'] is None else '',
                     phase='submission_unknown' if result['accepted'] is None else 'channel_running')
 
+    def _is_low_freq_reconcile_task(self, rec: TaskRecord, now_epoch: float) -> bool:
+        if rec.phase in {"submission_unknown", "collect_retry", "canceling"}:
+            return True
+        ts = rec.execution_started_at or rec.created_at
+        if ts:
+            try:
+                started = datetime.fromisoformat(ts)
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                if (now_epoch - started.timestamp()) > self._stale_reconcile_seconds:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
+    async def _collect_channels_once(self, *, now_mono: float | None = None, now_epoch: float | None = None) -> tuple[int, int]:
+        loop = asyncio.get_running_loop()
+        mono = time.monotonic() if now_mono is None else now_mono
+        epoch = time.time() if now_epoch is None else now_epoch
+        records, _ = await loop.run_in_executor(
+            self._exec_pool,
+            lambda: self.tasks.list_tasks(status='running', limit=10000, include_nsfw=True),
+        )
+        run_low_freq = (mono - self._last_low_freq_reconcile_at) >= self._low_freq_reconcile_seconds
+        high_freq_targets: list[TaskRecord] = []
+        low_freq_targets: list[TaskRecord] = []
+        for record in records:
+            runtime = record.request_params.get('channel_runtime')
+            if runtime not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
+                continue
+            if not record.phase:
+                continue
+            if self._is_low_freq_reconcile_task(record, epoch):
+                if run_low_freq:
+                    low_freq_targets.append(record)
+            elif record.phase == 'channel_running':
+                high_freq_targets.append(record)
+        if run_low_freq:
+            self._last_low_freq_reconcile_at = mono
+
+        async def _probe_one(rec: TaskRecord) -> None:
+            try:
+                await loop.run_in_executor(self._exec_pool, self._recover_channel_unknown, rec)
+            except Exception:
+                pass
+
+        all_targets = high_freq_targets + low_freq_targets
+        if all_targets:
+            await asyncio.gather(*(_probe_one(r) for r in all_targets))
+        return len(high_freq_targets), len(low_freq_targets)
+
     async def _collect_flow(self):
         while self._running:
-            records, _ = self.tasks.list_tasks(engine="google-flow", status="running", limit=10000, include_nsfw=True)
-            for rec in records:
-                if rec.phase:
-                    try:
-                        await asyncio.to_thread(self._recover_channel_unknown, rec)
-                    except Exception:
-                        continue
-            await asyncio.sleep(15)
+            await asyncio.sleep(3)
+            loop = asyncio.get_running_loop()
+            records, _ = await loop.run_in_executor(
+                self._exec_pool,
+                lambda: self.tasks.list_tasks(engine="google-flow", status="running", limit=10000, include_nsfw=True),
+            )
+            now_epoch = time.time()
+            targets = [
+                rec for rec in records
+                if rec.phase == "channel_running" and not self._is_low_freq_reconcile_task(rec, now_epoch)
+            ]
+            if targets:
+                await asyncio.gather(*(loop.run_in_executor(self._exec_pool, self._recover_channel_unknown, rec) for rec in targets), return_exceptions=True)
 
     async def _collect_channels(self):
         while self._running:
-            await asyncio.sleep(15)
-            records, _ = self.tasks.list_tasks(status='running', limit=10000, include_nsfw=True)
-            for record in records:
-                if record.request_params.get('channel_runtime') not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
-                    continue
-                try:
-                    await asyncio.to_thread(self._execute_channel, TaskJob(record.task_id,
-                        record.project_id, record.engine, record.request_params['action'],
-                        record.request_params), True)
-                except Exception:
-                    # Read/collection failure never re-enqueues a generation POST.
-                    pass
+            await asyncio.sleep(3)
+            try:
+                await self._collect_channels_once()
+            except Exception:
+                pass
 
     def _recover_channel_unknown(self, rec: TaskRecord) -> None:
         runtime = rec.request_params.get("channel_runtime")

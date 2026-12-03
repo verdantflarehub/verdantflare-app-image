@@ -198,15 +198,16 @@ class FlowChannel(ImageChannel):
         if any(version.get(k)!=v for k,v in expected.items()):
             raise ValueError("artifact_receipt_mismatch")
         ref = {k:str(UUID(version[k])) for k in ("artifact_id","store_id","version_id")}
-        path = url + "/v2/artifacts/" + ref["version_id"] + "/content"
-        with self.client.stream("GET", path, params={"store_id": ref["store_id"], "artifact_id": ref["artifact_id"]},
-                                headers=headers | {"X-Request-Id": new_uuid7()}, follow_redirects=False) as response:
-            response.raise_for_status()
-            offset = 0
-            for chunk in response.iter_bytes(chunk_size=65536):
-                if data[offset:offset + len(chunk)] != chunk:
+        if os.environ.get("IMAGE_ARTIFACT_VERIFY_READBACK", "").strip() == "1":
+            path = url + "/v2/artifacts/" + ref["version_id"] + "/content"
+            with self.client.stream("GET", path, params={"store_id": ref["store_id"], "artifact_id": ref["artifact_id"]},
+                                    headers=headers | {"X-Request-Id": new_uuid7()}, follow_redirects=False) as response:
+                response.raise_for_status()
+                offset = 0
+                for chunk in response.iter_bytes(chunk_size=65536):
+                    if data[offset:offset + len(chunk)] != chunk:
+                        raise ValueError("artifact_readback_mismatch")
+                    offset += len(chunk)
+                if offset != len(data):
                     raise ValueError("artifact_readback_mismatch")
-                offset += len(chunk)
-            if offset != len(data):
-                raise ValueError("artifact_readback_mismatch")
         return ref

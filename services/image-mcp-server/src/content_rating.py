@@ -111,6 +111,11 @@ class _ClosingConnection(sqlite3.Connection):
             self.close()
 
 
+_RATING_READY_LOCK = threading.Lock()
+_RATING_READY_PATHS: set[str] = set()
+_RATING_DDL_INIT_COUNT = 0
+
+
 class ContentRatingStore:
     def __init__(self, db_path: Path, domain: str = "image") -> None:
         self.db_path = db_path
@@ -130,14 +135,21 @@ class ContentRatingStore:
         return conn
 
     def ensure_ready(self) -> None:
-        if self._ready and self.db_path.exists():
+        global _RATING_DDL_INIT_COUNT
+        key = str(self.db_path.resolve())
+        if (self._ready or key in _RATING_READY_PATHS) and self.db_path.exists():
+            self._ready = True
             return
         with self._ready_lock:
-            if self._ready and self.db_path.exists():
+            if (self._ready or key in _RATING_READY_PATHS) and self.db_path.exists():
+                self._ready = True
                 return
             with self._get_conn() as conn:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.executescript(CONTENT_RATING_SCHEMA_SQL)
+            with _RATING_READY_LOCK:
+                _RATING_READY_PATHS.add(key)
+                _RATING_DDL_INIT_COUNT += 1
             self._ready = True
 
     def _row_to_dict(self, row: sqlite3.Row | None) -> dict[str, Any]:

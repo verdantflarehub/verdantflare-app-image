@@ -144,6 +144,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
 
 _INIT_LOCKS_GUARD = threading.Lock()
 _INIT_LOCKS: dict[str, threading.RLock] = {}
+_READY_DB_PATHS: set[str] = set()
+_DDL_INIT_COUNT = 0
 
 
 def _init_lock_for(db_path: Path) -> threading.RLock:
@@ -154,6 +156,14 @@ def _init_lock_for(db_path: Path) -> threading.RLock:
             lock = threading.RLock()
             _INIT_LOCKS[key] = lock
         return lock
+
+
+def reset_ready_cache(db_path: Path | None = None) -> None:
+    with _INIT_LOCKS_GUARD:
+        if db_path is None:
+            _READY_DB_PATHS.clear()
+        else:
+            _READY_DB_PATHS.discard(str(db_path.resolve()))
 
 
 class TaskStore:
@@ -202,8 +212,14 @@ class TaskStore:
         return conn
 
     def ensure_ready(self) -> None:
+        global _DDL_INIT_COUNT
+        key = str(self.db_path.resolve())
+        if key in _READY_DB_PATHS and self.db_path.exists():
+            return
         from .content_rating import CONTENT_RATING_SCHEMA_SQL
         with _init_lock_for(self.db_path):
+            if key in _READY_DB_PATHS and self.db_path.exists():
+                return
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = self._get_conn()
             try:
@@ -226,6 +242,9 @@ class TaskStore:
                         if column not in columns:
                             conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
                     conn.commit()
+                with _INIT_LOCKS_GUARD:
+                    _READY_DB_PATHS.add(key)
+                    _DDL_INIT_COUNT += 1
             finally:
                 conn.close()
 
@@ -417,9 +436,14 @@ class TaskStore:
                 (status, now, current_art, current_err, current_dur, phase if phase is not None else row["phase"], task_id),
             )
             conn.commit()
+            updated_row = conn.execute(
+                "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            updated = TaskRecord.from_row(updated_row)
 
         self.notify_task_updated(task_id)
-        return self.get(task_id)
+        return updated
 
     def list_tasks(
         self,

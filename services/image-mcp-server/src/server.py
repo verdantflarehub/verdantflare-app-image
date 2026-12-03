@@ -407,7 +407,8 @@ def artifact_import(
 
 @mcp.tool(name="image.capabilities")
 def image_capabilities() -> types.CallToolResult:
-    return _result({**queue_manager.capabilities(), "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
+    caps = queue_manager.capabilities(allow_stale=True)
+    return _result({**caps, "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
 
 
 imports = ImportStore(artifacts)
@@ -479,7 +480,8 @@ async def api_capabilities(request: Request) -> JSONResponse:
     from .dashboard import check_auth
     if not check_auth(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
-    return JSONResponse({**queue_manager.capabilities(), "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
+    caps = await asyncio.to_thread(queue_manager.capabilities, allow_stale=True)
+    return JSONResponse({**caps, "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
 
 
 @mcp.tool(name="image.generate")
@@ -634,8 +636,9 @@ async def image_generate(
         params["mask"] = mask
     if prefer_4k is not None:
         params["prefer_4k"] = prefer_4k
-    params = queue_manager.prepare(engine, project_id, params)
-    task = tasks.create(
+    params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    task = await asyncio.to_thread(
+        tasks.create,
         project_id=project_id,
         idempotency_key=idempotency_key,
         engine=engine,
@@ -846,8 +849,9 @@ async def image_edit(
     )
     if effective_budget is not None:
         params["budget_limit"] = effective_budget
-    params = queue_manager.prepare(engine, project_id, params)
-    task = tasks.create(
+    params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    task = await asyncio.to_thread(
+        tasks.create,
         project_id=project_id,
         idempotency_key=idempotency_key,
         engine=engine,
@@ -929,8 +933,9 @@ async def image_inpaint(
     )
     if effective_budget is not None:
         params["budget_limit"] = effective_budget
-    params = queue_manager.prepare(engine, project_id, params)
-    task = tasks.create(
+    params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    task = await asyncio.to_thread(
+        tasks.create,
         project_id=project_id,
         idempotency_key=idempotency_key,
         engine=engine,
@@ -1149,10 +1154,20 @@ async def _wait_for_task(
     raw_timeout = IMAGE_WAIT_DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
     clamped = max(0.0, min(raw_timeout, IMAGE_WAIT_MAX_TIMEOUT_SECONDS))
 
-    task = tasks.get(task_id)
-    _authorize_task_operation(task, require_write=False)
-    if _is_task_nsfw(task.task_id, task.artifact_id):
-        raise TaskNotFound(f"NOT_FOUND: {task_id}")
+    def _initial_check():
+        rec = tasks.get(task_id)
+        _authorize_task_operation(rec, require_write=False)
+        if _is_task_nsfw(rec.task_id, rec.artifact_id):
+            raise TaskNotFound(f"NOT_FOUND: {task_id}")
+        return rec
+
+    def _poll_once():
+        rec = _refresh_attention_task(tasks.get(task_id))
+        if _is_task_nsfw(rec.task_id, rec.artifact_id):
+            raise TaskNotFound(f"NOT_FOUND: {task_id}")
+        return rec
+
+    await asyncio.to_thread(_initial_check)
 
     loop = asyncio.get_running_loop()
     event = asyncio.Event()
@@ -1161,20 +1176,18 @@ async def _wait_for_task(
     try:
         while True:
             event.clear()
-            task = _refresh_attention_task(tasks.get(task_id))
-            if _is_task_nsfw(task.task_id, task.artifact_id):
-                raise TaskNotFound(f"NOT_FOUND: {task_id}")
+            task = await asyncio.to_thread(_poll_once)
             if task.status in _TERMINAL_TASK_STATUSES or task.phase in _ATTENTION_TASK_PHASES:
-                payload = _build_status_payload(task, include_result=True)
+                payload = await asyncio.to_thread(_build_status_payload, task, include_result=True)
                 payload["timed_out"] = False
                 return payload
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                payload = _build_status_payload(task, include_result=True)
+                payload = await asyncio.to_thread(_build_status_payload, task, include_result=True)
                 payload["timed_out"] = True
                 return payload
             try:
-                await asyncio.wait_for(event.wait(), timeout=min(remaining, 5.0))
+                await asyncio.wait_for(event.wait(), timeout=min(remaining, 2.0))
             except asyncio.TimeoutError:
                 pass
     finally:
