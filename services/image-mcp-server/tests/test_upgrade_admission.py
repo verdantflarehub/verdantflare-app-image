@@ -119,6 +119,17 @@ class UpgradeAdmissionTests(unittest.TestCase):
         self.store.delete_task(task.task_id)
         self.assertEqual(self.store.upgrade_admission(self.operation)["phase"], "held")
 
+    def test_stale_cancel_cannot_reopen_a_completed_task_after_hold(self):
+        task = self.new_task("concurrent-cancel")
+        self.assertTrue(self.store.claim_task(task.task_id))
+        self.store.update_status(task.task_id, "completed")
+        self.assertEqual(self.store.upgrade_admission(self.operation)["phase"], "held")
+        current = self.store.update_status(
+            task.task_id, "running", phase="canceling", expected_status="running",
+        )
+        self.assertEqual(current.status, "completed")
+        self.assertIsNone(self.store.begin_task_recovery(task.task_id))
+
     def test_internal_http_requires_its_own_credential_and_bounds_input(self):
         app = Starlette(routes=[Route("/internal/upgrade-drain", internal_upgrade_drain, methods=["POST"])])
         app.state.tasks = self.store

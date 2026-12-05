@@ -341,7 +341,8 @@ class TaskStore:
         with self._get_conn() as conn:
             result = conn.execute(
                 "INSERT INTO image_execution_activity SELECT ?, 'worker', task_id, ? FROM tasks "
-                "WHERE task_id=? AND status='running'",
+                "WHERE task_id=? AND status='running' AND NOT EXISTS "
+                "(SELECT 1 FROM upgrade_admission WHERE phase='held')",
                 (activity_id, _ACTIVITY_OWNER, task_id),
             )
         return activity_id if result.rowcount else None
@@ -562,6 +563,8 @@ class TaskStore:
         error: str | None = None,
         duration_seconds: float | None = None,
         phase: str | None = None,
+        *,
+        expected_status: str | None = None,
     ) -> TaskRecord:
         self.ensure_ready()
         with self._get_conn() as conn:
@@ -571,6 +574,8 @@ class TaskStore:
             row = cur.fetchone()
             if not row:
                 raise TaskNotFound(f"任务未找到: {task_id}")
+            if expected_status is not None and row["status"] != expected_status:
+                return TaskRecord.from_row(row)
 
             current_art = artifact_id if artifact_id is not None else row["artifact_id"]
             current_err = error if error is not None else row["error"]

@@ -1050,17 +1050,18 @@ async def api_delete_task(request: Request) -> Response:
                 except Exception:
                     outcome = None
                 if outcome is None or not outcome.confirmed_terminal:
-                    tasks_store.update_status(
+                    updated = tasks_store.update_status(
                         task_id,
                         "running",
                         error="cancel_requested",
                         phase="canceling",
+                        expected_status="running",
                     )
                     return JSONResponse(
                         {
                             "error": "task_cancel_pending",
-                            "status": "running",
-                            "phase": "canceling",
+                            "status": updated.status,
+                            "phase": updated.phase,
                             "task_id": task_id,
                         },
                         status_code=409,

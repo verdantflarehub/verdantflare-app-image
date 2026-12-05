@@ -1347,6 +1347,7 @@ class TaskQueueManager:
                                 "running",
                                 error="cancel_requested",
                                 phase="canceling",
+                                expected_status="running",
                             )
                         except Exception:
                             pass
@@ -1511,13 +1512,16 @@ class TaskQueueManager:
                 if outcome.terminal_status == "completed" and not rec.artifact_id:
                     pass
                 elif outcome.terminal_status == "failed":
-                    self.tasks.update_status(rec.task_id, "failed", error="comfyui_execution_failed", phase="failed")
+                    self.tasks.update_status(rec.task_id, "failed", error="comfyui_execution_failed", phase="failed",
+                                             expected_status="running")
                     return
                 else:
-                    self.tasks.update_status(rec.task_id, "canceled", error="canceled_by_caller", phase="canceled")
+                    self.tasks.update_status(rec.task_id, "canceled", error="canceled_by_caller", phase="canceled",
+                                             expected_status="running")
                     return
             else:
-                self.tasks.update_status(rec.task_id, "running", error="cancel_requested", phase="canceling")
+                self.tasks.update_status(rec.task_id, "running", error="cancel_requested", phase="canceling",
+                                         expected_status="running")
                 return
 
         lock = self._task_lock(rec.task_id)

@@ -1441,14 +1441,15 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
                 "running",
                 error="cancel_requested",
                 phase="canceling",
+                expected_status="running",
             )
             return _result(
                 {
                     "task_id": updated.task_id,
                     "status": updated.status,
                     "phase": updated.phase,
-                    "canceled": False,
-                    "cancel_pending": True,
+                    "canceled": updated.status == "canceled",
+                    "cancel_pending": updated.status == "running",
                     "reason": outcome.reason,
                 }
             )
@@ -1468,6 +1469,7 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
                 "failed",
                 error="comfyui_execution_failed",
                 phase="failed",
+                expected_status="running",
             )
             return _result(
                 {
@@ -1476,8 +1478,10 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
                     "canceled": False,
                 }
             )
-    updated = tasks.update_status(task.task_id, "canceled", error="canceled_by_caller", phase="canceled")
-    return _result({"task_id": updated.task_id, "status": updated.status, "canceled": True})
+    updated = tasks.update_status(
+        task.task_id, "canceled", error="canceled_by_caller", phase="canceled", expected_status="running",
+    )
+    return _result({"task_id": updated.task_id, "status": updated.status, "canceled": updated.status == "canceled"})
 
 
 @mcp.tool(name="image.result")
