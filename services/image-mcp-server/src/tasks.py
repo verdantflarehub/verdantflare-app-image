@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +25,10 @@ class TaskConflict(Exception):
 class TaskAdmissionClosed(ValueError):
     def __init__(self):
         super().__init__("image_upgrade_draining")
+
+
+class TaskStillExecuting(Exception):
+    pass
 
 
 UPGRADE_DRAIN_TIMEOUT_SECONDS = 120
@@ -159,6 +164,13 @@ CREATE TABLE IF NOT EXISTS upgrade_admission_outcomes (
     operation_id TEXT PRIMARY KEY,
     phase TEXT NOT NULL CHECK (phase IN ('released', 'expired'))
 );
+CREATE TABLE IF NOT EXISTS image_execution_activity (
+    activity_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('batch', 'faceswap', 'worker')),
+    task_id TEXT,
+    owner TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_image_execution_task ON image_execution_activity(task_id);
 """
 
 
@@ -166,6 +178,7 @@ _INIT_LOCKS_GUARD = threading.Lock()
 _INIT_LOCKS: dict[str, threading.RLock] = {}
 _READY_DB_PATHS: set[str] = set()
 _DDL_INIT_COUNT = 0
+_ACTIVITY_OWNER = uuid.uuid4().hex
 
 
 def _init_lock_for(db_path: Path) -> threading.RLock:
@@ -268,6 +281,71 @@ class TaskStore:
             finally:
                 conn.close()
 
+    @staticmethod
+    def _check_admission(conn: sqlite3.Connection, batch_id: str | None = None) -> None:
+        if batch_id is not None:
+            if conn.execute(
+                "SELECT 1 FROM image_execution_activity WHERE activity_id = ? AND kind = 'batch'", (batch_id,)
+            ).fetchone():
+                return
+            raise TaskAdmissionClosed()
+        if conn.execute(
+            "SELECT 1 FROM upgrade_admission WHERE phase = 'held' OR (phase = 'draining' AND deadline > ?)",
+            (time.time(),),
+        ).fetchone():
+            raise TaskAdmissionClosed()
+
+    def begin_activity(self, kind: str) -> str:
+        self.ensure_ready()
+        activity_id = uuid.uuid4().hex
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_admission(conn)
+            conn.execute("INSERT INTO image_execution_activity VALUES (?, ?, NULL, ?)",
+                         (activity_id, kind, _ACTIVITY_OWNER))
+        return activity_id
+
+    @contextmanager
+    def execution_owner(self):
+        import fcntl
+
+        self.ensure_ready()
+        with self.db_path.with_name("image-execution.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self._get_conn() as conn:
+                conn.execute("""
+                    DELETE FROM image_execution_activity WHERE owner != ? AND (
+                        kind = 'batch' OR (kind = 'worker' AND EXISTS (
+                            SELECT 1 FROM tasks
+                            WHERE tasks.task_id = image_execution_activity.task_id AND status = 'completed'
+                        ))
+                    )
+                """, (_ACTIVITY_OWNER,))
+            yield
+
+    def finish_activity(self, activity_id: str) -> None:
+        with self._get_conn() as conn:
+            conn.execute("DELETE FROM image_execution_activity WHERE activity_id = ?", (activity_id,))
+
+    def finish_task_recovery(self, activity_id: str, task_id: str) -> None:
+        with self._get_conn() as conn:
+            conn.execute("DELETE FROM image_execution_activity WHERE activity_id = ?", (activity_id,))
+            conn.execute("""
+                DELETE FROM image_execution_activity WHERE kind='worker' AND owner != ? AND task_id=? AND EXISTS (
+                    SELECT 1 FROM tasks WHERE task_id=? AND status IN ('completed', 'failed', 'canceled')
+                )
+            """, (_ACTIVITY_OWNER, task_id, task_id))
+
+    def begin_task_recovery(self, task_id: str) -> str | None:
+        activity_id = uuid.uuid4().hex
+        with self._get_conn() as conn:
+            result = conn.execute(
+                "INSERT INTO image_execution_activity SELECT ?, 'worker', task_id, ? FROM tasks "
+                "WHERE task_id=? AND status='running'",
+                (activity_id, _ACTIVITY_OWNER, task_id),
+            )
+        return activity_id if result.rowcount else None
+
     def upgrade_admission(self, operation_id: str, *, release: bool = False) -> dict[str, Any]:
         self.ensure_ready()
         with self._get_conn() as conn:
@@ -300,6 +378,12 @@ class TaskStore:
 
             counts = dict(conn.execute("SELECT status, COUNT(*) FROM tasks WHERE status IN ('queued', 'running') GROUP BY status"))
             queued, running = counts.get("queued", 0), counts.get("running", 0)
+            running += conn.execute("""
+                SELECT COUNT(*) FROM image_execution_activity AS activity
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM tasks WHERE task_id = activity.task_id AND status = 'running'
+                )
+            """).fetchone()[0]
             if queued or running:
                 return {"phase": "draining", "queued": queued, "running": running}
             conn.execute("UPDATE upgrade_admission SET phase = 'held' WHERE singleton = 1")
@@ -312,6 +396,8 @@ class TaskStore:
         engine: str,
         request_params: dict[str, Any],
         model: str | None = None,
+        *,
+        batch_id: str | None = None,
     ) -> TaskRecord:
         from .project_paths import validate_project_id
         validate_project_id(project_id)
@@ -337,12 +423,7 @@ class TaskStore:
             if existing:
                 self._check_request_conflict(existing, engine, request_params, model)
                 return TaskRecord.from_row(existing)
-            closed = conn.execute(
-                "SELECT 1 FROM upgrade_admission WHERE phase = 'held' OR (phase = 'draining' AND deadline > ?)",
-                (time.time(),),
-            ).fetchone()
-            if closed:
-                raise TaskAdmissionClosed()
+            self._check_admission(conn, batch_id)
 
             task_id = f"imgtask-{uuid.uuid4().hex[:16]}"
             params_json = json.dumps(request_params, ensure_ascii=False)
@@ -388,7 +469,7 @@ class TaskStore:
                 or row["model"] != (model or params.get("model"))):
             raise TaskConflict("idempotency_conflict")
 
-    def claim_task(self, task_id: str) -> bool:
+    def claim_task(self, task_id: str, *, activity_id: str | None = None) -> bool:
         """Only one worker may execute a queued task, across every engine."""
         with self._get_conn() as conn:
             now = datetime.now(timezone.utc).isoformat()
@@ -400,7 +481,22 @@ class TaskStore:
                 "WHERE task_id=? AND status='queued'",
                 (now, now, task_id),
             )
-            return changed.rowcount == 1
+            if changed.rowcount != 1:
+                return False
+            if activity_id is not None:
+                conn.execute("INSERT INTO image_execution_activity VALUES (?, 'worker', ?, ?)",
+                             (activity_id, task_id, _ACTIVITY_OWNER))
+            return True
+
+    def cancel_unstarted_task(self, task_id: str) -> TaskRecord:
+        with self._get_conn() as conn:
+            conn.execute(
+                "UPDATE tasks SET status='canceled', phase='canceled', error='canceled_by_caller', updated_at=? "
+                "WHERE task_id=? AND status='queued'",
+                (datetime.now(timezone.utc).isoformat(), task_id),
+            )
+        self.notify_task_updated(task_id)
+        return self.get(task_id)
 
     def flow_intent(self, task_id):
         with self._get_conn() as conn:
@@ -685,13 +781,18 @@ class TaskStore:
             conn.commit()
         return self.get(task_id)
 
-    def delete_task(self, task_id: str) -> None:
+    def delete_task(self, task_id: str, *, confirmed_terminal: bool = False) -> None:
         self.ensure_ready()
         with self._get_conn() as conn:
-            cur = conn.execute("SELECT task_id, artifact_id FROM tasks WHERE task_id = ?", (task_id,))
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute("SELECT status, artifact_id FROM tasks WHERE task_id = ?", (task_id,))
             row = cur.fetchone()
             if not row:
                 raise TaskNotFound(f"任务未找到: {task_id}")
+            if (row["status"] == "running" and not confirmed_terminal) or conn.execute(
+                "SELECT 1 FROM image_execution_activity WHERE task_id = ?", (task_id,)
+            ).fetchone():
+                raise TaskStillExecuting()
             artifact_id = row["artifact_id"]
             conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
             if artifact_id:

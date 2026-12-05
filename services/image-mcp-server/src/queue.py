@@ -8,6 +8,7 @@ import hashlib
 import json
 import threading
 import base64
+import uuid
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -676,7 +677,10 @@ class TaskQueueManager:
             async with slot_ctx:
                 start_time = time.time()
                 loop = asyncio.get_running_loop()
-                if not await loop.run_in_executor(self._exec_pool, self.tasks.claim_task, job.task_id):
+                activity = uuid.uuid4().hex
+                if not await loop.run_in_executor(
+                    self._exec_pool, lambda: self.tasks.claim_task(job.task_id, activity_id=activity)
+                ):
                     active_queue.task_done()
                     continue
 
@@ -707,6 +711,11 @@ class TaskQueueManager:
                         ),
                     )
                     print(f"[TaskQueue] 任务成功: {job.task_id} (action: {job.action}, engine: {job.engine}) 耗时: {duration}s", flush=True)
+                except asyncio.CancelledError:
+                    # Canceling the asyncio waiter does not stop its executor.
+                    # Preserve the durable activity until settlement is known.
+                    activity = None
+                    raise
                 except Exception as exc:
                     duration = round(time.time() - start_time, 2)
                     if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
@@ -808,6 +817,8 @@ class TaskQueueManager:
                     )
                 finally:
                     active_queue.task_done()
+                    if activity is not None:
+                        await loop.run_in_executor(self._exec_pool, self.tasks.finish_task_recovery, activity, job.task_id)
 
     @staticmethod
     def _format_channel_failure(result: dict[str, Any]) -> str:
@@ -1066,6 +1077,18 @@ class TaskQueueManager:
                     print(f"[TaskQueue] _collect_channels 巡检异常: {exc!r}", flush=True)
 
     def _recover_channel_unknown(self, rec: TaskRecord) -> None:
+        self._track_recovery(rec.task_id, lambda: self._recover_channel_task(rec))
+
+    def _track_recovery(self, task_id: str, recover: Callable[[], None]) -> None:
+        activity = self.tasks.begin_task_recovery(task_id)
+        if activity is None:
+            return
+        try:
+            recover()
+        finally:
+            self.tasks.finish_task_recovery(activity, task_id)
+
+    def _recover_channel_task(self, rec: TaskRecord) -> None:
         runtime = rec.request_params.get("channel_runtime")
         if runtime == google_flow.RUNTIME:
             return self._execute_channel(TaskJob(rec.task_id, rec.project_id, rec.engine,
@@ -1192,6 +1215,7 @@ class TaskQueueManager:
         cleaned_failed_ids: list[str] = []
 
         if clean_unknown:
+            confirmed_terminal: set[str] = set()
             channel_runtimes = {
                 "google-channel-v1",
                 "grok-channel-v1",
@@ -1238,33 +1262,14 @@ class TaskQueueManager:
                         pass
                 elif rec.engine == "grok" and self._grok_journal(rec.task_id).with_suffix(".json").exists():
                     try:
-                        self._execute_grok(
-                            TaskJob(
-                                rec.task_id,
-                                rec.project_id,
-                                rec.engine,
-                                rec.request_params.get("action", "generate"),
-                                rec.request_params,
-                            )
-                        )
+                        self._recover_grok_result(rec)
                     except Exception:
                         pass
                 elif rec.engine == "comfyui":
                     cj = self._comfyui_journal(rec.task_id)
                     if rec.phase != "canceling" and rec.error != "cancel_requested" and not cj.with_suffix(".cancel").exists():
                         try:
-                            self._execute_comfyui(
-                                TaskJob(
-                                    rec.task_id,
-                                    rec.project_id,
-                                    rec.engine,
-                                    rec.request_params.get("action", "generate"),
-                                    rec.request_params,
-                                )
-                            )
-                            refreshed_c = self.tasks.get(rec.task_id)
-                            if refreshed_c.artifact_id and refreshed_c.status == "running":
-                                self.tasks.update_status(rec.task_id, "completed", error="", phase="completed")
+                            self.poll_comfyui_task(rec.task_id)
                         except Exception:
                             pass
 
@@ -1303,6 +1308,7 @@ class TaskQueueManager:
                     for rec in recs:
                         if rec.task_id in rejected:
                             still_unknown.append(rec)
+                            confirmed_terminal.add(rec.task_id)
 
             by_channel_org: dict[tuple[str, str], list[str]] = {}
             for rec in still_unknown:
@@ -1321,7 +1327,9 @@ class TaskQueueManager:
                 }.get(runtime)
                 if channel is not None and hasattr(channel, "cleanup_unknown"):
                     try:
-                        channel.cleanup_unknown(org, op_ids)
+                        receipt = channel.cleanup_unknown(org, op_ids)
+                        if isinstance(receipt, dict):
+                            confirmed_terminal.update(set(receipt.get("rejected_operations") or []) & set(op_ids))
                     except Exception:
                         pass
 
@@ -1343,6 +1351,13 @@ class TaskQueueManager:
                         except Exception:
                             pass
                         continue
+                    confirmed_terminal.add(rec.task_id)
+                try:
+                    self.tasks.delete_task(rec.task_id, confirmed_terminal=rec.task_id in confirmed_terminal)
+                except Exception:
+                    continue
+                cleaned_unknown_ids.append(rec.task_id)
+                if rec.engine == "comfyui":
                     try:
                         cj = self._comfyui_journal(rec.task_id)
                         for p in (cj, cj.with_suffix(".tmp"), cj.with_suffix(".cancel")):
@@ -1355,11 +1370,6 @@ class TaskQueueManager:
                     for p in (journal, journal.with_suffix(".json"), journal.with_suffix(".part"), journal.with_suffix(".tmp")):
                         if p.exists():
                             p.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                try:
-                    self.tasks.delete_task(rec.task_id)
-                    cleaned_unknown_ids.append(rec.task_id)
                 except Exception:
                     pass
 
@@ -1387,8 +1397,10 @@ class TaskQueueManager:
         root.mkdir(parents=True, exist_ok=True)
         return root / task_id
 
-    def _execute_grok(self, job):
+    def _execute_grok(self, job, *, recover_only=False):
         with self.grok_lock:
+            if recover_only and self.tasks.get(job.task_id).status != "running":
+                return
             journal = self._grok_journal(job.task_id)
             manifest = journal.with_suffix(".json")
             if manifest.exists():
@@ -1396,6 +1408,8 @@ class TaskQueueManager:
                 data = journal.read_bytes()
                 if hashlib.sha256(data).hexdigest() != info["sha256"]:
                     raise GrokError("result_integrity_failed")
+            elif recover_only:
+                return
             else:
                 data, info = self.grok_provider.generate(job.params, job.project_id, self.artifacts)
                 info.update(sha256=hashlib.sha256(data).hexdigest(), task_id=job.task_id)
@@ -1413,6 +1427,10 @@ class TaskQueueManager:
             self.tasks.update_status(job.task_id, "completed", artifact_id=rec.artifact_id,
                                      error="", phase="completed")
 
+    def _recover_grok_result(self, rec: TaskRecord) -> None:
+        job = TaskJob(rec.task_id, rec.project_id, rec.engine, rec.request_params["action"], rec.request_params)
+        self._track_recovery(rec.task_id, lambda: self._execute_grok(job, recover_only=True))
+
     def recover_grok(self):
         records, _ = self.tasks.list_tasks(engine="grok", status="running", limit=10000, include_nsfw=True)
         for rec in records:
@@ -1420,8 +1438,7 @@ class TaskQueueManager:
                 continue
             if self._grok_journal(rec.task_id).with_suffix(".json").exists():
                 try:
-                    self._execute_grok(TaskJob(rec.task_id, rec.project_id, rec.engine,
-                                              rec.request_params["action"], rec.request_params))
+                    self._recover_grok_result(rec)
                 except Exception:
                     self.tasks.update_status(rec.task_id, "running", error="collection_unavailable", phase="collect_retry")
             else:
@@ -1479,6 +1496,9 @@ class TaskQueueManager:
             self.poll_comfyui_task(rec.task_id)
 
     def poll_comfyui_task(self, task_id: str) -> None:
+        self._track_recovery(task_id, lambda: self._poll_comfyui_running_task(task_id))
+
+    def _poll_comfyui_running_task(self, task_id: str) -> None:
         rec = self.tasks.get(task_id)
         if rec.engine != "comfyui" or rec.status != "running":
             return
@@ -1504,6 +1524,9 @@ class TaskQueueManager:
         if not lock.acquire(blocking=False):
             return
         try:
+            rec = self.tasks.get(task_id)
+            if rec.status != "running":
+                return
             if journal.exists():
                 try:
                     raw_bytes, mime_type, _remote_filename, meta = self.comfyui_provider.execute_or_recover(
@@ -1596,8 +1619,7 @@ class TaskQueueManager:
                     continue
                 if rec.phase == "collect_retry" and self._grok_journal(rec.task_id).with_suffix(".json").exists():
                     try:
-                        await asyncio.to_thread(self._execute_grok, TaskJob(rec.task_id, rec.project_id,
-                            rec.engine, rec.request_params["action"], rec.request_params))
+                        await asyncio.to_thread(self._recover_grok_result, rec)
                     except Exception:
                         pass
 

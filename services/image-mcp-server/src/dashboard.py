@@ -10,7 +10,7 @@ from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Respon
 
 from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore, etag_matches
 from .content_rating import ContentRatingError, include_nsfw_from_headers
-from .tasks import MAX_SQLITE_INT, TaskNotFound, TaskStore, parse_sort_cursor
+from .tasks import MAX_SQLITE_INT, TaskNotFound, TaskStillExecuting, TaskStore, parse_sort_cursor
 
 STATIC_HTML_PATH = Path(__file__).parent / "static" / "index.html"
 
@@ -990,14 +990,6 @@ async def api_cleanup_tasks(request: Request) -> Response:
     tasks_store: TaskStore = request.app.state.tasks
     cleaned_unknown_ids: list[str] = []
     cleaned_failed_ids: list[str] = []
-    if clean_unknown:
-        running_records, _ = tasks_store.list_tasks(status="running", limit=10000, include_nsfw=True)
-        for rec in running_records:
-            if rec.engine == "comfyui":
-                continue
-            if rec.phase in ("submission_unknown", "collect_retry") or rec.error == "submission_unknown":
-                tasks_store.delete_task(rec.task_id)
-                cleaned_unknown_ids.append(rec.task_id)
     if clean_failed:
         failed_records, _ = tasks_store.list_tasks(status="failed", limit=10000, include_nsfw=True)
         for rec in failed_records:
@@ -1024,6 +1016,7 @@ async def api_delete_task(request: Request) -> Response:
         tasks_store: TaskStore = request.app.state.tasks
         rec = tasks_store.get(task_id)
         queue_mgr = getattr(request.app.state, "queue_manager", None)
+        confirmed_terminal = False
         if rec.engine == "google-flow" and rec.status == "running":
             if queue_mgr and rec.phase:
                 try:
@@ -1044,6 +1037,7 @@ async def api_delete_task(request: Request) -> Response:
                         cleaned = False
                 if not cleaned:
                     return JSONResponse({"error": "original_call_pending"}, status_code=409)
+                confirmed_terminal = True
         if rec.engine == "comfyui":
             if rec.status not in ("completed", "failed", "canceled"):
                 if queue_mgr is None:
@@ -1071,33 +1065,20 @@ async def api_delete_task(request: Request) -> Response:
                         },
                         status_code=409,
                     )
-            if queue_mgr is not None:
-                try:
-                    cj = queue_mgr._comfyui_journal(task_id)
-                    for p in (cj, cj.with_suffix(".tmp"), cj.with_suffix(".cancel")):
-                        if p.exists():
-                            p.unlink(missing_ok=True)
-                except Exception:
-                    pass
-        if rec.phase in ("submission_unknown", "collect_retry") or rec.error == "submission_unknown":
-            runtime = rec.request_params.get("channel_runtime")
-            org = (rec.request_params.get("channel_authority") or {}).get("organization_id")
-            if queue_mgr is not None and runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1", "apimart-channel-v1"} and org:
-                channel = {
-                    "google-channel-v1": queue_mgr.google_channel,
-                    "grok-channel-v1": queue_mgr.grok_channel,
-                    "chatgpt-channel-v1": queue_mgr.chatgpt_channel,
-                    "apimart-channel-v1": queue_mgr.apimart_channel,
-                }.get(runtime)
-                if channel is not None and hasattr(channel, "cleanup_unknown"):
-                    try:
-                        await asyncio.to_thread(channel.cleanup_unknown, org, [task_id])
-                    except Exception:
-                        pass
-        tasks_store.delete_task(task_id)
+                confirmed_terminal = True
+        tasks_store.delete_task(task_id, confirmed_terminal=confirmed_terminal)
+        if rec.engine == "comfyui" and queue_mgr is not None:
+            try:
+                journal = queue_mgr._comfyui_journal(task_id)
+                for path in (journal, journal.with_suffix(".tmp"), journal.with_suffix(".cancel")):
+                    path.unlink(missing_ok=True)
+            except Exception:
+                pass
         return JSONResponse({"ok": True, "deleted": True, "task_id": task_id})
     except TaskNotFound:
         return JSONResponse({"error": "not_found"}, status_code=404)
+    except TaskStillExecuting:
+        return JSONResponse({"error": "original_call_pending", "task_id": task_id}, status_code=409)
 
 
 async def api_task_content_rating(request: Request) -> Response:

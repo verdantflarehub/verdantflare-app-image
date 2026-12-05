@@ -405,7 +405,7 @@ class TestDashboardStaticHtml(unittest.TestCase):
 
             def cleanup_unknown(self, org, op_ids):
                 self.cleaned.append((org, list(op_ids)))
-                return {"schema_version": 1, "cleaned_count": len(op_ids)}
+                return {"schema_version": 1, "cleaned_count": len(op_ids), "rejected_operations": list(op_ids)}
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
+import functools
 import hmac
 import importlib.metadata
 import json
@@ -48,7 +50,7 @@ from .providers.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider, GeminiProvid
 from .providers.moss import DEFAULT_MOSS_MODEL
 from .queue import TaskQueueManager
 from .registry import EtcdRegistry
-from .tasks import TaskNotFound, TaskStore
+from .tasks import TaskAdmissionClosed, TaskNotFound, TaskStore
 from .upgrade_admission import internal_upgrade_drain
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
@@ -421,11 +423,67 @@ def _channel_for_engine(engine: str):
             "apimart": queue_manager.apimart_channel}.get(engine.lower())
 
 
-def _result(value: dict[str, Any]) -> types.CallToolResult:
+def _result(value: dict[str, Any], *, is_error: bool = False) -> types.CallToolResult:
     return types.CallToolResult(
         content=[types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
         structuredContent=value,
+        isError=is_error,
     )
+
+
+def _maintenance_response(tool):
+    @functools.wraps(tool)
+    async def call(*args, **kwargs):
+        try:
+            return await tool(*args, **kwargs)
+        except TaskAdmissionClosed as exc:
+            return _result({"error": {"code": str(exc), "retryable": True}}, is_error=True)
+
+    return call
+
+
+_admitted_batch = contextvars.ContextVar("image_admitted_batch", default=None)
+_sync_executions: set[asyncio.Task] = set()
+
+
+async def _submit_task(project_id, idempotency_key, engine, model, action, params, *, batch_id=None):
+    async def persist_and_enqueue():
+        task = await asyncio.to_thread(
+            tasks.create, project_id, idempotency_key, engine, params, model, batch_id=batch_id,
+        )
+        if task.status == "queued":
+            await queue_manager.enqueue(task.task_id, project_id, engine, action, params)
+        return task
+
+    # Once the durable insert starts, a disconnected client cannot leave the
+    # queued task without its worker notification.
+    return await _finish_after_disconnect(persist_and_enqueue())
+
+
+async def _finish_after_disconnect(work):
+    execution = asyncio.create_task(work)
+    _sync_executions.add(execution)
+    execution.add_done_callback(_sync_executions.discard)
+    try:
+        return await asyncio.shield(execution)
+    except asyncio.CancelledError:
+        execution.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        raise
+
+
+def _track_batch(tool):
+    @functools.wraps(tool)
+    async def call(*args, **kwargs):
+        store = tasks
+        activity = store.begin_activity("batch")
+        token = _admitted_batch.set(activity)
+        try:
+            return await tool(*args, **kwargs)
+        finally:
+            _admitted_batch.reset(token)
+            store.finish_activity(activity)
+
+    return call
 
 
 @mcp.tool(name="artifact.import")
@@ -528,6 +586,7 @@ async def api_capabilities(request: Request) -> JSONResponse:
 
 
 @mcp.tool(name="image.generate")
+@_maintenance_response
 async def image_generate(
     project_id: str,
     idempotency_key: str,
@@ -692,23 +751,10 @@ async def image_generate(
     if allow_multi_image is not None:
         params["allow_multi_image"] = bool(allow_multi_image)
     params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
-    task = await asyncio.to_thread(
-        tasks.create,
-        project_id=project_id,
-        idempotency_key=idempotency_key,
-        engine=engine,
-        model=params.get("model") or resolved_model,
-        request_params=params,
+    task = await _submit_task(
+        project_id, idempotency_key, engine, params.get("model") or resolved_model, "generate", params,
+        batch_id=_admitted_batch.get(),
     )
-
-    if task.status == "queued":
-        await queue_manager.enqueue(
-            task_id=task.task_id,
-            project_id=project_id,
-            engine=engine,
-            action="generate",
-            params=params,
-        )
 
     if wait_seconds is not None and float(wait_seconds) > 0:
         return _result(await _wait_for_task(task.task_id, timeout_seconds=float(wait_seconds)))
@@ -840,6 +886,8 @@ async def image_create(
 
 
 @mcp.tool(name="image.create_set")
+@_maintenance_response
+@_track_batch
 async def image_create_set(
     project_id: str,
     prompts: list[str],
@@ -939,6 +987,7 @@ async def image_create_set(
 
 
 @mcp.tool(name="image.edit")
+@_maintenance_response
 async def image_edit(
     project_id: str,
     idempotency_key: str,
@@ -1025,23 +1074,7 @@ async def image_edit(
     if allow_multi_image is not None:
         params["allow_multi_image"] = bool(allow_multi_image)
     params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
-    task = await asyncio.to_thread(
-        tasks.create,
-        project_id=project_id,
-        idempotency_key=idempotency_key,
-        engine=engine,
-        model=params.get("model") or resolved_model,
-        request_params=params,
-    )
-
-    if task.status == "queued":
-        await queue_manager.enqueue(
-            task_id=task.task_id,
-            project_id=project_id,
-            engine=engine,
-            action="edit",
-            params=params,
-        )
+    task = await _submit_task(project_id, idempotency_key, engine, params.get("model") or resolved_model, "edit", params)
 
     if wait_seconds is not None and float(wait_seconds) > 0:
         return _result(await _wait_for_task(task.task_id, timeout_seconds=float(wait_seconds)))
@@ -1056,6 +1089,7 @@ async def image_edit(
 
 
 @mcp.tool(name="image.inpaint")
+@_maintenance_response
 async def image_inpaint(
     project_id: str,
     idempotency_key: str,
@@ -1109,23 +1143,7 @@ async def image_inpaint(
     if effective_budget is not None:
         params["budget_limit"] = effective_budget
     params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
-    task = await asyncio.to_thread(
-        tasks.create,
-        project_id=project_id,
-        idempotency_key=idempotency_key,
-        engine=engine,
-        model=params.get("model") or resolved_model,
-        request_params=params,
-    )
-
-    if task.status == "queued":
-        await queue_manager.enqueue(
-            task_id=task.task_id,
-            project_id=project_id,
-            engine=engine,
-            action="inpaint",
-            params=params,
-        )
+    task = await _submit_task(project_id, idempotency_key, engine, params.get("model") or resolved_model, "inpaint", params)
 
     if wait_seconds is not None and float(wait_seconds) > 0:
         return _result(await _wait_for_task(task.task_id, timeout_seconds=float(wait_seconds)))
@@ -1140,6 +1158,7 @@ async def image_inpaint(
 
 
 @mcp.tool(name="image.faceswap")
+@_maintenance_response
 async def image_faceswap(
     target_artifact_id: str,
     source_identity_artifact_id: str,
@@ -1160,17 +1179,26 @@ async def image_faceswap(
     - project_id: 可选项目 ID（若未指定则自动从 target_artifact 继承）
     - target_face_index: 按人脸面积降序排列的目标索引，默认 0
     """
-    res = await handle_faceswap(
-        artifacts=artifacts,
-        target_artifact_id=target_artifact_id,
-        source_identity_artifact_id=source_identity_artifact_id,
-        identity_strength=identity_strength,
-        restore_face=restore_face,
-        restoration_fidelity=restoration_fidelity,
-        project_id=project_id,
-        target_face_index=target_face_index,
-    )
-    return _result(res)
+    store = tasks
+    activity = store.begin_activity("faceswap")
+
+    async def execute() -> types.CallToolResult:
+        res = await handle_faceswap(
+            artifacts=artifacts,
+            target_artifact_id=target_artifact_id,
+            source_identity_artifact_id=source_identity_artifact_id,
+            identity_strength=identity_strength,
+            restore_face=restore_face,
+            restoration_fidelity=restoration_fidelity,
+            project_id=project_id,
+            target_face_index=target_face_index,
+        )
+        if not res.pop("_execution_unconfirmed", False):
+            await asyncio.to_thread(store.finish_activity, activity)
+        return _result(res)
+
+    # A disconnected client must not interrupt a submitted provider operation.
+    return await _finish_after_disconnect(execute())
 
 
 def _active_ratings() -> ContentRatingStore:
@@ -1398,9 +1426,13 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
     if task.status in {"completed", "failed", "canceled"}:
         return _result({"task_id": task.task_id, "status": task.status, "canceled": task.status == "canceled"})
-    if task.engine == "google-flow" and task.status == "running":
+    if task.status == "queued":
+        task = tasks.cancel_unstarted_task(task_id)
+        if task.status != "running":
+            return _result({"task_id": task_id, "status": task.status, "canceled": task.status == "canceled"})
+    if task.engine != "comfyui":
         return _result({"task_id": task_id, "status": task.status, "canceled": False,
-                        "reason": "original_call_pending"})
+                        "cancel_pending": True, "reason": "original_call_pending"})
     if task.engine == "comfyui":
         outcome = queue_manager.cancel_comfyui_task(task)
         if not outcome.confirmed_terminal:
@@ -1680,18 +1712,19 @@ async def lifespan(app: Starlette):
     app.state.queue_manager = queue_manager
     if channel_discovery:
         channel_discovery.start()
-    await queue_manager.start()
-    await registry.start()
-    try:
-        if getattr(mcp.session_manager, "_has_started", False):
-            mcp.session_manager._has_started = False
-        async with mcp.session_manager.run():
-            yield
-    finally:
-        if channel_discovery:
-            await channel_discovery.stop()
-        await registry.stop()
-        await queue_manager.stop()
+    with tasks.execution_owner():
+        await queue_manager.start()
+        await registry.start()
+        try:
+            if getattr(mcp.session_manager, "_has_started", False):
+                mcp.session_manager._has_started = False
+            async with mcp.session_manager.run():
+                yield
+        finally:
+            if channel_discovery:
+                await channel_discovery.stop()
+            await registry.stop()
+            await queue_manager.stop()
 
 
 mcp_app = mcp.streamable_http_app(

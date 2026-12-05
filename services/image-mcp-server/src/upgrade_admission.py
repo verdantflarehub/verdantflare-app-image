@@ -7,6 +7,8 @@ import uuid
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
+UPGRADE_ADMISSION_PROTOCOL = 2
+
 
 async def internal_upgrade_drain(request: Request) -> Response:
     token = os.environ.get("IMAGE_UPGRADE_DRAIN_TOKEN", "").strip()
@@ -19,11 +21,16 @@ async def internal_upgrade_drain(request: Request) -> Response:
         body.extend(chunk)
     try:
         data = json.loads(body)
+        if not isinstance(data, dict):
+            raise ValueError("invalid_upgrade_request")
+        version = data.get("schema_version")
+        if type(version) is not int or version != UPGRADE_ADMISSION_PROTOCOL:
+            return JSONResponse({"error": "unsupported_upgrade_protocol"}, status_code=409)
         operation = data["operation_id"]
         action = data["action"]
-        if set(data) != {"operation_id", "action"} or str(uuid.UUID(operation)) != operation or action not in ("drain", "release"):
+        if set(data) != {"schema_version", "operation_id", "action"} or str(uuid.UUID(operation)) != operation or action not in ("drain", "release"):
             raise ValueError("invalid_upgrade_request")
     except (ValueError, TypeError, KeyError, AttributeError):
         return JSONResponse({"error": "invalid_upgrade_request"}, status_code=400)
     result = await asyncio.to_thread(request.app.state.tasks.upgrade_admission, operation, release=action == "release")
-    return JSONResponse({"schema_version": 1, "operation_id": operation, **result})
+    return JSONResponse({"schema_version": UPGRADE_ADMISSION_PROTOCOL, "operation_id": operation, **result})

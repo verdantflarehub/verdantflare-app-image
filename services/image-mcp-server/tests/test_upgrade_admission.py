@@ -10,7 +10,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from src.tasks import TaskAdmissionClosed, TaskStore
+from src.tasks import TaskAdmissionClosed, TaskStillExecuting, TaskStore
 from src.upgrade_admission import internal_upgrade_drain
 
 
@@ -88,16 +88,51 @@ class UpgradeAdmissionTests(unittest.TestCase):
             self.assertEqual(self.store.upgrade_admission(operation)["phase"], "held")
             self.assertEqual(self.store.upgrade_admission(operation, release=True)["phase"], "open")
 
+    def test_batch_and_sync_execution_hold_the_gate_between_tasks(self):
+        batch = self.store.begin_activity("batch")
+        face = self.store.begin_activity("faceswap")
+        self.assertEqual(self.store.upgrade_admission(self.operation), {"phase": "draining", "queued": 0, "running": 2})
+        with self.assertRaises(TaskAdmissionClosed):
+            self.store.begin_activity("faceswap")
+        with self.assertRaises(TaskAdmissionClosed):
+            self.new_task("outside")
+        child = self.store.create("default", "child", "codex", {}, batch_id=batch)
+        self.store.update_status(child.task_id, "completed")
+        self.store.finish_activity(batch)
+        self.assertEqual(self.store.upgrade_admission(self.operation)["running"], 1)
+        with self.assertRaises(TaskAdmissionClosed):
+            self.store.create("default", "invalid-child", "codex", {}, batch_id=batch)
+        self.store.finish_activity(face)
+        self.assertEqual(self.store.upgrade_admission(self.operation)["phase"], "held")
+
+    def test_delete_and_cancel_cannot_hide_claimed_or_settled_worker(self):
+        task = self.new_task("executing")
+        self.assertTrue(self.store.claim_task(task.task_id, activity_id="worker"))
+        self.assertEqual(self.store.cancel_unstarted_task(task.task_id).status, "running")
+        with self.assertRaises(TaskStillExecuting):
+            self.store.delete_task(task.task_id)
+        self.store.update_status(task.task_id, "completed")
+        with self.assertRaises(TaskStillExecuting):
+            self.store.delete_task(task.task_id)
+        self.assertEqual(self.store.upgrade_admission(self.operation)["running"], 1)
+        self.store.finish_activity("worker")
+        self.store.delete_task(task.task_id)
+        self.assertEqual(self.store.upgrade_admission(self.operation)["phase"], "held")
+
     def test_internal_http_requires_its_own_credential_and_bounds_input(self):
         app = Starlette(routes=[Route("/internal/upgrade-drain", internal_upgrade_drain, methods=["POST"])])
         app.state.tasks = self.store
         path = "/internal/upgrade-drain"
-        request = {"operation_id": self.operation, "action": "drain"}
+        request = {"schema_version": 2, "operation_id": self.operation, "action": "drain"}
         with patch.dict("os.environ", {"IMAGE_MCP_BEARER_TOKEN": "studio-test", "IMAGE_UPGRADE_DRAIN_TOKEN": "runtime-test"}), TestClient(app) as client:
             self.assertEqual(client.post(path, json=request, headers={"Authorization": "Bearer studio-test"}).status_code, 401)
             self.assertEqual(self.new_task("after-denial").status, "queued")
             auth = {"Authorization": "Bearer runtime-test"}
+            old = {"operation_id": self.operation, "action": "drain"}
+            self.assertEqual(client.post(path, json=old, headers=auth).status_code, 409)
+            probe = self.new_task("after-old-protocol")
+            self.store.update_status(probe.task_id, "completed")
             self.assertEqual(client.post(path, headers=auth, content="x" * 1025).status_code, 413)
             self.assertEqual(client.post(path, headers=auth, json={**request, "operation_id": "bad-id"}).status_code, 400)
             response = client.post(path, json=request, headers=auth)
-            self.assertEqual(response.json(), {"schema_version": 1, "operation_id": self.operation, "phase": "draining", "queued": 1, "running": 0})
+            self.assertEqual(response.json(), {"schema_version": 2, "operation_id": self.operation, "phase": "draining", "queued": 1, "running": 0})

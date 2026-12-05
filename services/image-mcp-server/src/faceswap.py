@@ -172,9 +172,10 @@ async def handle_faceswap(
     reclaim_proof: dict[str, Any] | None = None
     settled = False
     target_bound = False
+    submitted = False
 
     async def _run_rpc(client: httpx.AsyncClient) -> httpx.Response:
-        nonlocal grant, runtime_ident, reclaim_proof, settled, target_bound
+        nonlocal grant, runtime_ident, reclaim_proof, settled, target_bound, submitted
         if sched.enabled:
             cuda_active = False
             try:
@@ -208,6 +209,7 @@ async def handle_faceswap(
                     target_bound = grant.is_target_bound
 
         if grant is not None:
+            submitted = True
             r = await client.post(fuse_endpoint, json=payload, headers=grant.headers())
             raw_proof = r.headers.get("x-vf-reclaim-proof", "").strip()
             if raw_proof:
@@ -242,6 +244,7 @@ async def handle_faceswap(
                 and reclaim_proof.get("token_sealed") is True
             )
             return r
+        submitted = True
         r = await client.post(fuse_endpoint, json=payload)
         settled = True
         return r
@@ -257,15 +260,19 @@ async def handle_faceswap(
             "status": "failed",
             "error": f"waiting_gpu_lease: {exc.holder or exc}",
         }
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+        return {"status": "failed", "error": f"人脸融合微服务连接失败: {exc}"}
     except httpx.TimeoutException:
         return {
             "status": "failed",
             "error": f"人脸融合微服务请求超时（超过 {timeout_sec} 秒）",
+            "_execution_unconfirmed": submitted,
         }
     except Exception as exc:
         return {
             "status": "failed",
             "error": f"调用人脸融合微服务失败 ({fuse_endpoint}): {exc}",
+            "_execution_unconfirmed": submitted,
         }
     finally:
         if grant is not None:
