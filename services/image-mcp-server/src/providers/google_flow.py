@@ -92,6 +92,13 @@ class FlowChannel(ImageChannel):
         if params["model"] not in models["models"]["image"]:
             raise ValueError("capability_not_supported")
 
+    def cleanup_unknown(self, project, actor, operation_ids=None):
+        headers = self.headers(project, actor)
+        payload = {} if operation_ids is None else {"operation_ids": list(operation_ids)}
+        resp = self.client.post(self.endpoint + "/v1/calls/cleanup-unknown", headers=headers, json=payload)
+        resp.raise_for_status()
+        return resp.json()
+
     def execute(self, manager, job, recovery=False):
         tasks = manager.tasks
         with manager._task_lock(job.task_id):

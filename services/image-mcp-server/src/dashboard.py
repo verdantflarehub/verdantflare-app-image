@@ -1028,8 +1028,20 @@ async def api_delete_task(request: Request) -> Response:
                     await asyncio.to_thread(queue_mgr._recover_channel_unknown, rec)
                 except Exception:
                     pass
-            if tasks_store.get(task_id).status == "running":
-                return JSONResponse({"error": "original_call_pending"}, status_code=409)
+            refreshed = tasks_store.get(task_id)
+            if refreshed.status == "running":
+                cleaned = False
+                if (
+                    refreshed.phase == "submission_unknown"
+                    and queue_mgr is not None
+                    and hasattr(queue_mgr, "cleanup_single_flow_unknown")
+                ):
+                    try:
+                        cleaned = await asyncio.to_thread(queue_mgr.cleanup_single_flow_unknown, refreshed)
+                    except Exception:
+                        cleaned = False
+                if not cleaned:
+                    return JSONResponse({"error": "original_call_pending"}, status_code=409)
         if rec.engine == "comfyui":
             if rec.status not in ("completed", "failed", "canceled"):
                 if queue_mgr is None:

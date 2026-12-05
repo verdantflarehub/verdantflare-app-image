@@ -183,3 +183,60 @@ class FlowTests(unittest.TestCase):
                 image_info(raw, mime, digest)
         with self.assertRaisesRegex(ValueError, "invalid_reference"):
             normalize(dict(prompt="edit", action="edit", source_artifact_id="../record"))
+
+    def test_cleanup_tasks_syncs_stale_channel_running_and_cleans_flow_unknown(self):
+        cleaned_requests = []
+        state_by_key = {}
+
+        def _handler(req):
+            path = req.url.path
+            if path == "/v1/models":
+                return httpx.Response(200, json={"models": {"image": ["nano2"]}})
+            if path.startswith("/v1/calls/by-idempotency/"):
+                key = path.rsplit("/", 1)[-1]
+                st = state_by_key[key]
+                return httpx.Response(200, json=dict(call_id=self.call, request_id=key, accepted=st["accepted"], state=st["state"]))
+            if path == "/v1/calls/cleanup-unknown":
+                body = json.loads(req.content)
+                op_ids = body.get("operation_ids") or []
+                cleaned_requests.append(list(op_ids))
+                rejected = [k for k in op_ids if state_by_key.get(k, {}).get("state") == "submission_unknown"]
+                for k in rejected:
+                    state_by_key[k] = {"accepted": False, "state": "failed"}
+                return httpx.Response(200, json={"cleaned_count": len(rejected), "rejected_operations": rejected})
+            self.fail(path)
+
+        client = httpx.Client(transport=httpx.MockTransport(_handler))
+        self.addCleanup(client.close)
+        channel = FlowChannel(self.url, self.token, client)
+        manager = TaskQueueManager(
+            TaskStore(self.root / "flow_cleanup.db"),
+            ArtifactStore(self.root / "flow_cleanup_art"),
+            Mock(),
+            Mock(),
+            flow_channel=channel,
+            google_authorize=Mock(return_value=self.actor),
+        )
+        params = manager.prepare("google-flow", self.project, dict(prompt="square", action="generate"))
+        t_unknown = manager.tasks.create(self.project, "k-unknown", "google-flow", params)
+        manager.tasks.claim_task(t_unknown.task_id)
+        manager.tasks.update_status(t_unknown.task_id, "running", phase="submission_unknown")
+        state_by_key[t_unknown.task_id] = {"accepted": None, "state": "submission_unknown"}
+
+        t_stale_running = manager.tasks.create(self.project, "k-stale-running", "google-flow", params)
+        manager.tasks.claim_task(t_stale_running.task_id)
+        manager.tasks.update_status(t_stale_running.task_id, "running", phase="channel_running")
+        with manager.tasks._get_conn() as conn:
+            conn.execute(
+                "UPDATE tasks SET execution_started_at = ? WHERE task_id = ?",
+                ("2020-01-01T00:00:00+00:00", t_stale_running.task_id),
+            )
+        state_by_key[t_stale_running.task_id] = {"accepted": None, "state": "submission_unknown"}
+
+        res = manager.cleanup_tasks(clean_unknown=True, clean_failed=False)
+        self.assertEqual(res["cleaned_unknown_count"], 2)
+        self.assertEqual(set(res["cleaned_unknown_task_ids"]), {t_unknown.task_id, t_stale_running.task_id})
+        self.assertEqual(len(cleaned_requests), 1)
+        self.assertEqual(set(cleaned_requests[0]), {t_unknown.task_id, t_stale_running.task_id})
+        remaining, _ = manager.tasks.list_tasks(status="running", limit=100, include_nsfw=True)
+        self.assertEqual(remaining, [])

@@ -280,6 +280,58 @@ class TestT31ImagePerfHardening(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_channel_running_reconcile_uses_execution_started_at_without_attribute_error(self) -> None:
+        async def _run() -> None:
+            tasks_store = TaskStore(self.root / "tasks_channel_running.db")
+            artifacts_store = ArtifactStore(self.root / "artifacts_channel_running")
+            google_ch = _DelayedChannel("http://google.local", 0.01)
+            auth = lambda project_id, saved=None: {"organization_id": "org-1", "user_id": "user-1"}
+            mgr = TaskQueueManager(
+                tasks=tasks_store,
+                artifacts=artifacts_store,
+                codex_provider=mock.MagicMock(),
+                gemini_provider=mock.MagicMock(),
+                google_channel=google_ch,
+                google_authorize=auth,
+            )
+            mgr._stale_reconcile_seconds = 1800.0
+            mgr._low_freq_reconcile_seconds = 60.0
+            mgr._last_low_freq_reconcile_at = 100.0
+
+            params = {
+                "action": "generate",
+                "prompt": "channel-running-check",
+                "model": "gemini-nano-banana-2.1",
+                "channel_runtime": "google-channel-v1",
+                "channel_authority": {"organization_id": "org-1", "user_id": "user-1"},
+            }
+            fresh = tasks_store.create(project_id="proj-1", idempotency_key="cr-fresh", engine="gemini", model="gemini-nano-banana-2.1", request_params=params)
+            tasks_store.claim_task(fresh.task_id)
+            tasks_store.update_status(fresh.task_id, "running", phase="channel_running")
+
+            stale = tasks_store.create(project_id="proj-1", idempotency_key="cr-stale", engine="gemini", model="gemini-nano-banana-2.1", request_params=params)
+            tasks_store.claim_task(stale.task_id)
+            tasks_store.update_status(stale.task_id, "running", phase="channel_running")
+            with tasks_store._get_conn() as conn:
+                conn.execute(
+                    "UPDATE tasks SET execution_started_at = ? WHERE task_id = ?",
+                    ("2020-01-01T00:00:00+00:00", stale.task_id),
+                )
+            google_ch.recover_complete.update({fresh.task_id, stale.task_id})
+
+            # 未到低频周期时：fresh 走高频完成，stale 不触发 AttributeError 且被低频门控跳过
+            hi, lo = await mgr._collect_channels_once(now_mono=110.0)
+            self.assertEqual((hi, lo), (1, 0))
+            self.assertEqual(tasks_store.get(fresh.task_id).status, "completed")
+            self.assertEqual(tasks_store.get(stale.task_id).status, "running")
+
+            # 到低频周期后：stale 也被推进完成
+            hi2, lo2 = await mgr._collect_channels_once(now_mono=170.0)
+            self.assertEqual((hi2, lo2), (0, 1))
+            self.assertEqual(tasks_store.get(stale.task_id).status, "completed")
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

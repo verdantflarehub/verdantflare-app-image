@@ -982,7 +982,7 @@ class TaskQueueManager:
     def _is_low_freq_reconcile_task(self, rec: TaskRecord, now_epoch: float) -> bool:
         if rec.phase in {"submission_unknown", "collect_retry", "canceling"}:
             return True
-        ts = rec.execution_started_at or rec.created_at
+        ts = getattr(rec, "execution_started_at", None) or rec.created_at
         if ts:
             try:
                 started = datetime.fromisoformat(ts)
@@ -1031,28 +1031,39 @@ class TaskQueueManager:
         return len(high_freq_targets), len(low_freq_targets)
 
     async def _collect_flow(self):
+        last_err_log = 0.0
         while self._running:
             await asyncio.sleep(3)
-            loop = asyncio.get_running_loop()
-            records, _ = await loop.run_in_executor(
-                self._exec_pool,
-                lambda: self.tasks.list_tasks(engine="google-flow", status="running", limit=10000, include_nsfw=True),
-            )
-            now_epoch = time.time()
-            targets = [
-                rec for rec in records
-                if rec.phase == "channel_running" and not self._is_low_freq_reconcile_task(rec, now_epoch)
-            ]
-            if targets:
-                await asyncio.gather(*(loop.run_in_executor(self._exec_pool, self._recover_channel_unknown, rec) for rec in targets), return_exceptions=True)
+            try:
+                loop = asyncio.get_running_loop()
+                records, _ = await loop.run_in_executor(
+                    self._exec_pool,
+                    lambda: self.tasks.list_tasks(engine="google-flow", status="running", limit=10000, include_nsfw=True),
+                )
+                now_epoch = time.time()
+                targets = [
+                    rec for rec in records
+                    if rec.phase == "channel_running" and not self._is_low_freq_reconcile_task(rec, now_epoch)
+                ]
+                if targets:
+                    await asyncio.gather(*(loop.run_in_executor(self._exec_pool, self._recover_channel_unknown, rec) for rec in targets), return_exceptions=True)
+            except Exception as exc:
+                now_mono = time.monotonic()
+                if now_mono - last_err_log >= 60.0:
+                    last_err_log = now_mono
+                    print(f"[TaskQueue] _collect_flow 巡检异常: {exc!r}", flush=True)
 
     async def _collect_channels(self):
+        last_err_log = 0.0
         while self._running:
             await asyncio.sleep(3)
             try:
                 await self._collect_channels_once()
-            except Exception:
-                pass
+            except Exception as exc:
+                now_mono = time.monotonic()
+                if now_mono - last_err_log >= 60.0:
+                    last_err_log = now_mono
+                    print(f"[TaskQueue] _collect_channels 巡检异常: {exc!r}", flush=True)
 
     def _recover_channel_unknown(self, rec: TaskRecord) -> None:
         runtime = rec.request_params.get("channel_runtime")
@@ -1160,22 +1171,67 @@ class TaskQueueManager:
             metadata=primary_meta,
         )
 
+    def cleanup_single_flow_unknown(self, rec: TaskRecord) -> bool:
+        if rec.engine != "google-flow" or self.flow_channel is None or not hasattr(self.flow_channel, "cleanup_unknown"):
+            return False
+        saved = rec.request_params.get("channel_authority")
+        if not isinstance(saved, dict):
+            return False
+        actor = saved
+        if self.google_authorize is not None:
+            actor = self.google_authorize(rec.project_id, saved)
+            if actor != saved:
+                return False
+        res = self.flow_channel.cleanup_unknown(rec.project_id, actor, [rec.task_id])
+        rejected = res.get("rejected_operations") if isinstance(res, dict) else None
+        return isinstance(rejected, list) and rec.task_id in rejected
+
     def cleanup_tasks(self, *, clean_unknown: bool = True, clean_failed: bool = False) -> dict[str, Any]:
         recovered_ids: list[str] = []
         cleaned_unknown_ids: list[str] = []
         cleaned_failed_ids: list[str] = []
 
         if clean_unknown:
+            channel_runtimes = {
+                "google-channel-v1",
+                "grok-channel-v1",
+                "chatgpt-channel-v1",
+                "apimart-channel-v1",
+                google_flow.RUNTIME,
+            }
+            now_epoch = time.time()
             running_records, _ = self.tasks.list_tasks(status="running", limit=10000, include_nsfw=True)
+            # 先同步已超时滞留但尚未切换为 submission_unknown 的渠道任务，避免清理漏扫
+            stale_running = [
+                rec for rec in running_records
+                if rec.phase
+                and rec.phase not in ("submission_unknown", "collect_retry", "canceling")
+                and rec.error not in ("submission_unknown", "cancel_requested")
+                and rec.request_params.get("channel_runtime") in channel_runtimes
+                and self._is_low_freq_reconcile_task(rec, now_epoch)
+            ]
+            for rec in stale_running:
+                try:
+                    self._recover_channel_unknown(rec)
+                except Exception:
+                    pass
+                refreshed_stale = self.tasks.get(rec.task_id)
+                if refreshed_stale.status == "completed":
+                    recovered_ids.append(rec.task_id)
+
+            if stale_running:
+                running_records, _ = self.tasks.list_tasks(status="running", limit=10000, include_nsfw=True)
+
             unknown_records = [
                 rec for rec in running_records
                 if rec.phase in ("submission_unknown", "collect_retry", "canceling")
                 or rec.error in ("submission_unknown", "cancel_requested")
             ]
             still_unknown: list[TaskRecord] = []
+            still_unknown_flow: list[TaskRecord] = []
             for rec in unknown_records:
                 runtime = rec.request_params.get("channel_runtime")
-                if runtime in {"google-channel-v1", "grok-channel-v1", "chatgpt-channel-v1", "apimart-channel-v1", google_flow.RUNTIME}:
+                if runtime in channel_runtimes:
                     try:
                         self._recover_channel_unknown(rec)
                     except Exception:
@@ -1215,8 +1271,38 @@ class TaskQueueManager:
                 refreshed = self.tasks.get(rec.task_id)
                 if refreshed.status == "completed":
                     recovered_ids.append(rec.task_id)
-                elif rec.engine != "google-flow":
-                    still_unknown.append(refreshed)
+                elif refreshed.status == "running":
+                    if rec.engine == "google-flow":
+                        if refreshed.phase == "submission_unknown":
+                            still_unknown_flow.append(refreshed)
+                    else:
+                        still_unknown.append(refreshed)
+
+            if still_unknown_flow and self.flow_channel is not None and hasattr(self.flow_channel, "cleanup_unknown"):
+                by_flow_owner: dict[tuple[str, str, str], tuple[dict[str, Any], list[TaskRecord]]] = {}
+                for rec in still_unknown_flow:
+                    saved = rec.request_params.get("channel_authority")
+                    if not isinstance(saved, dict):
+                        continue
+                    actor = saved
+                    if self.google_authorize is not None:
+                        try:
+                            actor = self.google_authorize(rec.project_id, saved)
+                        except Exception:
+                            continue
+                        if actor != saved:
+                            continue
+                    owner_key = (rec.project_id, str(actor.get("organization_id", "")), str(actor.get("user_id", "")))
+                    by_flow_owner.setdefault(owner_key, (actor, []))[1].append(rec)
+                for (project_id, _org, _uid), (actor, recs) in by_flow_owner.items():
+                    try:
+                        res = self.flow_channel.cleanup_unknown(project_id, actor, [r.task_id for r in recs])
+                        rejected = set(res.get("rejected_operations") or []) if isinstance(res, dict) else set()
+                    except Exception:
+                        rejected = set()
+                    for rec in recs:
+                        if rec.task_id in rejected:
+                            still_unknown.append(rec)
 
             by_channel_org: dict[tuple[str, str], list[str]] = {}
             for rec in still_unknown:

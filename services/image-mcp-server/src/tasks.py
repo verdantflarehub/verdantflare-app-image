@@ -74,6 +74,7 @@ class TaskRecord:
     artifact_id: str | None = None
     error: str | None = None
     phase: str | None = None
+    execution_started_at: str | None = field(default=None, repr=False, compare=False)
     sort_rowid: int | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -85,6 +86,7 @@ class TaskRecord:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data.pop("sort_rowid", None)
+        data.pop("execution_started_at", None)
         custom_title = (self.request_params or {}).get("title")
         data["title"] = str(custom_title).strip() if custom_title else (self.prompt_preview or "")
         return data
@@ -114,6 +116,7 @@ class TaskRecord:
             artifact_id=row["artifact_id"],
             error=row["error"],
             phase=row["phase"] if "phase" in row_keys else None,
+            execution_started_at=row["execution_started_at"] if "execution_started_at" in row_keys else None,
             sort_rowid=int(raw_rowid) if raw_rowid is not None else None,
         )
 
