@@ -119,6 +119,56 @@ class TestImageFaceFusionAPI(unittest.TestCase):
         resp = self.client.post("/v1/fuse", json=payload)
         self.assertEqual(resp.status_code, 422)
 
+    @mock.patch("src.main.pipeline.fuse")
+    def test_tracked_fuse_persists_original_result_and_deduplicates(self, fuse):
+        self.output_img_path.write_bytes(b"isolated finite output")
+        fuse.return_value = {"status": "success", "output_path": str(self.output_img_path),
+                             "detected_faces": 1, "arcface_similarity": 0.9,
+                             "inference_time_ms": 2, "pipeline": "fixture"}
+        request_id = "a" * 32
+        token = "s" * 32
+        headers = {"Authorization": f"Bearer {token}", "X-VF-Face-Request-ID": request_id}
+        payload = {"target_image_path": str(self.target_img_path),
+                   "source_face_path": str(self.source_img_path), "output_path": str(self.output_img_path)}
+        path = f"/internal/v1/fuse/requests/{request_id}"
+        with mock.patch.dict(os.environ, {"FACEFUSION_REQUEST_TOKEN": token,
+                                          "FACEFUSION_RECEIPTS_DB": str(self.temp_path / "receipts.sqlite")}):
+            self.assertEqual(self.client.get(path).status_code, 401)
+            store_id = self.client.get("/internal/v1/fuse/receipt-store", headers=headers).json()["receipt_store_id"]
+            headers["X-VF-Face-Receipt-Store"] = store_id
+            self.assertEqual(self.client.get(path, headers=headers).status_code, 404)
+            self.assertEqual(self.client.post("/internal/v1/fuse/requests", headers=headers, json=payload).status_code, 200)
+            recovered = TestClient(app).get(path, headers=headers).json()
+            self.assertEqual(recovered["request_id"], request_id)
+            self.assertEqual(recovered["status"], "completed")
+            duplicate = self.client.post("/internal/v1/fuse/requests", headers=headers, json=payload)
+            self.assertEqual(duplicate.json(), recovered)
+            self.assertEqual(self.client.post("/internal/v1/fuse/requests", headers=headers, json={**payload, "restore_face": False}).status_code, 409)
+        fuse.assert_called_once()
+
+    @mock.patch("src.main.pipeline.fuse")
+    def test_unaccepted_request_can_be_sealed_without_late_execution(self, fuse):
+        from src.receipts import request_digest
+        from src.schemas import FuseRequest
+
+        request_id = "b" * 32
+        headers = {"Authorization": "Bearer " + "s" * 32, "X-VF-Face-Request-ID": request_id}
+        payload = FuseRequest(target_image_path=str(self.target_img_path), source_face_path=str(self.source_img_path),
+                              output_path=str(self.output_img_path)).model_dump()
+        path = f"/internal/v1/fuse/requests/{request_id}/seal"
+        with mock.patch.dict(os.environ, {"FACEFUSION_REQUEST_TOKEN": "s" * 32,
+                                          "FACEFUSION_RECEIPTS_DB": str(self.temp_path / "receipts.sqlite")}):
+            store_id = self.client.get("/internal/v1/fuse/receipt-store", headers=headers).json()["receipt_store_id"]
+            headers["X-VF-Face-Receipt-Store"] = store_id
+            data = {"request_digest": request_digest(payload)}
+            with mock.patch.dict(os.environ, {"FACEFUSION_RECEIPTS_DB": str(self.temp_path / "replaced.sqlite")}):
+                self.assertEqual(self.client.post(path, headers=headers, json=data).status_code, 409)
+            sealed = self.client.post(path, headers=headers, json=data)
+            self.assertEqual(sealed.json()["result"], {"error_code": "request_not_accepted"})
+            late = self.client.post("/internal/v1/fuse/requests", headers=headers, json=payload)
+            self.assertEqual(late.json(), sealed.json())
+        fuse.assert_not_called()
+
     def test_fuse_face_missing_source(self):
         """Test POST /v1/fuse returns 404 when source image is missing."""
         payload = {

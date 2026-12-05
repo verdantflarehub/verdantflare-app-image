@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import httpx
 import io
 import json
 import os
@@ -11,8 +13,9 @@ from unittest.mock import AsyncMock, patch
 from PIL import Image
 
 from src.artifacts import ArtifactStore
-from src.faceswap import handle_faceswap, resolve_source_face_path, resolve_target_image_path
+from src.faceswap import handle_faceswap, recover_face_request, resolve_source_face_path, resolve_target_image_path
 from src.server import image_faceswap
+from src.tasks import TaskConflict, TaskStore
 
 
 class TestFaceSwap(unittest.TestCase):
@@ -51,6 +54,85 @@ class TestFaceSwap(unittest.TestCase):
 
         source_path = resolve_source_face_path(self.store, self.source_artifact.artifact_id, self.project_id)
         self.assertTrue(source_path.is_file())
+
+    def test_read_timeout_recovers_original_artifact_without_another_submit(self):
+        tasks = TaskStore(Path(self.tmp_dir) / "tasks.db")
+        activity = tasks.begin_activity("faceswap", track_face_request=True)
+        calls = []
+        states = ["missing", "bad-digest", "complete"]
+
+        async def transport(request):
+            calls.append(request.method)
+            if request.url.path.endswith("/receipt-store"):
+                return httpx.Response(200, json={"receipt_store_id": "b" * 32})
+            self.assertEqual(request.headers["X-VF-Face-Receipt-Store"], "b" * 32)
+            if request.method == "POST":
+                payload = json.loads(request.content)
+                Path(payload["output_path"]).write_bytes(self.png_data)
+                self.assertEqual(request.headers["X-VF-Face-Request-ID"], activity)
+                raise httpx.ReadTimeout("reply lost", request=request)
+            self.assertTrue(request.url.path.endswith("/" + activity))
+            saved = tasks.get_face_request(activity)["request_data"]
+            state = states.pop(0)
+            if state == "missing":
+                return httpx.Response(404)
+            return httpx.Response(200, json={
+                "request_id": activity, "status": "completed", "request_digest": saved["request_digest"],
+                "result": {"output_sha256": "0" * 64 if state == "bad-digest" else hashlib.sha256(self.png_data).hexdigest(),
+                           "fusion": {"status": "success", "pipeline": "fixture"}},
+            })
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+                original = await handle_faceswap(self.store, self.target_artifact.artifact_id,
+                                                  self.source_artifact.artifact_id, project_id=self.project_id,
+                                                  request_id=activity, store=tasks, http_client=client)
+                self.assertTrue(original["_execution_unconfirmed"])
+                reopened = TaskStore(tasks.db_path)
+                reopened.enable_face_recovery(activity)
+                operation = "fixture-upgrade"
+                for _ in range(2):
+                    self.assertEqual((await recover_face_request(reopened, self.store, activity, client))["status"], "pending")
+                    self.assertEqual(reopened.upgrade_admission(operation)["phase"], "draining")
+                recovered = await recover_face_request(reopened, self.store, activity, client)
+                self.assertEqual(recovered["artifact"]["artifact_id"],
+                                 reopened.get_face_request(activity)["request_data"]["artifact_id"])
+                self.assertEqual(reopened.upgrade_admission(operation)["phase"], "held")
+                self.assertEqual(await recover_face_request(reopened, self.store, activity, client), recovered)
+
+        with patch.dict(os.environ, {"FACEFUSION_REQUEST_TOKEN": "s" * 32}):
+            asyncio.run(exercise())
+        self.assertEqual(calls, ["GET", "POST", "GET", "GET", "GET"])
+
+    def test_named_face_request_replay_during_drain_preserves_identity(self):
+        tasks = TaskStore(Path(self.tmp_dir) / "tasks.db")
+        request_id = "a" * 32
+        self.assertTrue(tasks.begin_named_face_request(request_id, self.project_id, "input"))
+        self.assertEqual(tasks.upgrade_admission("upgrade")["phase"], "draining")
+        self.assertFalse(tasks.begin_named_face_request(request_id, self.project_id, "input"))
+        with self.assertRaises(TaskConflict):
+            tasks.begin_named_face_request(request_id, self.project_id, "other-input")
+
+    def test_proxy_timeout_does_not_clear_activity_before_original_receipt(self):
+        tasks = TaskStore(Path(self.tmp_dir) / "tasks.db")
+        request_id = tasks.begin_activity("faceswap", track_face_request=True)
+
+        async def transport(request):
+            if request.url.path.endswith("/receipt-store"):
+                return httpx.Response(200, json={"receipt_store_id": "b" * 32})
+            self.assertTrue(request.url.path.endswith("/requests"))
+            return httpx.Response(408)
+
+        async def exercise():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+                result = await handle_faceswap(self.store, self.target_artifact.artifact_id,
+                                               self.source_artifact.artifact_id, project_id=self.project_id,
+                                               request_id=request_id, store=tasks, http_client=client)
+            self.assertEqual(result, {"status": "pending", "_execution_unconfirmed": True})
+            self.assertEqual(tasks.upgrade_admission("upgrade")["phase"], "draining")
+
+        with patch.dict(os.environ, {"FACEFUSION_REQUEST_TOKEN": "s" * 32}):
+            asyncio.run(exercise())
 
     def test_handle_faceswap_target_not_found(self):
         loop = asyncio.new_event_loop()

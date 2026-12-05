@@ -4,11 +4,14 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import hashlib
 import hmac
 import importlib.metadata
 import json
+import logging
 import os
 import re
+import sqlite3
 import time
 import tomllib
 import httpx
@@ -42,7 +45,7 @@ from .dashboard import (
     api_upload_artifact,
     dashboard_page,
 )
-from .faceswap import handle_faceswap
+from .faceswap import handle_faceswap, recover_face_request
 from .imports import LIMITS as IMPORT_LIMITS, ImportStore
 from .result_read import read_result
 from .providers.codex import CodexProvider, CodexProviderError, DEFAULT_IMAGE_MODEL
@@ -50,7 +53,7 @@ from .providers.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider, GeminiProvid
 from .providers.moss import DEFAULT_MOSS_MODEL
 from .queue import TaskQueueManager
 from .registry import EtcdRegistry
-from .tasks import TaskAdmissionClosed, TaskNotFound, TaskStore
+from .tasks import TaskAdmissionClosed, TaskConflict, TaskNotFound, TaskStore
 from .upgrade_admission import internal_upgrade_drain
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
@@ -209,6 +212,15 @@ IMAGE_TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "image.faceswap_status",
+        "description": "Query and recover the original face-fusion request without submitting it again.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"project_id": {"type": "string"}, "request_id": {"type": "string"}},
+            "required": ["project_id", "request_id"],
+        },
+    },
+    {
         "name": "image.faceswap",
         "description": "Swap face identity onto a target image with optional enhancement.",
         "inputSchema": {
@@ -221,6 +233,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "restoration_fidelity": {"type": "number", "default": 0.85},
                 "project_id": {"type": "string"},
                 "target_face_index": {"type": "integer", "default": 0},
+                "request_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Optional stable original request ID; requires project_id."},
             },
             "required": ["target_artifact_id", "source_identity_artifact_id"],
         },
@@ -1167,6 +1180,7 @@ async def image_faceswap(
     restoration_fidelity: float = 0.85,
     project_id: str | None = None,
     target_face_index: int = 0,
+    request_id: str | None = None,
 ) -> types.CallToolResult:
     """图片换脸与可选人脸增强工具。
 
@@ -1180,25 +1194,97 @@ async def image_faceswap(
     - target_face_index: 按人脸面积降序排列的目标索引，默认 0
     """
     store = tasks
-    activity = store.begin_activity("faceswap")
+    tracked = bool(os.environ.get("FACEFUSION_REQUEST_TOKEN"))
+    if request_id is not None:
+        if not tracked:
+            return _result({"error": {"code": "facefusion_recovery_unavailable", "retryable": False}}, is_error=True)
+        if not project_id or not re.fullmatch(r"[0-9a-f]{32}", request_id):
+            raise ValueError("invalid_face_request_identity")
+        if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
+            await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=True)
+        binding = hashlib.sha256(json.dumps([
+            target_artifact_id, source_identity_artifact_id, identity_strength, restore_face,
+            restoration_fidelity, target_face_index,
+        ], separators=(",", ":")).encode()).hexdigest()
+        try:
+            accepted = store.begin_named_face_request(request_id, project_id, binding)
+        except TaskConflict:
+            return _result({"error": {"code": "facefusion_request_conflict", "retryable": False}}, is_error=True)
+        if not accepted:
+            return _result(await recover_face_request(store, artifacts, request_id))
+        activity = request_id
+    else:
+        activity = store.begin_activity("faceswap", track_face_request=tracked)
 
     async def execute() -> types.CallToolResult:
-        res = await handle_faceswap(
-            artifacts=artifacts,
-            target_artifact_id=target_artifact_id,
-            source_identity_artifact_id=source_identity_artifact_id,
-            identity_strength=identity_strength,
-            restore_face=restore_face,
-            restoration_fidelity=restoration_fidelity,
-            project_id=project_id,
-            target_face_index=target_face_index,
-        )
-        if not res.pop("_execution_unconfirmed", False):
+        options = {"request_id": activity, "store": store} if tracked else {}
+        try:
+            res = await handle_faceswap(
+                artifacts=artifacts,
+                target_artifact_id=target_artifact_id,
+                source_identity_artifact_id=source_identity_artifact_id,
+                identity_strength=identity_strength,
+                restore_face=restore_face,
+                restoration_fidelity=restoration_fidelity,
+                project_id=project_id,
+                target_face_index=target_face_index,
+                **options,
+            )
+        except Exception:
+            if tracked:
+                if store.get_face_request(activity)["request_data"]:
+                    store.enable_face_recovery(activity)
+                    return _result({"request_id": activity, "status": "pending"})
+                if request_id is not None:
+                    return _result(store.settle_face_request(activity, {
+                        "request_id": activity, "status": "failed", "error": "request_not_accepted",
+                    }))
+                store.discard_unsubmitted_face(activity)
+            raise
+        unconfirmed = res.pop("_execution_unconfirmed", False)
+        if tracked:
+            if unconfirmed:
+                store.enable_face_recovery(activity)
+                return _result({"request_id": activity, "status": "pending"})
+            if request_id is not None or store.get_face_request(activity)["request_data"]:
+                res = store.settle_face_request(activity, {"request_id": activity, **res})
+            else:
+                store.discard_unsubmitted_face(activity)
+        elif not unconfirmed:
             await asyncio.to_thread(store.finish_activity, activity)
         return _result(res)
 
     # A disconnected client must not interrupt a submitted provider operation.
     return await _finish_after_disconnect(execute())
+
+
+@mcp.tool(name="image.faceswap_status")
+async def image_faceswap_status(project_id: str, request_id: str) -> types.CallToolResult:
+    """Read the original FaceFusion request and recover its artifact without resubmitting."""
+    if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
+        await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=False)
+    saved = tasks.get_face_request(request_id) if re.fullmatch(r"[0-9a-f]{32}", request_id) else None
+    if saved is None or saved["project_id"] != project_id:
+        return _result({"error": {"code": "not_found", "retryable": False}}, is_error=True)
+    return _result(await recover_face_request(tasks, artifacts, request_id))
+
+
+async def _recover_faceswap_results() -> None:
+    logger = logging.getLogger(__name__)
+    while True:
+        await asyncio.sleep(5)
+        try:
+            request_ids = await asyncio.to_thread(tasks.pending_face_requests)
+        except sqlite3.Error:
+            logger.warning("FaceFusion recovery could not read pending requests")
+            continue
+        for start in range(0, len(request_ids), 4):
+            batch = await asyncio.gather(
+                *(recover_face_request(tasks, artifacts, rid) for rid in request_ids[start:start + 4]),
+                return_exceptions=True,
+            )
+            if any(isinstance(result, Exception) for result in batch):
+                logger.warning("FaceFusion recovery postponed an unreadable request")
 
 
 def _active_ratings() -> ContentRatingStore:
@@ -1719,12 +1805,18 @@ async def lifespan(app: Starlette):
     with tasks.execution_owner():
         await queue_manager.start()
         await registry.start()
+        faceswap_recovery = (
+            asyncio.create_task(_recover_faceswap_results()) if os.environ.get("FACEFUSION_REQUEST_TOKEN") else None
+        )
         try:
             if getattr(mcp.session_manager, "_has_started", False):
                 mcp.session_manager._has_started = False
             async with mcp.session_manager.run():
                 yield
         finally:
+            if faceswap_recovery is not None:
+                faceswap_recovery.cancel()
+                await asyncio.gather(faceswap_recovery, return_exceptions=True)
             if channel_discovery:
                 await channel_discovery.stop()
             await registry.stop()

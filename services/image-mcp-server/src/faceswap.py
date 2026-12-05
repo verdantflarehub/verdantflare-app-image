@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -106,6 +107,8 @@ async def handle_faceswap(
     target_face_index: int = 0,
     scheduler: SchedulerLeaseClient | None = None,
     http_client: httpx.AsyncClient | None = None,
+    request_id: str | None = None,
+    store=None,
 ) -> dict[str, Any]:
     """执行阶段二骨相置换与面容超分融合，内部向 image-face-fusion 发起零网络拷贝 RPC。"""
     # 1. 字段校验与范围规约
@@ -150,7 +153,7 @@ async def handle_faceswap(
 
     # 5. 构造微服务请求负载
     api_url = os.environ.get("IMAGE_FACE_FUSION_API_URL", "http://image-face-fusion:8000").rstrip("/")
-    fuse_endpoint = f"{api_url}/v1/fuse"
+    fuse_endpoint = api_url + ("/internal/v1/fuse/requests" if request_id else "/v1/fuse")
     timeout_sec = float(os.environ.get("IMAGE_FACE_FUSION_TIMEOUT", "150.0"))
 
     payload = {
@@ -162,6 +165,49 @@ async def handle_faceswap(
         "restoration_fidelity": fidelity,
         "output_path": str(output_physical_path.resolve()),
     }
+
+    context = {
+        "project_id": resolved_project_id,
+        "artifact_id": output_artifact_id,
+        "filename": output_filename,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "metadata": {
+            "type": "face_fusion",
+            "stage": 2,
+            "target_artifact_id": target_artifact_id,
+            "source_identity_artifact_id": source_identity_artifact_id,
+            "identity_strength": strength,
+            "restore_face": bool(restore_face),
+            "restoration_fidelity": fidelity,
+            "target_face_index": face_idx,
+        },
+        "origin": api_url,
+        "request_digest": hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
+        ).hexdigest(),
+    }
+    request_headers = {}
+    if request_id is not None:
+        request_headers = {
+            "X-VF-Face-Request-ID": request_id,
+            "Authorization": "Bearer " + os.environ["FACEFUSION_REQUEST_TOKEN"],
+        }
+        identity_url = f"{api_url}/internal/v1/fuse/receipt-store"
+        try:
+            if http_client is None:
+                async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as client:
+                    identity = await client.get(identity_url, headers=request_headers)
+            else:
+                identity = await http_client.get(identity_url, headers=request_headers)
+            identity.raise_for_status()
+            store_id = identity.json()["receipt_store_id"]
+            if not isinstance(store_id, str) or not re.fullmatch(r"[0-9a-f]{32}", store_id):
+                raise ValueError("invalid_receipt_store")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return {"status": "failed", "error": "facefusion_recovery_unavailable"}
+        context["receipt_store_id"] = store_id
+        request_headers["X-VF-Face-Receipt-Store"] = store_id
+        store.record_face_request(request_id, resolved_project_id, context)
 
     # 6. 发起内部 HTTP RPC（仅在 CUDA 运行态下向 :5056 申请 face-fusion 共享切片并注入 6 元组）
     sched = scheduler or SchedulerLeaseClient.from_environment()
@@ -210,7 +256,7 @@ async def handle_faceswap(
 
         if grant is not None:
             submitted = True
-            r = await client.post(fuse_endpoint, json=payload, headers=grant.headers())
+            r = await client.post(fuse_endpoint, json=payload, headers={**grant.headers(), **request_headers})
             raw_proof = r.headers.get("x-vf-reclaim-proof", "").strip()
             if raw_proof:
                 try:
@@ -245,7 +291,7 @@ async def handle_faceswap(
             )
             return r
         submitted = True
-        r = await client.post(fuse_endpoint, json=payload)
+        r = await client.post(fuse_endpoint, json=payload, headers=request_headers)
         settled = True
         return r
 
@@ -253,7 +299,7 @@ async def handle_faceswap(
         if http_client is not None:
             resp = await _run_rpc(http_client)
         else:
-            async with httpx.AsyncClient(timeout=timeout_sec) as client:
+            async with httpx.AsyncClient(timeout=timeout_sec, trust_env=request_id is None) as client:
                 resp = await _run_rpc(client)
     except LeaseBusy as exc:
         return {
@@ -261,7 +307,8 @@ async def handle_faceswap(
             "error": f"waiting_gpu_lease: {exc.holder or exc}",
         }
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
-        return {"status": "failed", "error": f"人脸融合微服务连接失败: {exc}"}
+        return {"status": "failed", "error": f"人脸融合微服务连接失败: {exc}",
+                "_execution_unconfirmed": request_id is not None and submitted}
     except httpx.TimeoutException:
         return {
             "status": "failed",
@@ -297,6 +344,8 @@ async def handle_faceswap(
             except Exception:
                 pass
 
+    if request_id is not None and resp.status_code != 200:
+        return {"status": "pending", "_execution_unconfirmed": True}
     if resp.status_code != 200:
         return {
             "status": "failed",
@@ -309,76 +358,135 @@ async def handle_faceswap(
         return {
             "status": "failed",
             "error": f"解析人脸融合微服务响应失败: {resp.text}",
+            "_execution_unconfirmed": request_id is not None,
         }
 
+    if request_id is not None:
+        result = apply_face_receipt(artifacts, context, request_id, fuse_data)
+        return result if result is not None else {"status": "pending", "_execution_unconfirmed": True}
     if fuse_data.get("status") != "success":
         return {
             "status": "failed",
             "error": fuse_data.get("detail") or fuse_data.get("error") or "人脸融合执行失败",
         }
 
-    # 7. 产物物理完整性核验与 SHA-256 计算
-    if not output_physical_path.is_file() or output_physical_path.stat().st_size == 0:
-        return {
-            "status": "failed",
-            "error": "融合微服务未生成有效的产物文件或文件为空",
-        }
+    return publish_face_result(artifacts, context, fuse_data)
 
-    data_bytes = output_physical_path.read_bytes()
-    sha256_hash = hashlib.sha256(data_bytes).hexdigest()
 
-    # 获取图像尺寸
+def publish_face_result(artifacts: ArtifactStore, context: dict, fuse_data: dict, *, expected_sha256=None) -> dict:
+    project_id = context["project_id"]
+    artifact_id = context["artifact_id"]
+    filename = context["filename"]
+    output = artifacts._project_dir(project_id) / f"{artifact_id}-{filename}"
+    if not output.is_file() or output.stat().st_size == 0:
+        if expected_sha256:
+            raise ValueError("facefusion_result_unavailable")
+        return {"status": "failed", "error": "融合微服务未生成有效的产物文件或文件为空"}
+    data = output.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if expected_sha256 and digest != expected_sha256:
+        raise ValueError("facefusion_result_digest_mismatch")
+
     width, height = 0, 0
     try:
-        with Image.open(output_physical_path) as img:
-            width, height = img.size
+        with Image.open(output) as image:
+            image.verify()
+        with Image.open(output) as image:
+            width, height = image.size
     except Exception:
-        pass
+        if expected_sha256:
+            raise ValueError("facefusion_invalid_image") from None
 
-    # 8. 登记不可变 ArtifactRecord 与元数据持久化
-    now = datetime.now(timezone.utc).isoformat()
-    record = ArtifactRecord(
-        artifact_id=output_artifact_id,
-        project_id=resolved_project_id,
-        filename=output_filename,
-        media_type="image/png",
-        size_bytes=len(data_bytes),
-        sha256=sha256_hash,
-        created_at=now,
-        metadata={
-            "type": "face_fusion",
-            "stage": 2,
-            "target_artifact_id": target_artifact_id,
-            "source_identity_artifact_id": source_identity_artifact_id,
-            "identity_strength": strength,
-            "restore_face": bool(restore_face),
-            "restoration_fidelity": fidelity,
-            "target_face_index": face_idx,
-            "width": width,
-            "height": height,
-            "arcface_similarity": fuse_data.get("arcface_similarity", 0.0),
-            "detected_faces": fuse_data.get("detected_faces", 1),
-            "inference_time_ms": fuse_data.get("inference_time_ms", 0),
-            "pipeline": fuse_data.get("pipeline", ""),
-            "execution": fuse_data.get("execution", {}),
-        },
-    )
-
-    meta_file = artifacts._meta_path(resolved_project_id, output_artifact_id)
-    meta_file.write_text(json.dumps(record.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-
-    return {
-        "status": "completed",
-        "project_id": resolved_project_id,
-        "artifact": record.to_dict(),
-        "download_path": artifacts.download_path(record.artifact_id),
-        "metrics": {
-            "arcface_similarity": fuse_data.get("arcface_similarity", 0.0),
-            "inference_time_ms": fuse_data.get("inference_time_ms", 0),
-            "detected_faces": fuse_data.get("detected_faces", 1),
-            "pipeline": fuse_data.get("pipeline", ""),
-            "execution": fuse_data.get("execution", {}),
-            "width": width,
-            "height": height,
-        },
+    metrics = {
+        "arcface_similarity": fuse_data.get("arcface_similarity", 0.0),
+        "detected_faces": fuse_data.get("detected_faces", 1),
+        "inference_time_ms": fuse_data.get("inference_time_ms", 0),
+        "pipeline": fuse_data.get("pipeline", ""),
+        "execution": fuse_data.get("execution", {}),
+        "width": width,
+        "height": height,
     }
+    record = ArtifactRecord(
+        artifact_id=artifact_id, project_id=project_id, filename=filename, media_type="image/png",
+        size_bytes=len(data), sha256=digest, created_at=context["created_at"],
+        metadata={**context["metadata"], **metrics},
+    )
+    meta = artifacts._meta_path(project_id, artifact_id)
+    temporary = meta.with_name(f".{meta.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as file:
+            json.dump(record.to_dict(), file, indent=2, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        try:
+            os.link(temporary, meta)
+        except FileExistsError:
+            if json.loads(meta.read_text(encoding="utf-8")) != record.to_dict():
+                raise ValueError("facefusion_artifact_conflict") from None
+        directory = os.open(meta.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return {"status": "completed", "project_id": project_id, "artifact": record.to_dict(),
+            "download_path": artifacts.download_path(artifact_id), "metrics": metrics}
+
+
+def apply_face_receipt(artifacts, context, request_id, receipt):
+    if not isinstance(receipt, dict) or receipt.get("request_id") != request_id:
+        return None
+    if receipt.get("request_digest") != context["request_digest"] or not isinstance(receipt.get("result"), dict):
+        return None
+    proof = receipt["result"]
+    if receipt.get("status") == "failed" and isinstance(proof.get("error_code"), str):
+        return {"status": "failed", "error": proof["error_code"]}
+    if receipt.get("status") != "completed" or not isinstance(proof.get("fusion"), dict) or proof["fusion"].get("status") != "success":
+        return None
+    digest = proof.get("output_sha256")
+    if not isinstance(digest, str) or len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
+        return None
+    return publish_face_result(artifacts, context, proof["fusion"], expected_sha256=digest)
+
+
+async def recover_face_request(store, artifacts: ArtifactStore, request_id: str, client=None) -> dict:
+    saved = store.get_face_request(request_id)
+    if saved is None:
+        return {"request_id": request_id, "status": "not_found"}
+    if saved["result"] is not None:
+        return saved["result"]
+
+    pending = {"request_id": request_id, "status": "pending"}
+    if not saved["recoverable"]:
+        return pending
+    context = saved["request_data"]
+    token = os.environ.get("FACEFUSION_REQUEST_TOKEN", "")
+    current_origin = os.environ.get("IMAGE_FACE_FUSION_API_URL", "http://image-face-fusion:8000").rstrip("/")
+    if not token or current_origin != context["origin"]:
+        return pending
+
+    async def read(http):
+        url = f"{current_origin}/internal/v1/fuse/requests/{request_id}"
+        headers = {"Authorization": "Bearer " + token, "X-VF-Face-Receipt-Store": context["receipt_store_id"]}
+        response = await http.get(url, headers=headers)
+        if response.status_code == 404:
+            failure = response.json()
+            if isinstance(failure, dict) and failure.get("error") == "request_not_found":
+                return await http.post(url + "/seal", headers=headers, json={"request_digest": context["request_digest"]})
+        return response
+
+    try:
+        if client is None:
+            async with httpx.AsyncClient(timeout=5, trust_env=False, follow_redirects=False) as http:
+                response = await read(http)
+        else:
+            response = await read(client)
+        if response.status_code != 200:
+            return pending
+        result = apply_face_receipt(artifacts, context, request_id, response.json())
+        if result is None:
+            return pending
+        return store.settle_face_request(request_id, {"request_id": request_id, **result})
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError):
+        return pending

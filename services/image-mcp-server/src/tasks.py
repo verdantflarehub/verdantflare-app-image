@@ -171,6 +171,15 @@ CREATE TABLE IF NOT EXISTS image_execution_activity (
     owner TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_image_execution_task ON image_execution_activity(task_id);
+CREATE TABLE IF NOT EXISTS face_request_recovery (
+    request_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    request_data TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    binding TEXT NOT NULL DEFAULT '',
+    recoverable INTEGER NOT NULL DEFAULT 0,
+    result TEXT
+);
 """
 
 
@@ -295,7 +304,7 @@ class TaskStore:
         ).fetchone():
             raise TaskAdmissionClosed()
 
-    def begin_activity(self, kind: str) -> str:
+    def begin_activity(self, kind: str, *, track_face_request: bool = False) -> str:
         self.ensure_ready()
         activity_id = uuid.uuid4().hex
         with self._get_conn() as conn:
@@ -303,7 +312,27 @@ class TaskStore:
             self._check_admission(conn)
             conn.execute("INSERT INTO image_execution_activity VALUES (?, ?, NULL, ?)",
                          (activity_id, kind, _ACTIVITY_OWNER))
+            if track_face_request:
+                conn.execute("INSERT INTO face_request_recovery (request_id,project_id,request_data,owner) "
+                             "VALUES (?, '', '{}', ?)", (activity_id, _ACTIVITY_OWNER))
         return activity_id
+
+    def begin_named_face_request(self, request_id: str, project_id: str, binding: str) -> bool:
+        self.ensure_ready()
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute("SELECT project_id,binding FROM face_request_recovery WHERE request_id=?",
+                                    (request_id,)).fetchone()
+            if previous:
+                if previous["binding"] != binding or previous["project_id"] != project_id:
+                    raise TaskConflict("facefusion_request_conflict")
+                return False
+            self._check_admission(conn)
+            conn.execute("INSERT INTO image_execution_activity VALUES (?, 'faceswap', NULL, ?)",
+                         (request_id, _ACTIVITY_OWNER))
+            conn.execute("INSERT INTO face_request_recovery (request_id,project_id,request_data,owner,binding) "
+                         "VALUES (?, ?, '{}', ?, ?)", (request_id, project_id, _ACTIVITY_OWNER, binding))
+        return True
 
     @contextmanager
     def execution_owner(self):
@@ -321,11 +350,70 @@ class TaskStore:
                         ))
                     )
                 """, (_ACTIVITY_OWNER,))
+                conn.execute("UPDATE face_request_recovery SET recoverable=1 WHERE owner!=? AND result IS NULL",
+                             (_ACTIVITY_OWNER,))
+                conn.execute("""
+                    DELETE FROM image_execution_activity WHERE activity_id IN (
+                        SELECT request_id FROM face_request_recovery WHERE owner!=? AND request_data='{}'
+                    )
+                """, (_ACTIVITY_OWNER,))
+                conn.execute("DELETE FROM face_request_recovery WHERE owner!=? AND request_data='{}' AND binding=''",
+                             (_ACTIVITY_OWNER,))
+                conn.execute("""UPDATE face_request_recovery
+                    SET result=json_object('request_id',request_id,'status','failed','error','request_not_accepted')
+                    WHERE owner!=? AND request_data='{}' AND result IS NULL""", (_ACTIVITY_OWNER,))
             yield
 
     def finish_activity(self, activity_id: str) -> None:
         with self._get_conn() as conn:
             conn.execute("DELETE FROM image_execution_activity WHERE activity_id = ?", (activity_id,))
+
+    def record_face_request(self, request_id: str, project_id: str, data: dict) -> None:
+        with self._get_conn() as conn:
+            updated = conn.execute(
+                "UPDATE face_request_recovery SET project_id=?,request_data=? "
+                "WHERE request_id=? AND request_data='{}' AND owner=? AND project_id IN ('',?)",
+                (project_id, json.dumps(data), request_id, _ACTIVITY_OWNER, project_id),
+            )
+            if updated.rowcount != 1:
+                raise ValueError("facefusion_request_state_changed")
+
+    def discard_unsubmitted_face(self, request_id: str) -> None:
+        with self._get_conn() as conn:
+            deleted = conn.execute(
+                "DELETE FROM face_request_recovery WHERE request_id=? AND request_data='{}'", (request_id,),
+            )
+            if deleted.rowcount == 1:
+                conn.execute("DELETE FROM image_execution_activity WHERE activity_id=?", (request_id,))
+
+    def enable_face_recovery(self, request_id: str) -> None:
+        with self._get_conn() as conn:
+            conn.execute("UPDATE face_request_recovery SET recoverable=1 WHERE request_id=?", (request_id,))
+
+    def get_face_request(self, request_id: str) -> dict | None:
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT * FROM face_request_recovery WHERE request_id=?", (request_id,)).fetchone()
+        if not row:
+            return None
+        return {"request_id": request_id, "project_id": row["project_id"],
+                "request_data": json.loads(row["request_data"]),
+                "recoverable": bool(row["recoverable"]),
+                "result": json.loads(row["result"]) if row["result"] else None}
+
+    def pending_face_requests(self) -> list[str]:
+        with self._get_conn() as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT request_id FROM face_request_recovery WHERE result IS NULL AND recoverable=1 ORDER BY rowid",
+            )]
+
+    def settle_face_request(self, request_id: str, result: dict) -> dict:
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("UPDATE face_request_recovery SET result=? WHERE request_id=? AND result IS NULL",
+                         (json.dumps(result), request_id))
+            row = conn.execute("SELECT result FROM face_request_recovery WHERE request_id=?", (request_id,)).fetchone()
+            conn.execute("DELETE FROM image_execution_activity WHERE activity_id=?", (request_id,))
+        return json.loads(row[0]) if row else result
 
     def finish_task_recovery(self, activity_id: str, task_id: str) -> None:
         with self._get_conn() as conn:
