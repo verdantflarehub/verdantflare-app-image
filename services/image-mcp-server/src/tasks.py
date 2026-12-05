@@ -5,6 +5,7 @@ import hashlib
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -20,6 +21,12 @@ class TaskConflict(Exception):
     pass
 
 
+class TaskAdmissionClosed(ValueError):
+    def __init__(self):
+        super().__init__("image_upgrade_draining")
+
+
+UPGRADE_DRAIN_TIMEOUT_SECONDS = 120
 MAX_SQLITE_INT = (1 << 63) - 1
 
 
@@ -142,6 +149,16 @@ CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_engine ON tasks(engine);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
+CREATE TABLE IF NOT EXISTS upgrade_admission (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    operation_id TEXT NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('draining', 'held', 'expired')),
+    deadline REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upgrade_admission_outcomes (
+    operation_id TEXT PRIMARY KEY,
+    phase TEXT NOT NULL CHECK (phase IN ('released', 'expired'))
+);
 """
 
 
@@ -251,6 +268,43 @@ class TaskStore:
             finally:
                 conn.close()
 
+    def upgrade_admission(self, operation_id: str, *, release: bool = False) -> dict[str, Any]:
+        self.ensure_ready()
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            owner = conn.execute("SELECT operation_id, phase, deadline FROM upgrade_admission WHERE singleton = 1").fetchone()
+            outcome = conn.execute("SELECT phase FROM upgrade_admission_outcomes WHERE operation_id = ?", (operation_id,)).fetchone()
+            if release:
+                if outcome is not None and outcome["phase"] == "released":
+                    return {"phase": "open"}
+                if owner is None or owner["operation_id"] != operation_id or owner["phase"] != "held":
+                    return {"phase": "conflict"}
+                conn.execute("DELETE FROM upgrade_admission WHERE singleton = 1")
+                conn.execute("INSERT INTO upgrade_admission_outcomes VALUES (?, 'released')", (operation_id,))
+                return {"phase": "open"}
+
+            if outcome is not None:
+                return {"phase": outcome["phase"]}
+            if owner is not None and owner["phase"] == "draining" and owner["deadline"] <= now:
+                conn.execute("INSERT INTO upgrade_admission_outcomes VALUES (?, 'expired')", (owner["operation_id"],))
+                conn.execute("UPDATE upgrade_admission SET phase = 'expired' WHERE singleton = 1")
+                owner = dict(owner, phase="expired")
+            if owner is not None and owner["operation_id"] == operation_id and owner["phase"] == "expired":
+                return {"phase": "expired"}
+            if owner is None or owner["phase"] == "expired":
+                conn.execute("INSERT OR REPLACE INTO upgrade_admission VALUES (1, ?, 'draining', ?)",
+                             (operation_id, now + UPGRADE_DRAIN_TIMEOUT_SECONDS))
+            elif owner["operation_id"] != operation_id:
+                return {"phase": "conflict"}
+
+            counts = dict(conn.execute("SELECT status, COUNT(*) FROM tasks WHERE status IN ('queued', 'running') GROUP BY status"))
+            queued, running = counts.get("queued", 0), counts.get("running", 0)
+            if queued or running:
+                return {"phase": "draining", "queued": queued, "running": running}
+            conn.execute("UPDATE upgrade_admission SET phase = 'held' WHERE singleton = 1")
+            return {"phase": "held", "queued": 0, "running": 0}
+
     def create(
         self,
         project_id: str,
@@ -271,8 +325,10 @@ class TaskStore:
         prompt = request_params.get("prompt", "")
         prompt_preview = prompt[:120].strip() if isinstance(prompt, str) else ""
 
-        # 检查是否已有幂等任务
         with self._get_conn() as conn:
+            # Existing idempotency keys can be read while admission is closed.
+            # New inserts and the drain snapshot share the same writer lock.
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
                 "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE project_id = ? AND idempotency_key = ?",
                 (project_id, idempotency_key),
@@ -281,6 +337,12 @@ class TaskStore:
             if existing:
                 self._check_request_conflict(existing, engine, request_params, model)
                 return TaskRecord.from_row(existing)
+            closed = conn.execute(
+                "SELECT 1 FROM upgrade_admission WHERE phase = 'held' OR (phase = 'draining' AND deadline > ?)",
+                (time.time(),),
+            ).fetchone()
+            if closed:
+                raise TaskAdmissionClosed()
 
             task_id = f"imgtask-{uuid.uuid4().hex[:16]}"
             params_json = json.dumps(request_params, ensure_ascii=False)

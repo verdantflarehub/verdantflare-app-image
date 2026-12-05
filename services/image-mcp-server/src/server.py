@@ -49,6 +49,7 @@ from .providers.moss import DEFAULT_MOSS_MODEL
 from .queue import TaskQueueManager
 from .registry import EtcdRegistry
 from .tasks import TaskNotFound, TaskStore
+from .upgrade_admission import internal_upgrade_drain
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
 from .providers.google_flow import FlowChannel
@@ -1648,7 +1649,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         # 放行健康检查、看板页面（前端自适应 Token 输入与存储）、API（内部鉴权）与产物下载
         if (
-            path in ("/health", "/image/health", "/internal/results/read")
+            path in ("/health", "/image/health", "/internal/results/read", "/internal/upgrade-drain")
             or "/dashboard" in path
             or path.startswith("/api/")
             or path.startswith("/image/api/")
@@ -1732,6 +1733,7 @@ app = Starlette(
         Route("/artifacts/{artifact_id}/thumbnail", artifact_thumbnail, methods=["GET", "HEAD"]),
         Route("/image/artifacts/{artifact_id}/thumbnail", artifact_thumbnail, methods=["GET", "HEAD"]),
         Route("/internal/results/read", internal_read_result, methods=["POST"]),
+        Route("/internal/upgrade-drain", internal_upgrade_drain, methods=["POST"]),
         Route("/internal/content-ratings/{version_id}/clear", internal_clear_rating, methods=["POST"]),
         Route("/image/internal/content-ratings/{version_id}/clear", internal_clear_rating, methods=["POST"]),
         Route("/internal/content-ratings/{version_id}/mark", internal_mark_rating, methods=["POST"]),

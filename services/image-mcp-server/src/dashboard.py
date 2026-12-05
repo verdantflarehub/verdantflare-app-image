@@ -737,12 +737,14 @@ async def api_create_task(request: Request) -> Response:
         err_code = str(exc)
         status_code = 409 if err_code == "comfyui_worker_image_digest_mismatch" else 400
         return JSONResponse({"error": err_code}, status_code=status_code)
-    from .tasks import TaskConflict
+    from .tasks import TaskAdmissionClosed, TaskConflict
     try:
         task = tasks_store.create(project_id=project_id, idempotency_key=idempotency_key,
                                  engine=engine, model=params.get("model") or resolved_model, request_params=params)
     except TaskConflict:
         return JSONResponse({"error": "idempotency_conflict"}, status_code=409)
+    except TaskAdmissionClosed as exc:
+        return JSONResponse({"error": str(exc)}, status_code=409)
 
     if task.status == "queued" and queue_mgr:
         await queue_mgr.enqueue(
