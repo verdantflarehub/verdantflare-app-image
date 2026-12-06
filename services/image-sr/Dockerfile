@@ -19,7 +19,9 @@ WORKDIR /app
 COPY pyproject.toml upstream.lock.json /app/
 RUN python3.12 -m pip install --no-cache-dir --break-system-packages \
     fastapi uvicorn[standard] pydantic Pillow httpx \
-    torch diffusers transformers accelerate safetensors huggingface-hub
+    torch diffusers transformers accelerate safetensors huggingface-hub && \
+    python3.12 -m pip install --no-cache-dir --break-system-packages \
+    "kandinsky-image-sr @ https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF/resolve/main/python/kandinsky_image_sr-1.1.1-py3-none-any.whl"
 
 COPY src /app/src
 

@@ -22,11 +22,18 @@ def _load_kandinsky_pipeline(model_root: str, device: str, dtype_name: str):
     try:
         from kandinsky_image_sr import KandinskyImageSRPipeline  # type: ignore
 
-        pipe = KandinskyImageSRPipeline.from_pretrained(
-            model_root,
-            torch_dtype=torch_dtype,
-            local_files_only=True,
-        )
+        try:
+            pipe = KandinskyImageSRPipeline.from_pretrained(
+                model_root,
+                dtype=torch_dtype,
+                local_files_only=True,
+            )
+        except TypeError:
+            pipe = KandinskyImageSRPipeline.from_pretrained(
+                model_root,
+                torch_dtype=torch_dtype,
+                local_files_only=True,
+            )
     except ImportError:
         from diffusers import DiffusionPipeline  # type: ignore
 
@@ -95,15 +102,23 @@ def worker_main(conn: Connection, config: dict[str, Any]) -> None:
                     width, height = _run_stub_upscale(source_path, temp_output_path, scale, creativity)
                 else:
                     assert pipe is not None and torch_mod is not None
-                    generator = torch_mod.Generator(device=device if device == "cuda" else "cpu").manual_seed(seed)
+                    import inspect
+
+                    torch_mod.manual_seed(seed)
+                    if device == "cuda" and torch_mod.cuda.is_available():
+                        torch_mod.cuda.manual_seed_all(seed)
+                    call_kwargs: dict[str, Any] = {
+                        "upscale_factor": scale,
+                        "creativity": creativity,
+                    }
+                    sig = inspect.signature(pipe.__call__)
+                    if "generator" in sig.parameters:
+                        call_kwargs["generator"] = torch_mod.Generator(
+                            device=device if device == "cuda" else "cpu"
+                        ).manual_seed(seed)
                     with Image.open(source_path) as img:
                         rgb = img.convert("RGB")
-                        result = pipe(
-                            image=rgb,
-                            upscale_factor=scale,
-                            creativity=creativity,
-                            generator=generator,
-                        )
+                        result = pipe(rgb, **call_kwargs)
                     out_img = result.images[0]
                     Path(temp_output_path).parent.mkdir(parents=True, exist_ok=True)
                     out_img.save(temp_output_path, format="PNG")

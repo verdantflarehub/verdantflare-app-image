@@ -19,7 +19,7 @@ class Settings:
     max_output_pixels: int
     request_token: str
     engine_name: str = "kandinsky-imagesr-2.0"
-    service_version: str = "0.1.0"
+    service_version: str = "0.1.1"
 
     @classmethod
     def from_env(cls) -> "Settings":
