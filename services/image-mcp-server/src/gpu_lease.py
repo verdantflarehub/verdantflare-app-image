@@ -446,6 +446,14 @@ SCHEDULER_CONSUMER_SPECS: dict[str, dict[str, Any]] = {
         "ttl_seconds": 180,
         "default_deployment": "image-face-fusion",
     },
+    "image-sr": {
+        "card_count": 1,
+        "peak_budget_mib": 18432,
+        "startup_free_min_mib": 19456,
+        "priority_class": "shared_slice",
+        "ttl_seconds": 240,
+        "default_deployment": "image-sr",
+    },
 }
 
 
