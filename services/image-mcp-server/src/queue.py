@@ -932,7 +932,11 @@ class TaskQueueManager:
                         'speed': job.params.get('speed') or 'fast',
                         'images': images,
                     }
-                    for key in ('stylize', 'chaos', 'seed', 'sref', 'cref', 'cw', 'upscale', 'upscale_index'):
+                    for key in (
+                        'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
+                        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw',
+                        'upscale', 'upscale_index',
+                    ):
                         if job.params.get(key) is not None:
                             payload[key] = job.params[key]
                 if is_chatgpt:

@@ -697,7 +697,11 @@ async def api_create_task(request: Request) -> Response:
             if body.get(key) is not None:
                 params[key] = body[key]
     if engine == "apimart":
-        for key in ("speed", "stylize", "chaos", "seed", "sref", "cref", "cw", "upscale", "upscale_index"):
+        for key in (
+            "speed", "stylize", "chaos", "weird", "seed", "negative_prompt",
+            "sref", "sw", "cref", "cw", "personalize", "hd", "raw",
+            "upscale", "upscale_index",
+        ):
             if body.get(key) is not None:
                 params[key] = body[key]
     if source_artifact_id:

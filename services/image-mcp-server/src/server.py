@@ -151,9 +151,14 @@ IMAGE_TOOLS_SCHEMA = [
                 "speed": {"type": "string", "enum": ["fast", "relax", "turbo"], "description": "Midjourney speed tier (apimart)"},
                 "stylize": {"type": "integer", "description": "Midjourney --stylize [0, 1000] (apimart)"},
                 "chaos": {"type": "integer", "description": "Midjourney --chaos [0, 100] (apimart)"},
-                "sref": {"type": "string", "description": "Midjourney --sref HTTPS style reference URL (apimart)"},
-                "cref": {"type": "string", "description": "Midjourney --cref HTTPS character reference URL (apimart)"},
-                "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] character weight (apimart)"},
+                "weird": {"type": "integer", "description": "Midjourney --weird [0, 3000] (apimart)"},
+                "sref": {"type": "string", "description": "Midjourney --sref HTTPS URL, numeric style code, or 'random' (apimart)"},
+                "sw": {"type": "integer", "description": "Midjourney --sw [0, 1000] style weight (apimart)"},
+                "cref": {"type": "string", "description": "Midjourney --cref HTTPS character reference URL (apimart, non-Niji 8)"},
+                "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] character weight (apimart, non-Niji 8)"},
+                "personalize": {"type": "string", "description": "Midjourney moodboard/personalization code(s) (apimart)"},
+                "hd": {"type": "boolean", "description": "Midjourney native HD output for v8.2 / Niji 8 (apimart)"},
+                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v8.2 / Niji 8 (apimart)"},
                 "upscale": {"type": "string", "description": "Optional upscale mode (2k/4k for google-flow; true/2k for apimart)"},
                 "upscale_index": {"type": "integer", "description": "Midjourney upscale quadrant 1-4 (apimart, default 1)"},
                 "denoise": {"type": "number", "description": "Denoise strength (comfyui)"},
@@ -184,6 +189,21 @@ IMAGE_TOOLS_SCHEMA = [
                 "workflow_params": {"type": "object"},
                 "quality": {"type": "string", "description": "Engine-specific; omit for Grok"},
                 "background": {"type": "string", "default": "auto"},
+                "negative_prompt": {"type": "string", "description": "Negative prompt (apimart --no)"},
+                "seed": {"type": "integer", "description": "Random seed (apimart)"},
+                "speed": {"type": "string", "enum": ["fast", "relax", "turbo"], "description": "Midjourney speed tier (apimart)"},
+                "stylize": {"type": "integer", "description": "Midjourney --stylize [0, 1000] (apimart)"},
+                "chaos": {"type": "integer", "description": "Midjourney --chaos [0, 100] (apimart)"},
+                "weird": {"type": "integer", "description": "Midjourney --weird [0, 3000] (apimart)"},
+                "sref": {"type": "string", "description": "Midjourney --sref URL, numeric code, or 'random' (apimart)"},
+                "sw": {"type": "integer", "description": "Midjourney --sw [0, 1000] style weight (apimart)"},
+                "cref": {"type": "string", "description": "Midjourney --cref HTTPS URL (apimart, non-Niji 8)"},
+                "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] (apimart, non-Niji 8)"},
+                "personalize": {"type": "string", "description": "Midjourney moodboard/personalization code(s) (apimart)"},
+                "hd": {"type": "boolean", "description": "Midjourney native HD edit for v8.2 / Niji 8 (apimart)"},
+                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v8.2 / Niji 8 (apimart)"},
+                "upscale": {"type": "string", "description": "Optional upscale mode (2k/4k for google-flow; true/2k for apimart)"},
+                "upscale_index": {"type": "integer", "description": "Midjourney upscale quadrant 1-4 (apimart, default 1)"},
                 "project_id": {"type": "string"},
                 "idempotency_key": {"type": "string"},
             },
@@ -642,9 +662,14 @@ async def image_generate(
     speed: str | None = None,
     stylize: int | None = None,
     chaos: int | None = None,
+    weird: int | None = None,
     sref: str | None = None,
+    sw: int | None = None,
     cref: str | None = None,
     cw: int | None = None,
+    personalize: str | None = None,
+    hd: bool | None = None,
+    raw: bool | None = None,
     upscale_index: int | None = None,
     session_id: str | None = None,
     continue_from_task_id: str | None = None,
@@ -689,7 +714,11 @@ async def image_generate(
         if engine.lower() not in ("google-flow", "apimart"):
             raise ValueError("unsupported_upscale")
         params["upscale"] = upscale
-    for key, val in (("speed", speed), ("stylize", stylize), ("chaos", chaos), ("sref", sref), ("cref", cref), ("cw", cw), ("upscale_index", upscale_index)):
+    for key, val in (
+        ("speed", speed), ("stylize", stylize), ("chaos", chaos), ("weird", weird),
+        ("sref", sref), ("sw", sw), ("cref", cref), ("cw", cw),
+        ("personalize", personalize), ("hd", hd), ("raw", raw), ("upscale_index", upscale_index),
+    ):
         if val is not None:
             params[key] = val
     if channel_account_id is not None:
@@ -824,9 +853,14 @@ async def image_create(
     speed: str | None = None,
     stylize: int | None = None,
     chaos: int | None = None,
+    weird: int | None = None,
     sref: str | None = None,
+    sw: int | None = None,
     cref: str | None = None,
     cw: int | None = None,
+    personalize: str | None = None,
+    hd: bool | None = None,
+    raw: bool | None = None,
     upscale_index: int | None = None,
     session_id: str | None = None,
     continue_from_task_id: str | None = None,
@@ -886,9 +920,14 @@ async def image_create(
         speed=speed,
         stylize=stylize,
         chaos=chaos,
+        weird=weird,
         sref=sref,
+        sw=sw,
         cref=cref,
         cw=cw,
+        personalize=personalize,
+        hd=hd,
+        raw=raw,
         upscale_index=upscale_index,
         session_id=session_id,
         continue_from_task_id=continue_from_task_id,
@@ -1020,7 +1059,21 @@ async def image_edit(
     budget_limit: str | None = None,
     denoise: float | None = None,
     workflow_params: dict[str, Any] | None = None,
-    upscale: str | None = None,
+    upscale: str | bool | None = None,
+    negative_prompt: str | None = None,
+    seed: int | None = None,
+    speed: str | None = None,
+    stylize: int | None = None,
+    chaos: int | None = None,
+    weird: int | None = None,
+    sref: str | None = None,
+    sw: int | None = None,
+    cref: str | None = None,
+    cw: int | None = None,
+    personalize: str | None = None,
+    hd: bool | None = None,
+    raw: bool | None = None,
+    upscale_index: int | None = None,
     session_id: str | None = None,
     continue_from_task_id: str | None = None,
     session_mode: str | None = None,
@@ -1068,9 +1121,17 @@ async def image_edit(
     if workflow_params is not None:
         params["workflow_params"] = workflow_params
     if upscale is not None:
-        if engine.lower() != "google-flow":
+        if engine.lower() not in ("google-flow", "apimart"):
             raise ValueError("unsupported_upscale")
         params["upscale"] = upscale
+    for key, val in (
+        ("negative_prompt", negative_prompt), ("seed", seed), ("speed", speed),
+        ("stylize", stylize), ("chaos", chaos), ("weird", weird),
+        ("sref", sref), ("sw", sw), ("cref", cref), ("cw", cw),
+        ("personalize", personalize), ("hd", hd), ("raw", raw), ("upscale_index", upscale_index),
+    ):
+        if val is not None:
+            params[key] = val
     if channel_account_id is not None:
         params["channel_account_id"] = channel_account_id
     effective_budget = budget_limit if budget_limit is not None else (

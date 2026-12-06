@@ -1,12 +1,16 @@
 """APIMart Midjourney v8.2 / Niji 8 metadata and parameter normalization."""
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 DEFAULT_APIMART_MODEL = "midjourney-v8.2"
 SUPPORTED_APIMART_MODELS = ("midjourney-v8.2", "midjourney-niji-8")
 APIMART_ASPECT_RATIOS = ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3")
 APIMART_SPEEDS = ("fast", "relax", "turbo")
+_INLINE_DRAFT = re.compile(r"(?:^|\s)--draft(?:\s|$)", re.IGNORECASE)
+_INLINE_STYLE_RAW = re.compile(r"(?:^|\s)--style\s+raw(?:\s|$)", re.IGNORECASE)
+_SREF_TOKEN = re.compile(r"^(?:\d+|random)$", re.IGNORECASE)
 
 APIMART_MODEL_CATALOG = (
     {
@@ -39,6 +43,12 @@ def normalize_apimart_params(params: dict) -> dict:
     prompt = p.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("invalid_prompt")
+    if p.get("action") == "edit" and _INLINE_DRAFT.search(prompt):
+        raise ValueError("unsupported_parameter")
+    if model == "midjourney-v8.2" and _INLINE_STYLE_RAW.search(prompt):
+        raise ValueError("unsupported_parameter")
+    if model == "midjourney-niji-8" and (p.get("cref") is not None or p.get("cw") is not None):
+        raise ValueError("unsupported_parameter")
     aspect_ratio = p.get("aspect_ratio")
     if aspect_ratio is not None and aspect_ratio not in APIMART_ASPECT_RATIOS:
         raise ValueError("unsupported_aspect_ratio")
@@ -49,20 +59,51 @@ def normalize_apimart_params(params: dict) -> dict:
         p["speed"] = speed.lower()
     else:
         p["speed"] = "fast"
-    for key, low, high in (("stylize", 0, 1000), ("chaos", 0, 100), ("seed", 0, 4294967295), ("cw", 0, 100), ("upscale_index", 1, 4)):
+    for key, low, high in (
+        ("stylize", 0, 1000),
+        ("chaos", 0, 100),
+        ("weird", 0, 3000),
+        ("seed", 0, 4294967295),
+        ("sw", 0, 1000),
+        ("cw", 0, 100),
+        ("upscale_index", 1, 4),
+    ):
         val = p.get(key)
         if val is not None:
             if isinstance(val, bool) or not isinstance(val, int) or val < low or val > high:
                 raise ValueError("unsupported_parameter")
-    for key in ("sref", "cref"):
+    sref = p.get("sref")
+    if sref is not None and sref != "":
+        if not isinstance(sref, str) or len(sref.strip()) > 4096:
+            raise ValueError("unsupported_parameter")
+        tokens = sref.strip().split()
+        if not tokens or len(tokens) > 16:
+            raise ValueError("unsupported_parameter")
+        for tok in tokens:
+            if not _SREF_TOKEN.match(tok):
+                parsed = urlsplit(tok)
+                if parsed.scheme != "https" or not parsed.hostname:
+                    raise ValueError("unsupported_parameter")
+        p["sref"] = " ".join(tokens)
+    cref = p.get("cref")
+    if cref is not None and cref != "":
+        if not isinstance(cref, str):
+            raise ValueError("unsupported_parameter")
+        parsed = urlsplit(cref.strip())
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise ValueError("unsupported_parameter")
+        p["cref"] = cref.strip()
+    for key, max_len in (("negative_prompt", 2000), ("personalize", 512)):
         val = p.get(key)
         if val is not None and val != "":
-            if not isinstance(val, str):
-                raise ValueError("unsupported_parameter")
-            parsed = urlsplit(val.strip())
-            if parsed.scheme != "https" or not parsed.hostname:
+            if not isinstance(val, str) or len(val.strip()) > max_len:
                 raise ValueError("unsupported_parameter")
             p[key] = val.strip()
+    for flag in ("hd", "raw"):
+        val = p.get(flag)
+        if val is not None:
+            if not isinstance(val, bool):
+                raise ValueError("unsupported_parameter")
     if p.get("upscale") is not None:
         raw_up = p["upscale"]
         if isinstance(raw_up, bool):

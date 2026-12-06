@@ -73,6 +73,52 @@ class ApimartProviderTests(unittest.TestCase):
         self.assertTrue(prepared["upscale"])
         self.assertIs(q._get_semaphore("apimart"), q.apimart_sem)
 
+    def test_v8_2_edit_mode_params_and_guardrails(self):
+        norm = normalize_apimart_params({
+            "action": "edit",
+            "model": "midjourney-v8.2",
+            "prompt": "keep face from first image and place in second scene",
+            "aspect_ratio": "16:9",
+            "hd": True,
+            "raw": True,
+            "negative_prompt": "blurry, watermark",
+            "sref": "1234567890 random",
+            "sw": 250,
+            "weird": 100,
+            "personalize": "mood_code_1",
+        })
+        self.assertTrue(norm["hd"])
+        self.assertTrue(norm["raw"])
+        self.assertEqual(norm["sref"], "1234567890 random")
+        self.assertEqual(norm["sw"], 250)
+        self.assertEqual(norm["weird"], 100)
+        self.assertEqual(norm["personalize"], "mood_code_1")
+
+        with self.assertRaises(ValueError) as ctx_draft:
+            normalize_apimart_params({
+                "action": "edit",
+                "model": "midjourney-v8.2",
+                "prompt": "change sky --draft",
+            })
+        self.assertEqual(str(ctx_draft.exception), "unsupported_parameter")
+
+        with self.assertRaises(ValueError) as ctx_raw:
+            normalize_apimart_params({
+                "action": "edit",
+                "model": "midjourney-v8.2",
+                "prompt": "cinematic light --style raw",
+            })
+        self.assertEqual(str(ctx_raw.exception), "unsupported_parameter")
+
+        with self.assertRaises(ValueError) as ctx_niji:
+            normalize_apimart_params({
+                "action": "edit",
+                "model": "midjourney-niji-8",
+                "prompt": "anime portrait",
+                "cref": "https://cdn.example.com/char.png",
+            })
+        self.assertEqual(str(ctx_niji.exception), "unsupported_parameter")
+
 
 if __name__ == "__main__":
     unittest.main()
