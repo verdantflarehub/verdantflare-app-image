@@ -1,0 +1,12 @@
+{
+  "engine": "kandinsky-imagesr-2.0",
+  "upstream_repo": "https://github.com/kandinskylab/kandinsky-image-sr",
+  "model_repo": "kandinskylab/Kandinsky-ImageSR-2.0",
+  "license": {
+    "dit": "MIT",
+    "vae": "Apache-2.0"
+  },
+  "revision": "main",
+  "revision_locked": false,
+  "notes": "Revision commit SHA and per-file SHA-256 manifest are locked on first 5090 dev offline model preparation via prepare_models.py."
+}

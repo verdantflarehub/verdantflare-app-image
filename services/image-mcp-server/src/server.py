@@ -259,6 +259,24 @@ IMAGE_TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "image.upscale",
+        "description": "Upscale (2x/4x) or native-resolution enhance (1x) an image artifact using self-hosted Kandinsky-ImageSR-2.0.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "Project ID"},
+                "source_artifact_id": {"type": "string", "description": "Source image artifact ID"},
+                "scale": {"type": "integer", "enum": [1, 2, 4], "default": 2, "description": "Upscale factor: 1 (native enhance), 2, or 4"},
+                "creativity": {"type": "integer", "minimum": 0, "maximum": 8, "default": 2, "description": "Texture generation creativity (0-8, default 2 for faithful identity)"},
+                "engine": {"type": "string", "default": "kandinsky-imagesr-2.0", "description": "Super-resolution engine"},
+                "seed": {"type": "integer", "minimum": 0, "description": "Optional deterministic seed"},
+                "request_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "Optional 32-hex idempotency request ID"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 180, "default": 0, "description": "Optional seconds (0-180) to wait for completion"},
+            },
+            "required": ["project_id", "source_artifact_id"],
+        },
+    },
+    {
         "name": "image.status",
         "description": "Query status and metadata of an image generation task.",
         "inputSchema": {
@@ -1328,6 +1346,73 @@ async def image_faceswap_status(project_id: str, request_id: str) -> types.CallT
     if saved is None or saved["project_id"] != project_id:
         return _result({"error": {"code": "not_found", "retryable": False}}, is_error=True)
     return _result(await recover_face_request(tasks, artifacts, request_id))
+
+
+@mcp.tool(name="image.upscale")
+@_maintenance_response
+async def image_upscale(
+    project_id: str,
+    source_artifact_id: str,
+    scale: int = 2,
+    creativity: int = 2,
+    engine: str = "kandinsky-imagesr-2.0",
+    seed: int | None = None,
+    request_id: str | None = None,
+    wait_seconds: float | None = None,
+    prompt: str | None = None,
+    mask_artifact_id: str | None = None,
+    channel_account_id: str | None = None,
+    budget_limit: str | None = None,
+) -> types.CallToolResult:
+    """Upscale (2x/4x) or native-resolution refine (1x) an image via self-hosted image-sr."""
+    if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
+        await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=True)
+    raw_params = {
+        "source_artifact_id": source_artifact_id,
+        "scale": scale,
+        "creativity": creativity,
+        "engine": engine,
+        "seed": seed,
+        "request_id": request_id,
+        "prompt": prompt,
+        "mask_artifact_id": mask_artifact_id,
+        "channel_account_id": channel_account_id,
+        "budget_limit": budget_limit,
+    }
+    prepared = await asyncio.to_thread(queue_manager.prepare, "image-sr", project_id, raw_params)
+    effective_request_id = prepared["request_id"] or uuid.uuid4().hex
+    prepared["request_id"] = effective_request_id
+
+    existing = await asyncio.to_thread(tasks.find_by_idempotency, project_id, effective_request_id)
+    if existing is not None:
+        existing_digest = (existing.request_params or {}).get("request_digest")
+        if existing_digest and existing_digest != prepared["request_digest"]:
+            raise ValueError("IDEMPOTENCY_CONFLICT: request_id already used with different parameters")
+        task = existing
+    else:
+        task = await _submit_task(
+            project_id,
+            effective_request_id,
+            "image-sr",
+            prepared["model"],
+            "upscale",
+            prepared,
+        )
+
+    if wait_seconds is not None and float(wait_seconds) > 0:
+        clamped = min(180.0, float(wait_seconds))
+        waited = await _wait_for_task(task.task_id, timeout_seconds=clamped)
+        waited.setdefault("request_id", effective_request_id)
+        return _result(waited)
+
+    return _result(
+        {
+            "task_id": task.task_id,
+            "request_id": effective_request_id,
+            "status": task.status,
+            "created_at": task.created_at,
+        }
+    )
 
 
 async def _recover_faceswap_results() -> None:

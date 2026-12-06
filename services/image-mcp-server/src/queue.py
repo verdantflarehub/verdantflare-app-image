@@ -144,6 +144,7 @@ from .providers.apimart import (
     SUPPORTED_APIMART_MODELS,
     normalize_apimart_params,
 )
+from .providers.sr import ImageSRProvider, internal_params_digest, project_receipt_key
 
 
 class TaskQueueManager:
@@ -164,6 +165,7 @@ class TaskQueueManager:
         scheduler: SchedulerLeaseClient | None = None,
         comfyui_provider: ComfyUIWorkflowProvider | None = None,
         flow_channel=None,
+        sr_provider: ImageSRProvider | None = None,
     ) -> None:
         self.tasks = tasks
         self.artifacts = artifacts
@@ -199,6 +201,9 @@ class TaskQueueManager:
         self.comfyui_provider = comfyui_provider or ComfyUIWorkflowProvider()
         comfyui_limit = max(1, int(os.getenv("COMFYUI_IMAGE_MAX_CONCURRENCY", "4")))
         self.comfyui_sem = asyncio.Semaphore(comfyui_limit)
+        self.sr_provider = sr_provider or ImageSRProvider()
+        sr_limit = 1
+        self.sr_sem = asyncio.Semaphore(sr_limit)
 
         codex_limit = max(1, min(20, int(os.environ.get("CODEX_MAX_CONCURRENCY", "20"))))
         gemini_limit = max(1, int(os.environ.get("GEMINI_MAX_CONCURRENCY", "5")))
@@ -215,6 +220,7 @@ class TaskQueueManager:
             "google-flow": flow_limit,
             "moss-image": moss_limit,
             "comfyui": comfyui_limit,
+            "image-sr": sr_limit,
         }
         min_exec_threads = sum(self._channel_worker_counts.values()) + 4
         exec_threads = max(32, min_exec_threads, int(os.environ.get("IMAGE_EXEC_THREADS", "32")))
@@ -305,7 +311,7 @@ class TaskQueueManager:
         await target_queue.put(job)
 
     def prepare(self, engine, project_id, params):
-        if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow"}:
+        if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow", "image-sr"}:
             raise ValueError("unsupported_engine")
         params = dict(params)
         # Internal route/authority cannot be supplied in generation parameters.
@@ -320,6 +326,8 @@ class TaskQueueManager:
             self._check_channel_discovery(engine, "image", self.flow_channel)
             self.flow_channel.check(project_id, actor, normalized)
             return dict(normalized, channel_authority=actor, channel_runtime=google_flow.RUNTIME)
+        if engine == 'image-sr':
+            return self.sr_provider.normalize(params)
         if engine == 'moss-image':
             normalized = self.moss_provider.normalize(params)
             if normalized.get("moss_mode") == "edit":
@@ -588,10 +596,12 @@ class TaskQueueManager:
                                 self.channel_directory.resolve("google-flow", "image") == self.flow_channel.endpoint)),
                             budget_currency="credits", project_write_authorization_required=True))
         engines.append(self.moss_provider.capability())
+        engines.append(self.sr_provider.capability())
         engines.append(comfyui_cap)
         return {
             "default_engine": "codex",
             "engines": engines,
+            "upscale": self.sr_provider.upscale_capability(),
             "content_rating": {
                 "supported": True,
                 "tool": "image.rate_content",
@@ -652,6 +662,8 @@ class TaskQueueManager:
             return self.moss_sem
         if eng == "comfyui":
             return self.comfyui_sem
+        if eng == "image-sr":
+            return self.sr_sem
         if eng not in {"codex", "gemini"}:
             raise ValueError("unsupported_engine")
         return self.gemini_sem if eng == "gemini" else self.codex_sem
@@ -694,6 +706,8 @@ class TaskQueueManager:
                         await loop.run_in_executor(self._exec_pool, self._execute_moss, job)
                     elif job.engine == "comfyui":
                         await loop.run_in_executor(self._exec_pool, self._execute_comfyui, job)
+                    elif job.engine == "image-sr":
+                        await loop.run_in_executor(self._exec_pool, self._execute_sr, job)
                     elif job.action == "generate":
                         await loop.run_in_executor(self._exec_pool, self._execute_generate, job)
                     elif job.action in ("edit", "inpaint"):
@@ -2054,3 +2068,102 @@ class TaskQueueManager:
             },
         )
         self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id)
+
+    def _execute_sr(self, job: QueuedJob) -> None:
+        source_id = str(job.params.get("source_artifact_id") or "").strip()
+        if not source_id:
+            raise ValueError("source_artifact_id is required for image-sr")
+        source_record = self.artifacts.get(source_id, job.project_id)
+        source_path = self.artifacts.content_path(source_record)
+        scale = int(job.params.get("scale", 2))
+        creativity = int(job.params.get("creativity", 2))
+        seed = int(job.params.get("seed", 0))
+        model_id = str(job.params.get("model") or self.sr_provider.default_model)
+        request_id = str(job.params.get("request_id") or uuid.uuid4().hex)
+        receipt_key = project_receipt_key(job.project_id, request_id)
+        params_digest = internal_params_digest(
+            source_artifact_id=source_id,
+            scale=scale,
+            creativity=creativity,
+            engine=model_id,
+            seed=seed,
+        )
+
+        grant = None
+        if self.scheduler.enabled:
+            hd = self.sr_provider.health_details()
+            pre_ident = hd.get("runtime_identity") if isinstance(hd.get("runtime_identity"), dict) else {}
+            pre_vis = pre_ident.get("visible_gpu_uuids")
+            grant = self.scheduler.acquire_for_queue(
+                consumer_kind="image-sr",
+                task_id=job.task_id,
+                stage_id="upscale",
+                attempt_id=f"att-{job.task_id[:8]}-1",
+                k8s_slots_required=0 if hd.get("ok") else 1,
+                pod_uid=str(pre_ident.get("pod_uid") or ""),
+                container_id=str(pre_ident.get("container_id") or ""),
+                boot_id=str(pre_ident.get("boot_id") or ""),
+                visible_gpu_uuids=pre_vis if isinstance(pre_vis, (list, tuple)) else None,
+            )
+
+        try:
+            self.tasks.update_status(job.task_id, "running", phase="upscaling")
+            hd = self.sr_provider.health_details()
+            store_id = str(hd.get("receipt_store_id") or "") or None
+            artifact_id = "art-" + hashlib.sha256(f"sr:{job.task_id}".encode()).hexdigest()[:16]
+            filename = f"sr-{job.task_id}.png"
+            out_dir = source_path.parent / "sr_outputs"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = out_dir / filename
+
+            sr_resp = self.sr_provider.upscale(
+                source_image_path=source_path,
+                output_path=out_path,
+                scale=scale,
+                creativity=creativity,
+                seed=seed,
+                receipt_key=receipt_key,
+                params_digest=params_digest,
+                receipt_store_id=store_id,
+                lease_headers=grant.headers() if grant is not None else None,
+            )
+            img_bytes = out_path.read_bytes()
+            actual_sha = hashlib.sha256(img_bytes).hexdigest()
+            expected_sha = str(sr_resp.get("output_sha256") or "")
+            if expected_sha and actual_sha != expected_sha:
+                raise RuntimeError("image-sr output sha256 mismatch")
+
+            meta = {
+                "engine": "image-sr",
+                "model": model_id,
+                "action": "upscale",
+                "source_artifact_id": source_id,
+                "scale": scale,
+                "creativity": creativity,
+                "seed": seed,
+                "request_id": request_id,
+                "receipt_key": receipt_key,
+                "receipt_store_id": sr_resp.get("receipt_store_id") or store_id,
+                "execution": sr_resp.get("execution") or {},
+                "task_id": job.task_id,
+            }
+            record = self.artifacts.create_from_bytes(
+                project_id=job.project_id,
+                artifact_id=artifact_id,
+                filename=filename,
+                data=img_bytes,
+                media_type="image/png",
+                metadata=meta,
+            )
+            self.tasks.update_status(
+                job.task_id,
+                "running",
+                artifact_id=record.artifact_id,
+                phase="completed",
+            )
+        finally:
+            if grant is not None:
+                try:
+                    self.scheduler.release(grant, worker_settled=True, reclaim_mode="warm_idle_settled")
+                except Exception:
+                    pass

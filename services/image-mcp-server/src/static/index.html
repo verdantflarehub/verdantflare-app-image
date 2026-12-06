@@ -2191,7 +2191,7 @@
     function channelDisplayName(ch, explicitName) {
       if (explicitName && String(explicitName).trim()) return String(explicitName).trim();
       const s = String(ch || '').toLowerCase();
-      if (!s || s === 'local' || s === '本地' || s.includes('faceswap') || s.includes('facefusion') || s.includes('comfy') || s.includes('moss')) return '本地';
+      if (!s || s === 'local' || s === '本地' || s.includes('faceswap') || s.includes('facefusion') || s.includes('comfy') || s.includes('moss') || s.includes('image-sr') || s.includes('kandinsky')) return '本地';
       if (s === 'google-flow' || s === 'google flow') return 'Google Flow';
       if (s.includes('google') || s.includes('gemini') || s.includes('vertex')) return 'Google';
       if (s.includes('chatgpt') || s.includes('openai') || s.includes('codex')) return 'ChatGPT';
@@ -2218,6 +2218,8 @@
       'gemini-2.5-flash-image': 'Nano Banana',
       'moss-image': 'MOSS Image',
       'moss-image-sft-int8-convrot': 'MOSS Image',
+      'image-sr': 'Kandinsky ImageSR 2.0',
+      'kandinsky-imagesr-2.0': 'Kandinsky ImageSR 2.0',
       'gpt-image-2.6-sunburst': 'GPT Image 2.6 Sunburst',
       'gpt-image-2.6-flare': 'GPT Image 2.6 Flare',
       'gpt-image-2.5-sunburst': 'GPT Image 2.5 Sunburst',
@@ -2252,6 +2254,7 @@
     function actionModeCode(action, hasRefs, hasSource = false) {
       const a = String(action || 't2i').toLowerCase();
       if (a === 'faceswap') return 'FaceSwap';
+      if (a === 'upscale' || a === 'sr') return 'SR';
       if (a === 'inpaint') return 'INPAINT';
       if (a === 'outpaint') return 'OUTPAINT';
       if (a === 'upscale') return 'UPSCALE';
@@ -3635,7 +3638,7 @@
       if (!deck) return;
 
       const groups = [];
-      const LOCAL_ENGINES = new Set(['local', 'moss-image', 'comfyui', 'face-fusion', 'faceswap']);
+      const LOCAL_ENGINES = new Set(['local', 'moss-image', 'comfyui', 'face-fusion', 'faceswap', 'image-sr', 'kandinsky-imagesr-2.0']);
 
       // Build channel groups dynamically from live runtime engine declarations (etcd + /v1/capabilities)
       for (const eng of latestRuntimeEngines) {
@@ -3705,6 +3708,7 @@
             if (ops.includes('generate') || ops.includes('image.generate')) outCaps.push(['T2I', '文生图']);
             if (ops.includes('edit') || ops.includes('image.edit')) outCaps.push(['I2I', '图生图']);
             if (ops.includes('inpaint') || ops.includes('image.inpaint')) outCaps.push(['INPAINT', '局部重绘']);
+            if (ops.includes('upscale') || ops.includes('image.upscale')) outCaps.push(['SR', '超分精修']);
             if (ops.includes('layout')) outCaps.push(['LAYOUT', '版式控制']);
             if (ops.includes('faceswap')) outCaps.push(['FACESWAP', '人脸融合']);
             return outCaps.length > 0 ? outCaps : [['I2I', '图生图']];
