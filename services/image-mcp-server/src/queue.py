@@ -820,6 +820,24 @@ class TaskQueueManager:
                     if activity is not None:
                         await loop.run_in_executor(self._exec_pool, self.tasks.finish_task_recovery, activity, job.task_id)
 
+    _CHANNEL_TERMINAL_UNKNOWN_REASONS = frozenset({
+        "upstream_timeout",
+        "upstream_transport_error",
+        "upstream_http_error",
+        "invalid_image_response",
+        "request_preparation_failed",
+        "proxy_unavailable",
+    })
+
+    @classmethod
+    def _is_channel_terminal_diagnostic(cls, result: dict[str, Any]) -> bool:
+        if not isinstance(result, dict):
+            return False
+        if result.get("state") != "acceptance_unknown" or result.get("accepted") is not None:
+            return False
+        reason = str(result.get("reason_code") or "").strip()
+        return reason in cls._CHANNEL_TERMINAL_UNKNOWN_REASONS
+
     @staticmethod
     def _format_channel_failure(result: dict[str, Any]) -> str:
         reason = str(result.get('reason_code') or '').strip()
@@ -967,7 +985,11 @@ class TaskQueueManager:
                     job.params.get('channel_account_id'), job.params.get('budget_limit'))
             if is_chatgpt and isinstance(result, dict) and 'concurrent_limit' in result:
                 self.chatgpt_gate.update_limit(result.get('concurrent_limit'))
-            if result['accepted'] is False or result.get('state') == 'failed':
+            if (
+                result['accepted'] is False
+                or result.get('state') in ('failed', 'rejected')
+                or self._is_channel_terminal_diagnostic(result)
+            ):
                 err = self._format_channel_failure(result)
                 self.tasks.update_status(job.task_id, 'failed',
                     error=err, phase='failed')
@@ -1108,7 +1130,11 @@ class TaskQueueManager:
         if not org:
             return
         result = channel.recover(org, rec.task_id, rec.task_id)
-        if result.get("accepted") is False or result.get("state") in ("failed", "rejected"):
+        if (
+            result.get("accepted") is False
+            or result.get("state") in ("failed", "rejected")
+            or self._is_channel_terminal_diagnostic(result)
+        ):
             err = self._format_channel_failure(result)
             self.tasks.update_status(rec.task_id, "failed", error=err, phase="failed")
             return
