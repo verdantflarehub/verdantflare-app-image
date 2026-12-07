@@ -85,7 +85,9 @@
 
   function notifyResize() {
     if (!isEmbedded) return;
-    const h = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight, 640);
+    const appEl = $('srApp');
+    const contentH = appEl ? Math.ceil(appEl.getBoundingClientRect().height) + 20 : 640;
+    const h = Math.max(contentH, 600);
     postToHost({ type: 'resize', height: h });
   }
 
@@ -663,7 +665,7 @@
 
       const afterUrl = URL.createObjectURL(new Blob([afterData.bytes], { type: afterData.mime }));
       state.blobUrls.set(`detail-after-${task.task_id}`, afterUrl);
-      $('imgAfter').onload = () => { syncNormalizedBox(); updateCurtainTransform(); };
+      $('imgAfter').onload = () => { syncNormalizedBox(); updateCurtainTransform(); notifyResize(); };
       $('imgAfter').src = afterUrl;
 
       if (beforeData) {

@@ -364,8 +364,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   display: grid;
   grid-template-columns: 1fr 304px;
   gap: 12px;
-  height: calc(100vh - 120px);
-  min-height: 520px;
+  height: 680px;
+  min-height: 540px;
 }
 .detail-workspace.inspector-collapsed { grid-template-columns: 1fr; }
 .detail-workspace.inspector-collapsed .inspector-panel { display: none; }
