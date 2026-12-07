@@ -70,6 +70,10 @@
   }
 
   if (params.get('theme')) applyTheme(params.get('theme'));
+  if (isEmbedded) {
+    document.documentElement.dataset.embedded = 'true';
+    document.body.dataset.embedded = 'true';
+  }
 
   function revokeAllBlobs() {
     for (const url of state.blobUrls.values()) {

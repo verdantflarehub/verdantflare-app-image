@@ -439,6 +439,11 @@ def test_sr_ui_full_bleed_layout_and_delete_entries(sr_client):
     css = client.get("/sr/static/sr.css").text
     app_rule = re.search(r"\.sr-app \{([^}]*)\}", css).group(1)
     assert "max-width" not in app_rule
+    # [hidden] must beat component display rules (gallery/table view switch)
+    assert re.search(r"(?m)^\[hidden\] \{ display: none !important; \}", css)
+    # Embedded in Studio: transparent document and no extra canvas gutter, same as Image MCP
+    assert re.search(r'html\[data-embedded="true"\] body \{\s*background: transparent !important;', css)
+    assert re.search(r'html\[data-embedded="true"\] \.sr-app\.detail-mode \{\s*padding: 0 0 36px;', css)
     assert ".icon-btn-delete" in css
     html = client.get("/sr").text
     assert 'id="btnCleanup"' in html
@@ -446,6 +451,7 @@ def test_sr_ui_full_bleed_layout_and_delete_entries(sr_client):
     assert 'id="btnDeleteTask"' in html
     assert 'id="srDeleteDialog"' in html
     js = client.get("/sr/static/sr.js").text
+    assert "document.documentElement.dataset.embedded = 'true'" in js
     assert "/api/tasks/${encodeURIComponent(t.task_id)}/delete" in js
     assert "/api/tasks/cleanup" in js
     assert 'class="icon-btn-delete" data-action="delete"' in js

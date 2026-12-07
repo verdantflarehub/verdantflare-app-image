@@ -65,6 +65,20 @@ html, body {
   .sr-app { padding: 16px 16px 28px; }
 }
 
+/* Native [hidden] must win over component display rules (e.g. .gallery-grid { display: grid }). */
+[hidden] { display: none !important; }
+
+/* Embedded in Studio: same as Image MCP embedded mode. The Studio shell owns page
+   background and gutters, so the iframe document is transparent and adds no canvas padding. */
+html[data-embedded="true"],
+html[data-embedded="true"] body {
+  background: transparent !important;
+}
+html[data-embedded="true"] .sr-app,
+html[data-embedded="true"] .sr-app.detail-mode {
+  padding: 0 0 36px;
+}
+
 .sr-header { margin-bottom: 14px; }
 .sr-breadcrumb {
   display: flex;
