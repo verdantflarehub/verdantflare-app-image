@@ -418,15 +418,14 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   transform-origin: center center;
 }
 .stage-img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
   pointer-events: none;
   display: block;
 }
 .before-clip {
   position: absolute;
-  inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;

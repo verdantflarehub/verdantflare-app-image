@@ -549,12 +549,40 @@
   }
 
   // Page 3: Detail & Split Curtain
+  function syncNormalizedBox() {
+    const stage = $('curtainStage');
+    const stageW = stage.clientWidth || 1;
+    const stageH = stage.clientHeight || 1;
+    const afterImg = $('imgAfter');
+    const beforeImg = $('imgBefore');
+    const natW = afterImg.naturalWidth || beforeImg.naturalWidth || stageW;
+    const natH = afterImg.naturalHeight || beforeImg.naturalHeight || stageH;
+    const fitScale = Math.min(stageW / natW, stageH / natH);
+    const boxW = Math.max(1, Math.round(natW * fitScale));
+    const boxH = Math.max(1, Math.round(natH * fitScale));
+    state.boxW = boxW;
+    state.boxH = boxH;
+    afterImg.style.width = `${boxW}px`;
+    afterImg.style.height = `${boxH}px`;
+    beforeImg.style.width = `${boxW}px`;
+    beforeImg.style.height = `${boxH}px`;
+    const clip = $('beforeClip');
+    clip.style.width = `${boxW}px`;
+    clip.style.height = `${boxH}px`;
+  }
+
   function updateCurtainTransform() {
+    const stage = $('curtainStage');
+    const stageW = stage.clientWidth || 1;
+    if (!state.boxW || !state.boxH) syncNormalizedBox();
+    const boxW = state.boxW || stageW;
     $('canvasTransform').style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
     $('zoomLabel').textContent = `${Math.round(state.zoom * 100)}%`;
     const pct = state.holdingBefore ? 100 : state.splitPct;
+    const p = pct / 100;
     $('beforeClip').style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
-    $('curtainDivider').style.left = `${pct}%`;
+    const dividerX = stageW / 2 + state.panX + state.zoom * ((p - 0.5) * boxW);
+    $('curtainDivider').style.left = `${dividerX}px`;
     $('curtainDivider').setAttribute('aria-valuenow', String(Math.round(pct)));
   }
 
@@ -635,11 +663,13 @@
 
       const afterUrl = URL.createObjectURL(new Blob([afterData.bytes], { type: afterData.mime }));
       state.blobUrls.set(`detail-after-${task.task_id}`, afterUrl);
+      $('imgAfter').onload = () => { syncNormalizedBox(); updateCurtainTransform(); };
       $('imgAfter').src = afterUrl;
 
       if (beforeData) {
         const beforeUrl = URL.createObjectURL(new Blob([beforeData.bytes], { type: beforeData.mime }));
         state.blobUrls.set(`detail-before-${task.task_id}`, beforeUrl);
+        $('imgBefore').onload = () => { syncNormalizedBox(); updateCurtainTransform(); };
         $('imgBefore').src = beforeUrl;
         $('beforeClip').hidden = false;
         $('curtainDivider').hidden = false;
@@ -652,10 +682,12 @@
       state.zoom = 1;
       state.panX = 0;
       state.panY = 0;
-      updateCurtainTransform();
-
+      state.boxW = 0;
+      state.boxH = 0;
       $('detailProgressView').hidden = true;
       $('curtainStage').hidden = false;
+      syncNormalizedBox();
+      updateCurtainTransform();
       $('btnLightbox').disabled = false;
       $('btnDownloadAfter').disabled = false;
       notifyResize();
@@ -666,22 +698,30 @@
     }
   }
 
-  function openHostLightbox() {
+  function openHostLightbox(index = 0) {
     if (!state.afterBytes || !state.activeTask) return;
-    const copy = state.afterBytes.slice(0);
+    const hasBefore = Boolean(state.beforeBytes);
+    const useBefore = hasBefore && Number(index) === 1;
+    const srcBytes = useBefore ? state.beforeBytes : state.afterBytes;
+    const srcMime = (useBefore ? state.beforeMime : state.afterMime) || 'image/png';
+    const baseTitle = state.activeTask.title || state.activeTask.task_id;
+    const label = useBefore ? `${baseTitle} · Before 原图` : `${baseTitle} · After 超分图`;
+    const copy = srcBytes.slice(0);
     if (isEmbedded) {
-      postToHost(
-        {
-          type: 'media-preview',
-          id: ++nextReqId,
-          bytes: copy,
-          mime: state.afterMime || 'image/png',
-          title: state.activeTask.title || state.activeTask.task_id,
-        },
-        [copy]
-      );
+      const payload = {
+        type: 'media-preview',
+        id: ++nextReqId,
+        bytes: copy,
+        mime: srcMime,
+        title: label,
+      };
+      if (hasBefore) {
+        const safeId = `sr_${String(state.activeTask.task_id || 'task').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 56)}`;
+        payload.gallery = { id: safeId, index: useBefore ? 1 : 0, count: 2 };
+      }
+      postToHost(payload, [copy]);
     } else {
-      const url = URL.createObjectURL(new Blob([copy], { type: state.afterMime || 'image/png' }));
+      const url = URL.createObjectURL(new Blob([copy], { type: srcMime }));
       window.open(url, '_blank', 'noopener');
     }
   }
@@ -787,7 +827,7 @@
   $('btnSplitCenter').onclick = () => { state.splitPct = 50; updateCurtainTransform(); };
   $('btnHoldBefore').onmousedown = () => { state.holdingBefore = true; updateCurtainTransform(); };
   window.addEventListener('mouseup', () => { if (state.holdingBefore) { state.holdingBefore = false; updateCurtainTransform(); } });
-  $('btnLightbox').onclick = openHostLightbox;
+  $('btnLightbox').onclick = () => openHostLightbox(0);
   $('btnDownloadAfter').onclick = () => {
     if (!state.activeTask) return;
     downloadBytes(state.afterBytes, state.afterMime, `${state.activeTask.task_id}-sr-${state.activeTask.scale || 2}x.png`);
@@ -800,6 +840,7 @@
     state.inspectorCollapsed = !state.inspectorCollapsed;
     $('detailWorkspace').classList.toggle('inspector-collapsed', state.inspectorCollapsed);
     $('btnToggleInspector').textContent = state.inspectorCollapsed ? '展开信息栏' : '收起信息栏';
+    requestAnimationFrame(() => { syncNormalizedBox(); updateCurtainTransform(); });
   };
   $('btnPrevTask').onclick = () => {
     const idx = state.tasks.findIndex((x) => x.task_id === state.activeTask?.task_id);
@@ -846,11 +887,19 @@
   window.addEventListener('pointermove', (e) => {
     if (draggingDivider) {
       const rect = $('curtainStage').getBoundingClientRect();
-      state.splitPct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+      const boxW = state.boxW || rect.width || 1;
+      const p = 0.5 + ((e.clientX - rect.left) - rect.width / 2 - state.panX) / (state.zoom * boxW);
+      state.splitPct = Math.max(0, Math.min(100, p * 100));
       updateCurtainTransform();
     } else if (panning) {
       state.panX = e.clientX - panStartX;
       state.panY = e.clientY - panStartY;
+      updateCurtainTransform();
+    }
+  });
+  window.addEventListener('resize', () => {
+    if (state.page === 'detail' && !$('curtainStage').hidden) {
+      syncNormalizedBox();
       updateCurtainTransform();
     }
   });
@@ -887,9 +936,13 @@
 
   // Host Studio message bridge
   window.addEventListener('message', (e) => {
-    if (!isEmbedded || e.source !== window.parent || e.origin !== hostOrigin || e.data?.channel !== 'vf-studio') return;
+    if (!isEmbedded || e.source !== window.parent || (hostOrigin !== '*' && e.origin !== hostOrigin) || e.data?.channel !== 'vf-studio') return;
     const d = e.data;
     if (d.type === 'theme') { applyTheme(d.theme); return; }
+    if (d.type === 'media-navigate' && Number.isInteger(d.index)) {
+      openHostLightbox(d.index);
+      return;
+    }
     if (d.type === 'contentPreferences') {
       const next = Boolean(d.includeNsfw);
       if (next !== state.includeNsfw) {

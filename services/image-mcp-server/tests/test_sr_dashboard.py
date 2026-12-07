@@ -316,3 +316,65 @@ def test_create_task_40mp_preflight_strict_types_title_and_zero_side_effects(sr_
     assert data["source_media"]["width"] == 2000
     assert data["source_media"]["height"] == 2000
     assert enqueue_mock.await_count == 1
+
+
+def test_t4_audit_matrix_complete(sr_client):
+    """Closes T4-M1/M2/M3/M6: 4-state read matrix, exact 40MP boundary, same-timestamp cursor, detail K09, illegal params."""
+    client, tasks, artifacts, ratings, sr_provider, enqueue_mock = sr_client
+
+    # 1. Exact 40,000,000 px (5000x2000 @ 2x = 10000x4000 = 40,000,000) passes; 5001x2000 @ 2x = 40,008,000 rejects 422
+    exact_40m = artifacts.create_from_bytes("default", "exact.png", _make_image_bytes(5000, 2000), "image/png")
+    over_40m = artifacts.create_from_bytes("default", "over.png", _make_image_bytes(5001, 2000), "image/png")
+    assert client.post("/api/sr/tasks", json={"source_artifact_id": over_40m.artifact_id, "scale": 2}, headers=AUTH).status_code == 422
+    assert enqueue_mock.await_count == 0
+    r_exact = client.post("/api/sr/tasks", json={"source_artifact_id": exact_40m.artifact_id, "scale": 2}, headers=AUTH)
+    assert r_exact.status_code == 202
+    assert enqueue_mock.await_count == 1
+    exact_task_id = r_exact.json()["task_id"]
+    tasks.update_status(exact_task_id, "completed", artifact_id=exact_40m.artifact_id)
+
+    # 2. Additional parameter matrix (illegal seed, title > 120, negative creativity)
+    for bad in (
+        {"source_artifact_id": exact_40m.artifact_id, "scale": 1, "seed": "42"},
+        {"source_artifact_id": exact_40m.artifact_id, "scale": 1, "seed": True},
+        {"source_artifact_id": exact_40m.artifact_id, "scale": 1, "creativity": -1},
+        {"source_artifact_id": exact_40m.artifact_id, "scale": 1, "title": "x" * 121},
+    ):
+        assert client.post("/api/sr/tasks", json=bad, headers=AUTH).status_code == 400
+
+    # 3. 4-state x (status + list + detail) zero-probe matrix
+    sr_provider.health_details = AsyncMock(side_effect=AssertionError("must not probe"))
+    sr_provider.upscale_capability = AsyncMock(side_effect=AssertionError("must not probe"))
+    for label, setup in (
+        ("initial_empty", lambda: setattr(sr_provider, "_snapshot_updated_mono", 0.0)),
+        ("cached_running", lambda: sr_provider.record_runtime_state("running", vram_mib=18000)),
+        ("cached_idle", lambda: sr_provider.record_runtime_state("idle", vram_mib=0)),
+        ("expired_ttl", lambda: (sr_provider.record_runtime_state("idle", vram_mib=0), setattr(sr_provider, "_snapshot_updated_mono", time.monotonic() - (sr_provider._status_ttl_seconds + 5.0)))),
+    ):
+        setup()
+        r_st = client.get("/api/sr/status", headers=AUTH)
+        assert r_st.status_code == 200, label
+        if label in ("initial_empty", "expired_ttl"):
+            assert r_st.json()["state"] == "unknown", label
+        assert client.get("/api/sr/tasks?limit=10", headers=AUTH).status_code == 200
+        assert client.get(f"/api/sr/tasks/{exact_task_id}", headers=AUTH).status_code == 200
+
+    # 4. Detail K09 isolation (NSFW hidden when X-VF-Include-NSFW omitted, visible when =1)
+    ratings.rate_content(version_id=exact_task_id, project_id="default", rating="nsfw", reason="test", task_id=exact_task_id)
+    assert client.get(f"/api/sr/tasks/{exact_task_id}", headers=AUTH).status_code == 404
+    assert client.get(f"/api/sr/tasks/{exact_task_id}", headers={**AUTH, "X-VF-Include-NSFW": "1"}).status_code == 200
+
+    # 5. Mid-pagination insert does not duplicate items on next cursor page
+    for i in range(3):
+        t = tasks.create("default", f"k-p-{i}", "image-sr", {"source_artifact_id": exact_40m.artifact_id, "scale": 2, "title": f"p-{i}"}, "kandinsky-imagesr-2.0")
+        tasks.update_status(t.task_id, "completed", artifact_id=exact_40m.artifact_id)
+    p1 = client.get("/api/sr/tasks?scale=2&limit=2", headers=AUTH).json()
+    assert len(p1["tasks"]) == 2 and p1["next_cursor"]
+    # Insert a brand new task after page 1
+    t_new = tasks.create("default", "k-p-new", "image-sr", {"source_artifact_id": exact_40m.artifact_id, "scale": 2, "title": "new-after-p1"}, "kandinsky-imagesr-2.0")
+    tasks.update_status(t_new.task_id, "completed", artifact_id=exact_40m.artifact_id)
+    p2 = client.get("/api/sr/tasks", params={"scale": 2, "limit": 10, "before_cursor": p1["next_cursor"]}, headers=AUTH).json()
+    p1_ids = {t["task_id"] for t in p1["tasks"]}
+    p2_ids = {t["task_id"] for t in p2["tasks"]}
+    assert p1_ids.isdisjoint(p2_ids)
+    assert t_new.task_id not in p2_ids
