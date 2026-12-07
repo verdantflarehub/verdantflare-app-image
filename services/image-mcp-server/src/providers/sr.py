@@ -1,12 +1,15 @@
 """Self-hosted image-sr (Kandinsky-ImageSR-2.0) provider client for image-mcp-server."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import re
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -66,6 +69,62 @@ class ImageSRProvider:
         self.enabled = os.environ.get("IMAGE_SR_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
         self.request_token = os.environ.get("IMAGE_SR_REQUEST_TOKEN", "").strip()
         self.default_model = "kandinsky-imagesr-2.0"
+        self._status_lock = threading.Lock()
+        self._status_ttl_seconds = float(os.environ.get("IMAGE_SR_STATUS_TTL_SECONDS", "60"))
+        self._snapshot_state: str | None = None
+        self._snapshot_updated_mono: float | None = None
+        self._snapshot_updated_at: str | None = None
+        self._snapshot_vram_mib: int | None = None
+
+    def record_runtime_state(self, state: str, *, vram_mib: int | None = None) -> None:
+        """Update pure in-memory runtime snapshot from real execution/lease write paths only."""
+        norm = str(state or "").strip().lower()
+        if norm not in ("running", "idle", "unknown"):
+            norm = "unknown"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._status_lock:
+            self._snapshot_state = norm
+            self._snapshot_updated_mono = time.monotonic()
+            self._snapshot_updated_at = now_iso
+            self._snapshot_vram_mib = vram_mib
+
+    def read_only_status_snapshot(self, *, active_tasks: int = 0) -> dict[str, Any]:
+        """Pure in-memory read-only status snapshot. Never probes HTTP, K8s, or :5056."""
+        now_mono = time.monotonic()
+        with self._status_lock:
+            cached_state = self._snapshot_state
+            updated_mono = self._snapshot_updated_mono
+            updated_at = self._snapshot_updated_at
+            vram_mib = self._snapshot_vram_mib
+        expired = (
+            cached_state is None
+            or updated_mono is None
+            or (now_mono - updated_mono) > self._status_ttl_seconds
+        )
+        if active_tasks > 0:
+            effective_state = "running"
+            effective_vram = vram_mib
+        elif expired:
+            effective_state = "unknown"
+            effective_vram = None
+        else:
+            effective_state = cached_state or "unknown"
+            effective_vram = vram_mib
+        return {
+            "engine": self.default_model,
+            "service": "image-sr",
+            "channel": "none",
+            "enabled": self.enabled,
+            "state": effective_state,
+            "vram_mib": effective_vram,
+            "active_tasks": int(active_tasks),
+            "updated_at": None if expired and active_tasks == 0 else updated_at,
+            "ttl_seconds": self._status_ttl_seconds,
+            "scales": [1, 2, 4],
+            "creativity_range": [0, 8],
+            "default_creativity": 2,
+            "max_output_pixels": self.max_output_pixels,
+        }
 
     def _headers(self, *, receipt_store_id: str | None = None, lease_headers: dict[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {}

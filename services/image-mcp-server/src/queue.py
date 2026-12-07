@@ -2148,6 +2148,7 @@ class TaskQueueManager:
                     target_bound = True
 
             self.tasks.update_status(job.task_id, "running", phase="upscaling")
+            self.sr_provider.record_runtime_state("running")
             store_id = str(hd.get("receipt_store_id") or "") or None
             artifact_id = "art-" + hashlib.sha256(f"sr:{job.task_id}".encode()).hexdigest()[:16]
             filename = f"sr-{job.task_id}.png"
@@ -2216,6 +2217,7 @@ class TaskQueueManager:
                     if sr_k8s is not None:
                         try:
                             sr_k8s.patch_scale(sr_deployment, 0)
+                            self.sr_provider.record_runtime_state("idle", vram_mib=0)
                         except Exception:
                             pass
                 try:

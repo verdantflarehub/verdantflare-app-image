@@ -709,6 +709,7 @@ class TaskStore:
         include_nsfw: bool = False,
         q: str | None = None,
         before_cursor: tuple[str, int] | None = None,
+        scale: int | None = None,
     ) -> tuple[list[TaskRecord], int]:
         self.ensure_ready()
         conditions: list[str] = []
@@ -723,6 +724,11 @@ class TaskStore:
         if status:
             conditions.append("status = ?")
             params.append(status)
+        if scale is not None:
+            conditions.append(
+                "CAST(json_extract(CASE WHEN json_valid(request_params) THEN request_params ELSE '{}' END, '$.scale') AS INTEGER) = ?"
+            )
+            params.append(int(scale))
         if q and q.strip():
             # instr is a literal substring match, not SQL LIKE wildcard syntax.
             text_fields = ["task_id", "project_id", "prompt_preview",
@@ -804,6 +810,83 @@ class TaskStore:
                 "canceled": row["canceled"] or 0,
                 "avg_duration": round(row["avg_duration"] or 0.0, 2),
             }
+
+    def get_sr_status_counts(
+        self,
+        *,
+        project_id: str | None = None,
+        scale: int | None = None,
+        q: str | None = None,
+        include_nsfw: bool = False,
+    ) -> dict[str, Any]:
+        """Count image-sr tasks by status under the exact same SQL filters as list_tasks."""
+        self.ensure_ready()
+        conditions: list[str] = ["engine = ?"]
+        params: list[Any] = ["image-sr"]
+        if project_id:
+            conditions.append("project_id = ?")
+            params.append(project_id)
+        if scale is not None:
+            conditions.append(
+                "CAST(json_extract(CASE WHEN json_valid(request_params) THEN request_params ELSE '{}' END, '$.scale') AS INTEGER) = ?"
+            )
+            params.append(int(scale))
+        if q and q.strip():
+            text_fields = [
+                "task_id",
+                "project_id",
+                "prompt_preview",
+                "json_extract(CASE WHEN json_valid(request_params) THEN request_params ELSE '{}' END, '$.prompt')",
+                "json_extract(CASE WHEN json_valid(request_params) THEN request_params ELSE '{}' END, '$.title')",
+            ]
+            conditions.append(
+                "(" + " OR ".join(f"instr(lower(COALESCE({field}, '')), lower(?)) > 0" for field in text_fields) + ")"
+            )
+            params.extend([q.strip()] * len(text_fields))
+        if not include_nsfw:
+            conditions.append(
+                "NOT EXISTS (SELECT 1 FROM content_ratings cr "
+                "WHERE (cr.version_id = tasks.artifact_id OR cr.task_id = tasks.task_id OR cr.version_id = tasks.task_id) "
+                "AND cr.rating = 'nsfw')"
+            )
+        where_clause = "WHERE " + " AND ".join(conditions)
+        proj_conditions = ["engine = ?"]
+        proj_params: list[Any] = ["image-sr"]
+        if not include_nsfw:
+            proj_conditions.append(
+                "NOT EXISTS (SELECT 1 FROM content_ratings cr "
+                "WHERE (cr.version_id = tasks.artifact_id OR cr.task_id = tasks.task_id OR cr.version_id = tasks.task_id) "
+                "AND cr.rating = 'nsfw')"
+            )
+        proj_where = "WHERE " + " AND ".join(proj_conditions)
+        with self._get_conn() as conn:
+            row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) as total,
+                    SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) as queued,
+                    SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) as running,
+                    SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed,
+                    SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
+                    SUM(CASE WHEN status = 'canceled' THEN 1 ELSE 0 END) as canceled
+                FROM tasks
+                {where_clause}
+                """,
+                tuple(params),
+            ).fetchone()
+            proj_rows = conn.execute(
+                f"SELECT DISTINCT project_id FROM tasks {proj_where} ORDER BY project_id ASC",
+                tuple(proj_params),
+            ).fetchall()
+        return {
+            "total": row["total"] or 0,
+            "queued": row["queued"] or 0,
+            "running": row["running"] or 0,
+            "completed": row["completed"] or 0,
+            "failed": row["failed"] or 0,
+            "canceled": row["canceled"] or 0,
+            "projects": [r["project_id"] for r in proj_rows if r["project_id"]],
+        }
 
     def recover_hanging_tasks(self) -> int:
         """Preserve legacy submissions whose supplier outcome is unknown.

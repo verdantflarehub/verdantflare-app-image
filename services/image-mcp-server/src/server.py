@@ -46,6 +46,15 @@ from .dashboard import (
     api_upload_artifact,
     dashboard_page,
 )
+from .sr_dashboard import (
+    api_sr_create_task,
+    api_sr_get_task,
+    api_sr_list_tasks,
+    api_sr_status,
+    api_sr_upload,
+    sr_page,
+    sr_static_asset,
+)
 from .faceswap import handle_faceswap, recover_face_request
 from .imports import LIMITS as IMPORT_LIMITS, ImportStore
 from .result_read import read_result
@@ -1894,6 +1903,11 @@ class MCPPathRewriteMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+_SR_PUBLIC_PATH_RE = re.compile(
+    r"^(?:/image)?/sr(?:/|/new|/tasks/[A-Za-z0-9_-]{1,128}|/static/sr\.(?:css|js))?$"
+)
+
+
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # Trust identity headers only when Studio's internal bearer is verified.
@@ -1909,10 +1923,11 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
     async def _dispatch(self, request: Request, call_next):
         path = request.url.path
-        # 放行健康检查、看板页面（前端自适应 Token 输入与存储）、API（内部鉴权）与产物下载
+        # 放行健康检查、看板页面（前端自适应 Token 输入与存储）、精确 ImageSR 静态入口、API（内部鉴权）与产物下载
         if (
             path in ("/health", "/image/health", "/internal/results/read", "/internal/upgrade-drain")
             or "/dashboard" in path
+            or _SR_PUBLIC_PATH_RE.fullmatch(path) is not None
             or path.startswith("/api/")
             or path.startswith("/image/api/")
             or "/artifacts/" in path
@@ -1976,6 +1991,26 @@ app = Starlette(
         Route("/dashboard/", dashboard_page, methods=["GET"]),
         Route("/image/dashboard", dashboard_page, methods=["GET"]),
         Route("/image/dashboard/", dashboard_page, methods=["GET"]),
+        Route("/sr", sr_page, methods=["GET"]),
+        Route("/sr/", sr_page, methods=["GET"]),
+        Route("/sr/new", sr_page, methods=["GET"]),
+        Route("/sr/tasks/{task_id}", sr_page, methods=["GET"]),
+        Route("/sr/static/{filename}", sr_static_asset, methods=["GET"]),
+        Route("/image/sr", sr_page, methods=["GET"]),
+        Route("/image/sr/", sr_page, methods=["GET"]),
+        Route("/image/sr/new", sr_page, methods=["GET"]),
+        Route("/image/sr/tasks/{task_id}", sr_page, methods=["GET"]),
+        Route("/image/sr/static/{filename}", sr_static_asset, methods=["GET"]),
+        Route("/api/sr/status", api_sr_status, methods=["GET"]),
+        Route("/image/api/sr/status", api_sr_status, methods=["GET"]),
+        Route("/api/sr/tasks", api_sr_list_tasks, methods=["GET"]),
+        Route("/image/api/sr/tasks", api_sr_list_tasks, methods=["GET"]),
+        Route("/api/sr/tasks", api_sr_create_task, methods=["POST"]),
+        Route("/image/api/sr/tasks", api_sr_create_task, methods=["POST"]),
+        Route("/api/sr/tasks/{task_id}", api_sr_get_task, methods=["GET"]),
+        Route("/image/api/sr/tasks/{task_id}", api_sr_get_task, methods=["GET"]),
+        Route("/api/sr/upload", api_sr_upload, methods=["POST"]),
+        Route("/image/api/sr/upload", api_sr_upload, methods=["POST"]),
         Route("/api/capabilities", api_capabilities, methods=["GET"]),
         Route("/api/tasks", api_list_tasks, methods=["GET"]),
         Route("/image/api/tasks", api_list_tasks, methods=["GET"]),
