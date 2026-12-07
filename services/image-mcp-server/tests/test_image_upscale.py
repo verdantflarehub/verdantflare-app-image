@@ -132,3 +132,105 @@ def test_wait_seconds_clamping_and_sr_budget_spec():
     assert min(180.0, float(999)) == 180.0
     assert min(180.0, float(45)) == 45.0
 
+
+def test_execute_sr_full_lifecycle_scale_bind_reclaim_release(tmp_path):
+    """S1/S2: _execute_sr runs end-to-end with zero NameError, acquiring lease, upscaling, reclaiming, and releasing."""
+    import hashlib
+    from PIL import Image
+    from types import SimpleNamespace
+    from src.artifacts import ArtifactStore
+    from src.gpu_lease import SchedulerLeaseGrant
+    from src.queue import TaskQueueManager
+    from src.tasks import TaskStore
+
+    tasks = TaskStore(tmp_path / "tasks.db")
+    artifacts = ArtifactStore(tmp_path / "artifacts")
+    src_bytes = tmp_path / "src.png"
+    Image.new("RGB", (32, 24), (10, 120, 90)).save(src_bytes, format="PNG")
+    src_rec = artifacts.create_from_bytes(
+        project_id="proj-e2e",
+        artifact_id="art-" + "1" * 16,
+        filename="src.png",
+        data=src_bytes.read_bytes(),
+        media_type="image/png",
+        metadata={},
+    )
+    task = tasks.create(
+        "proj-e2e",
+        "a" * 32,
+        "image-sr",
+        {"source_artifact_id": src_rec.artifact_id, "scale": 2, "creativity": 2, "seed": 42},
+        "kandinsky-imagesr-2.0",
+    )
+
+    events: list[str] = []
+
+    class FakeSRProvider(ImageSRProvider):
+        def health_details(self):
+            return {
+                "ok": True,
+                "receipt_store_id": "store-001",
+                "runtime_identity": {
+                    "pod_uid": "pod-1",
+                    "container_id": "containerd://" + "a" * 64,
+                    "boot_id": "boot-1",
+                    "visible_gpu_uuids": ["GPU-29a56c24-484e-d51d-fac9-b141be9e24c5"],
+                },
+            }
+
+        def upscale(self, *, source_image_path, output_path, scale, creativity, seed, receipt_key, params_digest, receipt_store_id=None, lease_headers=None):
+            events.append("upscale")
+            assert lease_headers and lease_headers.get("X-VF-GPU-Lease-ID") == "lease-e2e"
+            Image.new("RGB", (64, 48), (10, 120, 90)).save(output_path, format="PNG")
+            sha = hashlib.sha256(output_path.read_bytes()).hexdigest()
+            return {"output_sha256": sha, "receipt_store_id": "store-001", "execution": {"duration_s": 0.1}}
+
+        def reclaim_guard(self, *, lease_id, fencing_token, runtime_token=""):
+            events.append("reclaim")
+            return {"reclaimed": True, "worker_settled": True, "proof_source": "receiver_guard", "token_sealed": True}
+
+    class FakeScheduler:
+        enabled = True
+        token = "tok"
+
+        def acquire_for_queue(self, **kwargs):
+            events.append("acquire")
+            return SchedulerLeaseGrant(
+                lease_id="lease-e2e",
+                fencing_token=1,
+                attempt_id="att-1",
+                stage_id="upscale",
+                consumer_kind="image-sr",
+                holder_app_id="image-mcp",
+                parent_task_id=task.task_id,
+                version=1,
+                gpu_uuid="GPU-29a56c24-484e-d51d-fac9-b141be9e24c5",
+                assigned_gpu_uuids=("GPU-29a56c24-484e-d51d-fac9-b141be9e24c5",),
+            )
+
+        def bind_target(self, grant, *, runtime_identity):
+            events.append("bind_target")
+            grant.pod_uid = runtime_identity["pod_uid"]
+            grant.container_id = runtime_identity["container_id"]
+            grant.boot_id = runtime_identity["boot_id"]
+            return {"ok": True}
+
+        def release(self, grant, **kwargs):
+            events.append(f"release:{kwargs.get('reclaim_mode')}:{kwargs.get('worker_settled')}")
+            return {"state": "released"}
+
+    qm = TaskQueueManager(tasks, artifacts, None, None, sr_provider=FakeSRProvider())
+    qm.scheduler = FakeScheduler()
+    job = SimpleNamespace(
+        task_id=task.task_id,
+        project_id="proj-e2e",
+        engine="image-sr",
+        action="upscale",
+        params={"source_artifact_id": src_rec.artifact_id, "scale": 2, "creativity": 2, "seed": 42, "request_id": "a" * 32},
+    )
+    qm._execute_sr(job)
+    assert events == ["acquire", "bind_target", "upscale", "reclaim", "release:warm_idle_settled:True"]
+    updated = tasks.get(task.task_id)
+    assert updated.artifact_id is not None and updated.artifact_id.startswith("art-")
+
+

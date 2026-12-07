@@ -2097,7 +2097,7 @@ class TaskQueueManager:
         sr_k8s: K8sApi | None = None
         sr_deployment = os.environ.get("IMAGE_SR_DEPLOYMENT_NAME", "image-sr").strip() or "image-sr"
         sr_namespace = os.environ.get("MOSS_GPU_NAMESPACE", "verdantflare-app").strip() or "verdantflare-app"
-        if Path("/var/run/secrets/kubernetes.io/serviceaccount/token").is_file():
+        if os.path.isfile("/var/run/secrets/kubernetes.io/serviceaccount/token"):
             sr_k8s = K8sApi(namespace=sr_namespace)
 
         if self.scheduler.enabled:
