@@ -136,7 +136,7 @@ class _DynamicConcurrencyGate:
                 cond.notify_all()
 
 
-from .providers import google_flow
+from .providers import google_flow, midjourney
 from .providers.apimart import (
     APIMART_ASPECT_RATIOS,
     APIMART_MODEL_CATALOG,
@@ -165,12 +165,16 @@ class TaskQueueManager:
         scheduler: SchedulerLeaseClient | None = None,
         comfyui_provider: ComfyUIWorkflowProvider | None = None,
         flow_channel=None,
+        midjourney_channel=None,
         sr_provider: ImageSRProvider | None = None,
     ) -> None:
         self.tasks = tasks
         self.artifacts = artifacts
         self.codex_provider = codex_provider
         self.gemini_provider = gemini_provider
+        self.midjourney_channel = midjourney_channel
+        midjourney_limit = max(1, int(os.getenv("MIDJOURNEY_IMAGE_MAX_CONCURRENCY", "4")))
+        self.midjourney_sem = asyncio.Semaphore(midjourney_limit)
         self.flow_channel = flow_channel
         flow_limit = max(1, int(os.getenv("GOOGLE_FLOW_IMAGE_MAX_CONCURRENCY", "2")))
         self.flow_sem = asyncio.Semaphore(flow_limit)
@@ -216,6 +220,7 @@ class TaskQueueManager:
             "codex": codex_limit,
             "gemini": gemini_limit,
             "apimart": apimart_limit,
+            "midjourney": midjourney_limit,
             "grok": grok_limit,
             "google-flow": flow_limit,
             "moss-image": moss_limit,
@@ -311,13 +316,24 @@ class TaskQueueManager:
         await target_queue.put(job)
 
     def prepare(self, engine, project_id, params):
-        if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow", "image-sr"}:
+        if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow", "image-sr", "midjourney"}:
             raise ValueError("unsupported_engine")
         params = dict(params)
         # Internal route/authority cannot be supplied in generation parameters.
         for internal in ('channel_runtime', 'channel_authority', 'comfyui_authority', 'comfyui_workflow'):
             if internal in params:
                 raise ValueError('reserved_channel_parameter')
+        if engine == "midjourney":
+            if self.midjourney_channel is None or self.google_authorize is None:
+                raise ValueError("channel_not_configured")
+            actor = self.google_authorize(project_id, None)
+            normalized = midjourney.normalize(params)
+            self.midjourney_channel.check(project_id, actor, normalized)
+            if self.channel_directory is not None:
+                origin = self.channel_directory.resolve("midjourney", normalized["capability_id"], allow_unverified=normalized.get("validation_run", False))
+                if origin != self.midjourney_channel.endpoint:
+                    raise ValueError("channel_disabled")
+            return dict(normalized, channel_authority=actor, channel_runtime=midjourney.RUNTIME)
         if engine == "google-flow":
             if self.flow_channel is None or self.google_authorize is None:
                 raise ValueError("channel_not_configured")
@@ -595,6 +611,26 @@ class TaskQueueManager:
                             enabled=bool(self.flow_channel and (self.channel_directory is None or
                                 self.channel_directory.resolve("google-flow", "image") == self.flow_channel.endpoint)),
                             budget_currency="credits", project_write_authorization_required=True))
+        mj_catalog = []
+        if self.midjourney_channel is not None:
+            if probe_remote:
+                try:
+                    self.midjourney_channel.capabilities()
+                except Exception:
+                    pass
+            remote = self.midjourney_channel.catalog or {}
+            for mid in SUPPORTED_APIMART_MODELS:
+                caps = [c for c in remote.get("capabilities", []) if c.get("model_id") == mid]
+                enabled = [c for c in caps if c.get("execution_state") == "enabled" and
+                           (self.channel_directory is None or self.channel_directory.resolve("midjourney", c["capability_id"]) == self.midjourney_channel.endpoint)]
+                mj_catalog.append(dict(model_id=mid, display_name=mid, card_title=mid, card_group=mid,
+                    operations=[c["operation"] for c in enabled], execution_state="enabled" if enabled else "adapter_connected_unverified"))
+        engines.append(dict(engine="midjourney", channel="midjourney", channel_name="Midjourney",
+                            model=DEFAULT_APIMART_MODEL, supported_models=list(SUPPORTED_APIMART_MODELS),
+                            model_catalog=mj_catalog, adapter_version=midjourney.RUNTIME,
+                            enabled=any(c["execution_state"] == "enabled" for c in mj_catalog),
+                            configured=self.midjourney_channel is not None,
+                            budget_unit="gpu_minutes", project_write_authorization_required=True))
         engines.append(self.moss_provider.capability())
         engines.append(self.sr_provider.capability())
         engines.append(comfyui_cap)
@@ -652,6 +688,8 @@ class TaskQueueManager:
 
     def _get_semaphore(self, engine: str) -> asyncio.Semaphore:
         eng = engine.lower()
+        if eng == "midjourney":
+            return self.midjourney_sem
         if eng == "google-flow":
             return self.flow_sem
         if eng == "grok":
@@ -697,7 +735,7 @@ class TaskQueueManager:
                     continue
 
                 try:
-                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
+                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME, midjourney.RUNTIME}:
                         await loop.run_in_executor(self._exec_pool, self._execute_channel, job)
                         continue
                     elif job.engine == "grok":
@@ -732,7 +770,7 @@ class TaskQueueManager:
                     raise
                 except Exception as exc:
                     duration = round(time.time() - start_time, 2)
-                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
+                    if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME, midjourney.RUNTIME}:
                         record = await loop.run_in_executor(self._exec_pool, self.tasks.get, job.task_id)
                         # This worker owns the claimed task. The submit fence is
                         # persisted before any POST, so a missing phase proves
@@ -881,6 +919,8 @@ class TaskQueueManager:
             return lock
 
     def _execute_channel(self, job, recovery=False):
+        if job.engine == "midjourney":
+            return self.midjourney_channel.execute(self, job, recovery)
         if job.engine == "google-flow":
             return self.flow_channel.execute(self, job, recovery)
         # Channel concurrency is governed asynchronously on the event loop;
@@ -1058,7 +1098,7 @@ class TaskQueueManager:
         low_freq_targets: list[TaskRecord] = []
         for record in records:
             runtime = record.request_params.get('channel_runtime')
-            if runtime not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME}:
+            if runtime not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME, midjourney.RUNTIME}:
                 continue
             if not record.phase:
                 continue
@@ -1130,7 +1170,7 @@ class TaskQueueManager:
 
     def _recover_channel_task(self, rec: TaskRecord) -> None:
         runtime = rec.request_params.get("channel_runtime")
-        if runtime == google_flow.RUNTIME:
+        if runtime in (google_flow.RUNTIME, midjourney.RUNTIME):
             return self._execute_channel(TaskJob(rec.task_id, rec.project_id, rec.engine,
                                                  rec.request_params["action"], rec.request_params), True)
         channel_name, channel = {

@@ -241,6 +241,17 @@ class ArtifactStore:
             self.prewarm_thumbnails_async(rec)
         return rec
 
+    def remove_local(self, artifact_id: str, project_id: str) -> None:
+        try:
+            record = self.get(artifact_id, project_id)
+        except ArtifactNotFound:
+            return
+        self.content_path(record).unlink(missing_ok=True)
+        self._meta_path(project_id, artifact_id).unlink(missing_ok=True)
+        with self._index_lock:
+            self._project_index.pop(artifact_id, None)
+            self._record_cache.pop((project_id, artifact_id), None)
+
     def import_from_url(
         self,
         project_id: str,

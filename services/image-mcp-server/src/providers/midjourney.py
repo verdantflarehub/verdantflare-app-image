@@ -1,0 +1,279 @@
+"""Midjourney membership channel. Recovery never submits or changes channels."""
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal, InvalidOperation
+import hashlib
+import json
+import os
+import re
+from urllib.parse import quote
+
+import httpx
+
+from .channel import ImageChannel, ChannelUnavailable
+from .google_flow import image_info
+from .apimart import normalize_apimart_params, SUPPORTED_APIMART_MODELS
+
+RUNTIME = "midjourney-channel-v1"
+
+
+def validation_config(raw=None):
+    """Canonicalize the closed, integer/string-only validation schema (RFC 8785)."""
+    try:
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate key")
+                result[key] = value
+            return result
+        cfg = json.loads(raw if raw is not None else os.getenv("IMAGE_CHANNEL_FIRST_VALIDATION_JSON", ""),
+                         object_pairs_hook=pairs)
+        if set(cfg) != {"capabilities", "projectIds", "maxCalls", "expiresAt", "speed"}:
+            return {}, ""
+        if type(cfg["maxCalls"]) is float and cfg["maxCalls"].is_integer():
+            cfg["maxCalls"] = int(cfg["maxCalls"])
+        if type(cfg["maxCalls"]) is not int or not 0 < cfg["maxCalls"] <= 9007199254740991 or cfg["speed"] != "relax":
+            return {}, ""
+        for field in ("capabilities", "projectIds"):
+            if not isinstance(cfg[field], list) or not cfg[field] or any(not isinstance(v, str) or not v for v in cfg[field]):
+                return {}, ""
+        expiry = datetime.fromisoformat(cfg["expiresAt"].replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        if not now < expiry <= now + timedelta(days=7):
+            return {}, ""
+        canonical = json.dumps(cfg, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return cfg, hashlib.sha256(canonical).hexdigest()
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError):
+        return {}, ""
+
+
+def normalize(params):
+    p = dict(params)
+    if p.get("action") not in ("generate", "edit", "inpaint"):
+        raise ValueError("capability_not_supported")
+    # T3.1 deliberately keeps unverified edit/inpaint/upscale adapters closed.
+    if p["action"] != "generate" or p.get("upscale") is not None:
+        raise ValueError("capability_not_supported")
+    allowed = {"model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "seed", "stylize", "chaos", "stealth", "channel_account_id", "budget_limit", "budget_unit", "resubmit_of"}
+    if any(k not in allowed and v not in (None, "", [], "auto") for k, v in p.items()):
+        raise ValueError("unsupported_parameter")
+    p = {k: v for k, v in p.items() if k in allowed and v is not None}
+    p.setdefault("speed", "relax")
+    p = normalize_apimart_params(p)
+    account = p.get("channel_account_id")
+    if account is not None and (not isinstance(account, str) or not re.fullmatch(r"default|acct_[0-9a-f]{8}", account)):
+        raise ValueError("invalid_channel_account_id")
+    if p.get("budget_limit") is not None:
+        try:
+            budget = Decimal(p["budget_limit"])
+            if not isinstance(p["budget_limit"], str) or not budget.is_finite() or budget < 0 or p.get("budget_unit") != "gpu_minutes":
+                raise ValueError("invalid_field")
+        except (InvalidOperation, TypeError):
+            raise ValueError("invalid_field") from None
+    elif p.get("budget_unit") not in (None, "gpu_minutes"):
+        raise ValueError("invalid_field")
+    p["capability_id"] = ("mj.v8_2." if p["model"] == SUPPORTED_APIMART_MODELS[0] else "mj.niji_8.") + p["action"]
+    return p
+
+
+class MidjourneyChannel(ImageChannel):
+    first_validation_status = "first_validation_mismatch"
+    catalog = None
+
+    def headers(self, actor):
+        return {"Authorization": "Bearer " + self.token, "X-Caller-Id": "image-mcp",
+                "X-Organization-Id": actor["organization_id"]}
+
+    def document(self, actor):
+        self.first_validation_status = "first_validation_mismatch"
+        self.catalog = None
+        value = self._request("GET", "/v1/capabilities", actor["organization_id"], timeout=3)
+        if value.get("schema_version") != 1 or value.get("channel_id") != "midjourney" or not isinstance(value.get("capabilities"), list):
+            raise ChannelUnavailable("invalid_channel_capabilities")
+        _, digest = validation_config()
+        self.first_validation_status = "matched" if digest and value.get("first_validation_digest") == digest else "first_validation_mismatch"
+        self.catalog = value
+        return value
+
+    def capabilities(self):
+        organization = os.getenv("IMAGE_MIDJOURNEY_ORGANIZATION_ID", "")
+        if not organization:
+            self.catalog = None
+            self.first_validation_status = "first_validation_mismatch"
+            raise ChannelUnavailable("verified_organization_required")
+        return self.document({"organization_id": organization})
+
+    def check(self, project, actor, params):
+        value = self.document(actor)
+        cap = next((c for c in value["capabilities"] if c.get("capability_id") == params["capability_id"] and c.get("model_id") == params["model"]), {})
+        if cap.get("execution_state") == "enabled":
+            return
+        cfg, digest = validation_config()
+        if (cap.get("execution_state") != "adapter_connected_unverified" or not digest
+                or value.get("first_validation_digest") != digest or project not in cfg["projectIds"]
+                or params["capability_id"] not in cfg["capabilities"] or params["speed"] != cfg["speed"]):
+            raise ValueError("capability_not_supported")
+        params.update(validation_run=True, first_validation_digest=digest, validation_max_calls=cfg["maxCalls"])
+
+    @staticmethod
+    def status(value):
+        if (value.get("schema_version") != 1 or "accepted" not in value
+                or not (value["accepted"] is None or type(value["accepted"]) is bool)
+                or not re.fullmatch(r"call_[0-9a-f]+", value.get("call_id", ""))
+                or not isinstance(value.get("account_id"), str)):
+            raise ChannelUnavailable("invalid_channel_response")
+        return value
+
+    def execute(self, manager, job, recovery=False):
+        tasks = manager.tasks
+        with manager._task_lock(job.task_id):
+            rec = tasks.get(job.task_id)
+            if rec.status != "running":
+                return
+            actor = manager.google_authorize(job.project_id, job.params["channel_authority"])
+            if actor != job.params["channel_authority"]:
+                raise ValueError("channel_authority_mismatch")
+            headers = self.headers(actor)
+            if recovery or rec.phase:
+                response = self.client.get(self.endpoint + "/v1/calls/by-idempotency/" + quote(job.task_id, safe=""), headers=headers)
+            else:
+                params = dict(job.params)
+                self.check(job.project_id, actor, params)
+                payload = dict(organization_id=actor["organization_id"], project_id=job.project_id,
+                               user_id=actor["user_id"], domain_task_id=job.task_id, idempotency_key=job.task_id,
+                               capability_id=params["capability_id"], model_id=params["model"], inputs=[],
+                               parameters={k: params[k] for k in ("prompt", "speed", "stylize", "chaos", "seed", "hd", "raw", "stealth") if params.get(k) is not None})
+                if params.get("aspect_ratio"):
+                    payload["parameters"]["ar"] = params["aspect_ratio"]
+                for key in ("channel_account_id", "budget_limit", "budget_unit", "validation_run", "first_validation_digest", "resubmit_of"):
+                    if params.get(key) is not None:
+                        payload[key] = params[key]
+                if not tasks.midjourney_intent(job.task_id, params):
+                    return
+                response = self.client.post(self.endpoint + "/v1/calls", headers=headers, json=payload)
+                if response.status_code != 200:
+                    # Only a structured rejection from the authenticated endpoint
+                    # proves non-admission; transport failures keep the submit fence.
+                    try:
+                        rejected = response.json()
+                        error = rejected["error"]
+                        if 400 <= response.status_code < 500 and rejected["schema_version"] == 1 and isinstance(error.get("code"), str):
+                            tasks.midjourney_rejected(job.task_id)
+                            tasks.update_status(job.task_id, "failed", phase="failed", error=error.get("reason") or error["code"])
+                            return
+                    except (ValueError, KeyError, TypeError):
+                        pass
+            value = self.status(response.raise_for_status().json())
+            tasks.flow_call(job.task_id, value["call_id"])
+            tasks.midjourney_account(job.task_id, value["account_id"], locked=value["accepted"] is not False)
+            if value["state"] in ("failed", "canceled", "rejected"):
+                tasks.update_status(job.task_id, "failed", phase="failed", error=value.get("reason_code") or "channel_rejected")
+                return
+            if value["state"] != "succeeded" or value["accepted"] is not True:
+                tasks.update_status(job.task_id, "running", phase="submission_unknown" if value["accepted"] is None else "channel_running")
+                return
+            tasks.update_status(job.task_id, "running", phase="collecting")
+            outputs = value.get("outputs")
+            if not isinstance(outputs, list) or len(outputs) != 4 or [o.get("index") for o in outputs] != [1, 2, 3, 4]:
+                raise ChannelUnavailable("invalid_channel_outputs")
+            try:
+                tasks.channel_outputs_prepare(job.task_id, value["call_id"], outputs)
+            except ValueError as exc:
+                tasks.update_status(job.task_id, "failed", phase="failed", error=str(exc))
+                return
+            for output in outputs:
+                index = output["index"] - 1
+                receipt = tasks.channel_output_prepare(job.task_id, value["call_id"], index, output)
+                if receipt["state"] == "committed":
+                    continue
+                with self.client.stream("GET", self.endpoint + "/v1/calls/" + value["call_id"] + "/result", params={"index": index + 1}, headers=headers) as result:
+                    if result.status_code != 200:
+                        result.read()
+                        try:
+                            reason = result.json().get("error", {}).get("reason")
+                        except ValueError:
+                            reason = None
+                        if reason in ("output_missing", "output_expired"):
+                            rows = tasks.channel_outputs(job.task_id)
+                            tasks.update_status(job.task_id, "failed", phase="failed", error="artifact_partial:" + json.dumps({"committed": [r["candidate_index"] for r in rows if r["state"] == "committed"], "missing": [i for i in range(4) if not any(r["candidate_index"] == i and r["state"] == "committed" for r in rows)]}))
+                            return
+                        result.raise_for_status()
+                    raw = bytearray()
+                    for chunk in result.iter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > 20 << 20:
+                            raise ValueError("invalid_image")
+                    data = bytes(raw)
+                    if result.headers.get("X-Content-SHA256") != output["sha256"]:
+                        raise ValueError("artifact_identity_mismatch")
+                    width, height = image_info(data, output["mime"], output["sha256"])
+                    if (width, height) != (output["width"], output["height"]):
+                        raise ValueError("artifact_identity_mismatch")
+                ref = self.publish(tasks, job, actor, receipt, data)
+                aid = "art-" + hashlib.sha256((job.task_id + ":" + str(index)).encode()).hexdigest()[:16]
+                manager.artifacts.create_from_bytes(project_id=job.project_id, artifact_id=aid,
+                    filename=aid + "." + output["mime"].split("/")[1], data=data, media_type=output["mime"],
+                    metadata=dict(engine="midjourney", content_ref=ref, channel_call_id=value["call_id"],
+                                  candidate_index=index, channel_index=index + 1, sha256=output["sha256"],
+                                  primary_task_id=job.task_id, width=width, height=height))
+                tasks.channel_output_commit(job.task_id, index, aid, ref)
+            tasks.channel_outputs_complete(job.task_id, 4)
+
+    def publish(self, tasks, job, actor, receipt, data):
+        url = os.getenv("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
+        token = os.getenv("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
+        if not url or not token:
+            raise ValueError("artifact_service_unavailable")
+        from .comfyui import new_uuid7
+        from uuid import UUID
+        headers = {"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"]}
+        source = dict(kind="task_output", service_id="image", project_id=job.project_id,
+                      run_id=job.task_id, task_id=receipt["write_id"])
+        def request(method, path, **kwargs):
+            return self.client.request(method, url + path, headers=headers | {"X-Request-Id": new_uuid7()} | kwargs.pop("headers", {}), follow_redirects=False, **kwargs)
+        upload = receipt["upload_id"]
+        if upload:
+            state = request("GET", "/v2/artifacts/uploads/" + upload)
+            if state.status_code in (404, 410):
+                upload = None
+            else:
+                state.raise_for_status()
+        if not upload:
+            prepared = request("POST", "/v2/artifacts/uploads", json=dict(write_id=receipt["write_id"], source=source,
+                sha256=receipt["sha256"], size=len(data), mime=receipt["mime"])).raise_for_status().json()
+            upload = str(UUID(prepared["upload_id"]))
+            tasks.channel_output_uploaded(job.task_id, receipt["candidate_index"], upload)
+        path = "/v2/artifacts/uploads/" + upload
+        state = request("GET", path).raise_for_status().json()["state"]
+        if state == "prepared":
+            request("PUT", path + "/content", content=data, headers={"Content-Type": receipt["mime"]}).raise_for_status()
+        elif state != "committed":
+            raise ValueError("invalid_upload_state")
+        version = request("POST", path + "/commit").raise_for_status().json()
+        expected = dict(source=source, sha256=receipt["sha256"], size=len(data), mime=receipt["mime"],
+                        organization_id=actor["organization_id"], created_by=actor["user_id"])
+        if any(version.get(k) != v for k, v in expected.items()):
+            raise ValueError("artifact_receipt_mismatch")
+        return {k: str(UUID(version[k])) for k in ("artifact_id", "store_id", "version_id")}
+
+    def delete_outputs(self, manager, task):
+        actor = manager.google_authorize(task.project_id, task.request_params["channel_authority"])
+        if actor != task.request_params["channel_authority"]:
+            raise ValueError("channel_authority_mismatch")
+        url, token = os.getenv("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/"), os.getenv("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
+        if not url or not token:
+            raise ValueError("artifact_service_unavailable")
+        from .comfyui import new_uuid7
+        for row in reversed(manager.tasks.channel_outputs(task.task_id)):
+            if not row["content_ref"]:
+                if row["upload_id"]:
+                    raise ValueError("artifact_reconciliation_required")
+                continue
+            ref = json.loads(row["content_ref"])
+            response = self.client.delete(url + "/v2/artifacts/" + ref["version_id"],
+                params={"store_id": ref["store_id"], "artifact_id": ref["artifact_id"]},
+                headers={"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"],
+                         "X-Organization-Id": actor["organization_id"], "X-Request-Id": new_uuid7()}, follow_redirects=False)
+            if response.status_code not in (404, 410):
+                response.raise_for_status()
+            manager.artifacts.remove_local(row["artifact_id"], task.project_id)

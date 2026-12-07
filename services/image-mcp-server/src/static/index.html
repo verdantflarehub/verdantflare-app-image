@@ -2184,7 +2184,8 @@
       if (s === 'google-flow' || s === 'google flow') return '<span class="channel-logo" aria-label="Google Flow">GF</span>';
       if (s.includes('google') || s.includes('gemini') || s.includes('vertex')) return googleChannelLogo;
       if (s.includes('grok')) return grokChannelLogo;
-      if (s.includes('apimart') || s.includes('midjourney')) return apimartChannelLogo;
+      if (s === 'midjourney') return '<span aria-label="Midjourney">MJ</span>';
+      if (s.includes('apimart')) return apimartChannelLogo;
       return localChannelLogo;
     }
 
@@ -2196,7 +2197,8 @@
       if (s.includes('google') || s.includes('gemini') || s.includes('vertex')) return 'Google';
       if (s.includes('chatgpt') || s.includes('openai') || s.includes('codex')) return 'ChatGPT';
       if (s.includes('grok')) return 'Grok';
-      if (s.includes('apimart') || s.includes('midjourney')) return 'APIMart';
+      if (s === 'midjourney') return 'Midjourney';
+      if (s.includes('apimart')) return 'APIMart';
       return String(ch);
     }
 
@@ -2757,6 +2759,7 @@
               </div>
             `}
             <div class="card-top-badges">
+              ${task.outputCandidates?.length > 1 ? `<span class="tag-badge">${task.outputCandidates.length} 张候选</span>` : ''}
               <span class="service" title="模型 × 渠道：${t.modelShort} × ${t.channelLabel}">${t.modelShort} × ${chLogo}${t.channelLabel}</span>
               <span style="display:inline-flex;align-items:center;gap:6px;">
                 ${t.isNsfw ? '<span class="tag-badge danger" title="18+ 分级标记">18+</span>' : ''}
@@ -3310,6 +3313,23 @@
     function updateInspectorImages(task) {
       if (!task) return;
       renderOutputMetadata(task);
+      let strip = document.getElementById('midjourneyCandidates');
+      if (!strip) {
+        strip = document.createElement('div'); strip.id = 'midjourneyCandidates';
+        document.getElementById('inspOutputBadge')?.parentElement.appendChild(strip);
+      }
+      strip.replaceChildren();
+      for (const candidate of task.outputCandidates || []) {
+        const pick = document.createElement('button'); pick.type = 'button'; pick.className = 'btn';
+        pick.textContent = `候选 ${candidate.candidate_index + 1}`;
+        pick.onclick = async () => {
+          const url = await getArtifactBlobUrl(candidate.artifact_id);
+          if (!url || activeTask?.id !== task.id) return;
+          updateInspectorImages({...task, img: url});
+        };
+        strip.appendChild(pick);
+      }
+
       const resultImg = document.getElementById("inspResultImg");
       const stagePlaceholder = document.getElementById("inspStagePlaceholder");
       const stagePlaceholderText = document.getElementById("inspStagePlaceholderText");
@@ -3321,7 +3341,7 @@
       const done = task.status === 'succeeded';
       const fail = task.status === 'failed';
       if (outputBadge) {
-        outputBadge.textContent = done ? '1 / 1 张图像产物' : (fail ? '0 / 1 生成中断' : '0 / 1 正在生成');
+        outputBadge.textContent = done ? ((task.outputCandidates?.length || 1) + ' / ' + (task.outputCandidates?.length || 1) + ' 张图像产物') : (fail ? '0 / 1 生成中断' : '0 / 1 正在生成');
         outputBadge.classList.toggle('empty', !done);
       }
       if (resultStatusText) {
@@ -4574,6 +4594,7 @@
     }
     function mapBackendTask(t) {
       const req = t.request_params || {};
+      const outputCandidates = (t.metadata || req.metadata || {}).candidates || [];
       const action = req.action || 't2i';
       const sourceArtifactId = req.source_artifact_id || req.target_artifact_id || '';
       const maskArtifactId = req.mask_artifact_id || '';
@@ -4638,6 +4659,7 @@
         project: t.project_id || 'default',
         time: t.created_at ? new Date(t.created_at).toLocaleTimeString() : '刚刚',
         artifactId,
+        outputCandidates,
         sourceArtifactId,
         refImageIds,
         maskArtifactId,

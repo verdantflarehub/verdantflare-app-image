@@ -38,11 +38,13 @@ class ChannelDiscoveryClient:
         if not endpoint and not scope:
             return None
         origins = {}
-        for name in ('google', 'chatgpt', 'grok', 'google-flow', 'apimart'):
+        for name in ('google', 'chatgpt', 'grok', 'google-flow', 'apimart', 'midjourney'):
             variable = 'IMAGE_' + name.upper().replace('-', '_') + '_CHANNEL_URL'
             configured = os.getenv(variable, '').rstrip('/')
             if configured:
                 origins[name] = configured
+            elif name == 'midjourney':
+                origins[name] = 'http://midjourney-channel.verdantflare-app.svc.cluster.local:8000'
             elif name != 'google-flow':
                 origins[name] = f'http://{name}-channel.verdantflare-app.svc.cluster.local:8001'
         return cls(endpoint, scope, os.getenv('ETCD_USERNAME', ''),

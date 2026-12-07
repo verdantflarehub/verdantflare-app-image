@@ -74,7 +74,7 @@ class ChannelDirectory:
         # Worker threads read one immutable snapshot reference.
         self._snapshot = candidate, generations, revision
 
-    def resolve(self, channel: str, capability: str, now: datetime | None = None) -> str | None:
+    def resolve(self, channel: str, capability: str, now: datetime | None = None, *, allow_unverified: bool = False) -> str | None:
         """Return a verified origin for NEW calls only; recovery keeps its saved route."""
         now = now or datetime.now(timezone.utc)
         values, generations, _ = self._snapshot
@@ -107,7 +107,7 @@ class ChannelDirectory:
                 continue
             if any(isinstance(c, dict) and c.get('capability_id') == capability
                    and (c.get('execution_state') == 'enabled' or
-                        (channel == 'google-flow' and capability == 'image'
+                        ((channel == 'google-flow' and capability == 'image' or channel == 'midjourney' and allow_unverified)
                          and c.get('execution_state') == 'adapter_connected_unverified'))
                    for c in capabilities):
                 instances.append(data['execution_url'])

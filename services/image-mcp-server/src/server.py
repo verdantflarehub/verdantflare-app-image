@@ -68,6 +68,7 @@ from .upgrade_admission import internal_upgrade_drain
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
 from .providers.google_flow import FlowChannel
+from .providers.midjourney import MidjourneyChannel
 from .providers.channel import ImageChannel
 from .channel_discovery_client import ChannelDiscoveryClient
 
@@ -90,6 +91,8 @@ chatgpt_channel = ImageChannel(chatgpt_url, os.environ.get('IMAGE_CHATGPT_CHANNE
 apimart_url = os.environ.get('IMAGE_APIMART_CHANNEL_URL', '')
 apimart_channel = ImageChannel(apimart_url, os.environ.get('IMAGE_APIMART_CHANNEL_TOKEN', ''),
                                channel_client) if apimart_url else None
+midjourney_url = os.environ.get("IMAGE_MIDJOURNEY_CHANNEL_URL", "")
+midjourney_channel = MidjourneyChannel(midjourney_url, os.environ.get("IMAGE_MIDJOURNEY_CHANNEL_TOKEN", ""), channel_client) if midjourney_url else None
 flow_url = os.environ.get("IMAGE_GOOGLE_FLOW_CHANNEL_URL", "")
 flow_channel = FlowChannel(flow_url, os.environ.get("IMAGE_GOOGLE_FLOW_CHANNEL_TOKEN", ""),
                            create_authority_client(timeout=120.0)) if flow_url else None
@@ -101,6 +104,7 @@ queue_manager = TaskQueueManager(
     gemini_provider=gemini_provider,
     google_channel=google_channel,
     flow_channel=flow_channel,
+    midjourney_channel=midjourney_channel,
     grok_channel=grok_channel,
     chatgpt_channel=chatgpt_channel,
     apimart_channel=apimart_channel,
@@ -120,7 +124,7 @@ IMAGE_TOOLS_SCHEMA = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "description": "Target scene, materials, focal detail and constraints. For natural photographic rendering, describe detail at the intended scale; preserve required texture and style. Avoid unrelated grain, repeated microtexture or sharpening halos only where unwanted. No automatic quality suffix is added."},
-                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "moss-image", "comfyui"], "default": "codex"},
+                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"], "default": "codex"},
                 "model": {
                     "type": "string",
                     "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-3.1-flash-lite-image",
@@ -193,7 +197,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "mask_artifact_id": {"type": "string"},
                 "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"]},
                 "resolution": {"type": "string", "enum": ["1k", "2k", "4k"], "description": "Target resolution (1k/2k for Grok and MOSS-Image; 2k/4k for Codex)"},
-                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "moss-image", "comfyui"], "default": "codex"},
+                "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"], "default": "codex"},
                 "model": {"type": "string"},
                 "denoise": {"type": "number"},
                 "workflow_params": {"type": "object"},
@@ -332,7 +336,8 @@ for tool in IMAGE_TOOLS_SCHEMA:
     if tool['name'] in {'image.create', 'image.generate', 'image.edit', 'image.inpaint'}:
         tool['inputSchema']['properties'].update({
             'channel_account_id': {'type': 'string', 'description': 'Channel account for the selected engine; omitted uses explicit default'},
-            'budget_limit': {'type': 'string', 'description': 'Google Flow integer credit ceiling. Other hosted channels use USD.'},
+            'budget_limit': {'type': 'string', 'description': 'Midjourney gpu_minutes; Google Flow credits; other hosted channels USD.'},
+            'budget_unit': {'type': 'string', 'description': 'Required gpu_minutes with a Midjourney budget.'},
             'wait_seconds': {'type': 'number', 'description': 'Optional seconds (0-120) to wait for task completion before returning; 0 returns immediately.'},
         })
     if tool['name'] in {'image.create', 'image.generate', 'image.edit'}:
@@ -481,6 +486,7 @@ def _channel_for_engine(engine: str):
     return {"google-flow": queue_manager.flow_channel, "gemini": queue_manager.google_channel,
             "grok": queue_manager.grok_channel,
             "codex": queue_manager.chatgpt_channel,
+            "midjourney": queue_manager.midjourney_channel,
             "apimart": queue_manager.apimart_channel}.get(engine.lower())
 
 
@@ -661,6 +667,7 @@ async def image_generate(
     instructions: str | None = None,
     channel_account_id: str | None = None,
     budget_limit: str | None = None,
+    budget_unit: str | None = None,
     negative_prompt: str = "",
     width: int | None = None,
     height: int | None = None,
@@ -721,18 +728,20 @@ async def image_generate(
     - background: "auto", "transparent" (纯净透明通道，输出 PNG), "opaque"
     - instructions: 传递给上游主控中介模型的系统指令 (默认注入逐字直传规范)
     """
+    if model in ("midjourney-v8.2", "midjourney-niji-8") and engine == "codex":
+        engine = "apimart"
     if model and str(model).strip().startswith("comfyui:") and engine == "codex":
         engine = "comfyui"
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params: dict[str, Any] = {
         "action": "generate",
         "prompt": prompt,
         "model": resolved_model,
         "aspect_ratio": aspect_ratio,
-        "resolution": resolution if engine == "google-flow" else (resolution or "2k"),
+        "resolution": resolution if engine in ("google-flow", "midjourney") else (resolution or "2k"),
         "quality": quality,
         "background": background,
     }
@@ -752,10 +761,12 @@ async def image_generate(
     if channel_account_id is not None:
         params["channel_account_id"] = channel_account_id
     effective_budget = budget_limit if budget_limit is not None else (
-        os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1") if engine != "google-flow" and _channel_for_engine(engine) is not None else None
+        os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1") if engine not in ("google-flow", "midjourney") and _channel_for_engine(engine) is not None else None
     )
     if effective_budget is not None:
         params["budget_limit"] = effective_budget
+    if budget_unit is not None:
+        params["budget_unit"] = budget_unit
     if negative_prompt:
         params["negative_prompt"] = negative_prompt
     if width is not None:
@@ -852,6 +863,7 @@ async def image_create(
     instructions: str | None = None,
     channel_account_id: str | None = None,
     budget_limit: str | None = None,
+    budget_unit: str | None = None,
     negative_prompt: str = "",
     width: int | None = None,
     height: int | None = None,
@@ -919,6 +931,7 @@ async def image_create(
         instructions=instructions,
         channel_account_id=channel_account_id,
         budget_limit=budget_limit,
+        budget_unit=budget_unit,
         negative_prompt=negative_prompt,
         width=width,
         height=height,
@@ -984,6 +997,7 @@ async def image_create_set(
     reference_artifact_ids: list[str] | None = None,
     channel_account_id: str | None = None,
     budget_limit: str | None = None,
+    budget_unit: str | None = None,
     per_image_timeout_seconds: float = 240.0,
 ) -> types.CallToolResult:
     """在同一 ChatGPT 会话上下文中顺序生成一组风格与身份连贯的图片（1–12 张）。
@@ -1023,6 +1037,7 @@ async def image_create_set(
             instructions=instructions,
             channel_account_id=channel_account_id,
             budget_limit=budget_limit,
+        budget_unit=budget_unit,
             reference_artifact_ids=turn_refs,
             session_id=resolved_session,
             session_mode=session_mode,
@@ -1085,6 +1100,7 @@ async def image_edit(
     background: str = "auto",
     channel_account_id: str | None = None,
     budget_limit: str | None = None,
+    budget_unit: str | None = None,
     denoise: float | None = None,
     workflow_params: dict[str, Any] | None = None,
     upscale: str | bool | None = None,
@@ -1120,13 +1136,15 @@ async def image_edit(
     - background: "auto", "transparent" (扣除背景生成透明底), "opaque"
     - quality: "auto", "low", "medium", "high", "xhigh", "max"
     """
+    if model in ("midjourney-v8.2", "midjourney-niji-8") and engine == "codex":
+        engine = "apimart"
     if model and str(model).strip().startswith("comfyui:") and engine == "codex":
         engine = "comfyui"
     if moss_mode is not None and engine.lower() != "moss-image":
         raise ValueError("INVALID_ARGUMENT: moss_mode requires moss-image")
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params = {
         "action": "edit",
@@ -1163,10 +1181,12 @@ async def image_edit(
     if channel_account_id is not None:
         params["channel_account_id"] = channel_account_id
     effective_budget = budget_limit if budget_limit is not None else (
-        os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1") if engine != "google-flow" and _channel_for_engine(engine) is not None else None
+        os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1") if engine not in ("google-flow", "midjourney") and _channel_for_engine(engine) is not None else None
     )
     if effective_budget is not None:
         params["budget_limit"] = effective_budget
+    if budget_unit is not None:
+        params["budget_unit"] = budget_unit
     if session_id:
         params["session_id"] = str(session_id).strip()
     if continue_from_task_id:
@@ -1204,6 +1224,7 @@ async def image_inpaint(
     background: str = "auto",
     channel_account_id: str | None = None,
     budget_limit: str | None = None,
+    budget_unit: str | None = None,
     denoise: float | None = None,
     workflow_params: dict[str, Any] | None = None,
     upscale: str | None = None,
@@ -1214,6 +1235,8 @@ async def image_inpaint(
     prompt 描述修改范围、材质尺度和保留项；质感清理保留真实细节、光线与场次状态。
     生成后检查遮罩边缘及周围内容，不保证无痕或像素级不变。
     """
+    if model in ("midjourney-v8.2", "midjourney-niji-8") and engine == "codex":
+        engine = "apimart"
     if model and str(model).strip().startswith("comfyui:") and engine == "codex":
         engine = "comfyui"
     resolved_model = model or (
@@ -1240,10 +1263,12 @@ async def image_inpaint(
     if channel_account_id is not None:
         params["channel_account_id"] = channel_account_id
     effective_budget = budget_limit if budget_limit is not None else (
-        os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1") if engine != "google-flow" and _channel_for_engine(engine) is not None else None
+        os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1") if engine not in ("google-flow", "midjourney") and _channel_for_engine(engine) is not None else None
     )
     if effective_budget is not None:
         params["budget_limit"] = effective_budget
+    if budget_unit is not None:
+        params["budget_unit"] = budget_unit
     params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
     task = await _submit_task(project_id, idempotency_key, engine, params.get("model") or resolved_model, "inpaint", params)
 
@@ -1373,6 +1398,7 @@ async def image_upscale(
     mask_artifact_id: str | None = None,
     channel_account_id: str | None = None,
     budget_limit: str | None = None,
+    budget_unit: str | None = None,
 ) -> types.CallToolResult:
     """Upscale (2x/4x) or native-resolution refine (1x) an image via self-hosted image-sr."""
     if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
@@ -1565,7 +1591,7 @@ def _build_status_payload(task, *, include_result: bool = False) -> dict[str, An
             "filename": artifact.filename,
             "sha256": artifact.sha256,
             "size_bytes": artifact.size_bytes,
-            "metadata": artifact.metadata,
+            "metadata": artifact.metadata | (task.request_params.get("metadata", {}) if task.engine == "midjourney" else {}),
             "duration_seconds": task.duration_seconds,
             "download_path": artifacts.download_path(artifact.artifact_id),
         }
@@ -1747,7 +1773,7 @@ def image_result(task_id: str, execution_proof_only: bool = False) -> types.Call
             "filename": artifact.filename,
             "sha256": artifact.sha256,
             "size_bytes": artifact.size_bytes,
-            "metadata": artifact.metadata,
+            "metadata": artifact.metadata | (task.request_params.get("metadata", {}) if task.engine == "midjourney" else {}),
             "duration_seconds": task.duration_seconds,
             "download_path": artifacts.download_path(artifact.artifact_id),
         }
@@ -1799,7 +1825,7 @@ def transport_security_from_environment() -> TransportSecuritySettings:
 async def health(request: Request) -> JSONResponse:
     artifacts.ensure_ready()
     tasks.ensure_ready()
-    return JSONResponse({"status": "ok", "service": "image-mcp-server", "version": SERVICE_VERSION})
+    return JSONResponse({"status": "ok", "service": "image-mcp-server", "version": SERVICE_VERSION, "midjourney": {"configured": midjourney_channel is not None, "first_validation": midjourney_channel.first_validation_status if midjourney_channel else "disabled"}})
 
 
 async def artifact_content(request: Request) -> Response:
@@ -1955,6 +1981,11 @@ async def lifespan(app: Starlette):
     app.state.artifacts = artifacts
     app.state.ratings = ratings
     app.state.queue_manager = queue_manager
+    if midjourney_channel is not None:
+        try:
+            await asyncio.to_thread(midjourney_channel.capabilities)
+        except Exception:
+            pass  # Closed catalog and mismatch status remain observable in health.
     if channel_discovery:
         channel_discovery.start()
     with tasks.execution_owner():

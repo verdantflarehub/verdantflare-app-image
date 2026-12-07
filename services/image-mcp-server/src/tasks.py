@@ -99,6 +99,8 @@ class TaskRecord:
         data = asdict(self)
         data.pop("sort_rowid", None)
         data.pop("execution_started_at", None)
+        if self.engine == "midjourney":
+            data["metadata"] = self.request_params.get("metadata", {})
         custom_title = (self.request_params or {}).get("title")
         data["title"] = str(custom_title).strip() if custom_title else (self.prompt_preview or "")
         return data
@@ -134,6 +136,35 @@ class TaskRecord:
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS channel_output_receipts (
+    task_id TEXT NOT NULL,
+    candidate_index INTEGER NOT NULL CHECK(candidate_index BETWEEN 0 AND 3),
+    channel_call_id TEXT NOT NULL,
+    channel_index INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    write_id TEXT NOT NULL UNIQUE,
+    upload_id TEXT,
+    artifact_id TEXT,
+    content_ref TEXT,
+    state TEXT NOT NULL CHECK(state IN ('pending','uploaded','committed')),
+    updated_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(task_id, candidate_index)
+);
+CREATE TABLE IF NOT EXISTS validation_quota (
+    config_digest TEXT NOT NULL,
+    capability_id TEXT NOT NULL,
+    used INTEGER NOT NULL,
+    max_calls INTEGER NOT NULL,
+    PRIMARY KEY(config_digest, capability_id)
+);
+CREATE TABLE IF NOT EXISTS validation_admissions (
+    task_id TEXT PRIMARY KEY,
+    config_digest TEXT NOT NULL,
+    capability_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
@@ -593,6 +624,92 @@ class TaskStore:
                                 "AND status='running' AND phase IS NULL AND engine='google-flow'",
                                 (task_id,)).rowcount == 1
 
+    def midjourney_intent(self, task_id, params):
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            changed = conn.execute("UPDATE tasks SET phase='submitting' WHERE task_id=? AND engine='midjourney' AND status='running' AND phase IS NULL", (task_id,))
+            if changed.rowcount != 1:
+                return False
+            if params.get("validation_run"):
+                digest, cap, limit = (params[k] for k in ("first_validation_digest", "capability_id", "validation_max_calls"))
+                conn.execute("INSERT OR IGNORE INTO validation_quota VALUES (?,?,0,?)", (digest, cap, limit))
+                if conn.execute("UPDATE validation_quota SET used=used+1 WHERE config_digest=? AND capability_id=? AND used<max_calls", (digest, cap)).rowcount != 1:
+                    raise ValueError("capability_not_supported")
+                conn.execute("INSERT INTO validation_admissions VALUES (?,?,?)", (task_id, digest, cap))
+            conn.execute("UPDATE tasks SET request_params=? WHERE task_id=?", (json.dumps(params), task_id))
+            return True
+
+    def midjourney_rejected(self, task_id):
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM validation_admissions WHERE task_id=?", (task_id,)).fetchone()
+            if row:
+                conn.execute("UPDATE validation_quota SET used=used-1 WHERE config_digest=? AND capability_id=? AND used>0", (row["config_digest"], row["capability_id"]))
+                conn.execute("DELETE FROM validation_admissions WHERE task_id=?", (task_id,))
+
+    def midjourney_account(self, task_id, account_id, locked=False):
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT request_params FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            params = json.loads(row[0])
+            if params.get("account_locked") and params.get("account_id") != account_id:
+                raise ValueError("channel_account_mismatch")
+            params["account_id"] = account_id
+            params["account_locked"] = bool(params.get("account_locked") or locked)
+            conn.execute("UPDATE tasks SET request_params=? WHERE task_id=?", (json.dumps(params), task_id))
+
+    def channel_outputs_prepare(self, task_id, call_id, outputs):
+        from .providers.comfyui import new_uuid7
+        self.ensure_ready()
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT DISTINCT channel_call_id FROM channel_output_receipts WHERE task_id=?", (task_id,)).fetchall()
+            if any(row[0] != call_id for row in existing):
+                raise ValueError("artifact_identity_mismatch")
+            for output in outputs:
+                index = output["index"] - 1
+                if type(index) is not int or not 0 <= index <= 3:
+                    raise ValueError("artifact_identity_mismatch")
+                identity = (call_id, index + 1, output["sha256"], output["mime"], output["width"], output["height"])
+                conn.execute("INSERT OR IGNORE INTO channel_output_receipts (task_id,candidate_index,channel_call_id,channel_index,sha256,mime,width,height,write_id,state,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',?)", (task_id, index, *identity, new_uuid7(), datetime.now(timezone.utc).isoformat()))
+                row = conn.execute("SELECT * FROM channel_output_receipts WHERE task_id=? AND candidate_index=?", (task_id, index)).fetchone()
+                if tuple(row[k] for k in ("channel_call_id", "channel_index", "sha256", "mime", "width", "height")) != identity:
+                    raise ValueError("artifact_identity_mismatch")
+
+    def channel_output_prepare(self, task_id, call_id, index, output):
+        if type(index) is not int or output["index"] != index + 1:
+            raise ValueError("artifact_identity_mismatch")
+        self.channel_outputs_prepare(task_id, call_id, [output])
+        return next(row for row in self.channel_outputs(task_id) if row["candidate_index"] == index)
+
+    def channel_outputs(self, task_id):
+        self.ensure_ready()
+        with self._get_conn() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM channel_output_receipts WHERE task_id=? ORDER BY candidate_index", (task_id,))]
+
+    def channel_output_uploaded(self, task_id, index, upload_id):
+        with self._get_conn() as conn:
+            conn.execute("UPDATE channel_output_receipts SET upload_id=?,state='uploaded',updated_at=CURRENT_TIMESTAMP WHERE task_id=? AND candidate_index=? AND state!='committed'", (upload_id, task_id, index))
+
+    def channel_output_commit(self, task_id, index, artifact_id, content_ref):
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM channel_output_receipts WHERE task_id=? AND candidate_index=?", (task_id, index)).fetchone()
+            if not row or (row["state"] == "committed" and (row["artifact_id"] != artifact_id or json.loads(row["content_ref"]) != content_ref)):
+                raise ValueError("artifact_identity_mismatch")
+            conn.execute("UPDATE channel_output_receipts SET state='committed',artifact_id=?,content_ref=?,updated_at=CURRENT_TIMESTAMP WHERE task_id=? AND candidate_index=? AND state!='committed'", (artifact_id, json.dumps(content_ref), task_id, index))
+
+    def channel_outputs_complete(self, task_id, expected):
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT * FROM channel_output_receipts WHERE task_id=? ORDER BY candidate_index", (task_id,)).fetchall()
+            if len(rows) != expected or any(r["state"] != "committed" or r["candidate_index"] != i for i, r in enumerate(rows)):
+                raise ValueError("artifact_partial")
+            params = json.loads(conn.execute("SELECT request_params FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0])
+            params["metadata"] = dict(extra_artifact_ids=[r["artifact_id"] for r in rows[1:]], candidates=[{k: r[k] for k in ("candidate_index", "artifact_id", "sha256", "width", "height")} for r in rows])
+            conn.execute("UPDATE tasks SET artifact_id=?,status='completed',phase='completed',error='',request_params=?,updated_at=? WHERE task_id=? AND status='running'", (rows[0]["artifact_id"], json.dumps(params), datetime.now(timezone.utc).isoformat(), task_id))
+        self.notify_task_updated(task_id)
+
     def flow_call(self, task_id, call_id):
         with self._get_conn() as conn:
             conn.execute("INSERT OR IGNORE INTO flow_results(task_id,call_id) VALUES (?,?)",
@@ -906,7 +1023,7 @@ class TaskStore:
                     phase = NULL,
                     error = NULL,
                     updated_at = ?
-                WHERE status = 'running' AND (engine = 'moss-image' OR (engine = 'google-flow' AND phase IS NULL)) AND artifact_id IS NULL
+                WHERE status = 'running' AND (engine = 'moss-image' OR (engine IN ('google-flow','midjourney') AND phase IS NULL)) AND artifact_id IS NULL
                 """,
                 (now,),
             )
@@ -917,7 +1034,7 @@ class TaskStore:
                     error = '服务重启，原调用结果待确认；未重新提交',
                     updated_at = ?
                 WHERE status = 'running' AND phase IS NULL AND engine NOT IN ('grok', 'moss-image', 'comfyui')
-                  AND COALESCE(json_extract(request_params, '$.channel_runtime'), '') NOT IN ('google-channel-v1', 'chatgpt-channel-v1', 'google-flow-channel-v1')
+                  AND COALESCE(json_extract(request_params, '$.channel_runtime'), '') NOT IN ('google-channel-v1', 'chatgpt-channel-v1', 'google-flow-channel-v1', 'midjourney-channel-v1')
                 """,
                 (now,),
             )
@@ -970,6 +1087,7 @@ class TaskStore:
             ).fetchone():
                 raise TaskStillExecuting()
             artifact_id = row["artifact_id"]
+            conn.execute("DELETE FROM channel_output_receipts WHERE task_id=?", (task_id,))
             conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
             if artifact_id:
                 conn.execute(

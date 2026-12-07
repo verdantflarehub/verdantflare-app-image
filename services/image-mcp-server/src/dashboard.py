@@ -638,9 +638,11 @@ async def api_create_task(request: Request) -> Response:
     engine = raw_engine or ("comfyui" if model.startswith("comfyui:") else "codex")
     if engine == "codex" and not raw_engine and model.startswith("comfyui:"):
         engine = "comfyui"
-    if engine not in ("codex", "gemini", "google-flow", "grok", "apimart", "moss-image", "comfyui"):
+    if engine not in ("codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"):
         return JSONResponse({"error": "unsupported_engine"}, status_code=400)
 
+    if not raw_engine and model in ("midjourney-v8.2", "midjourney-niji-8"):
+        engine = "apimart"
     aspect_ratio = str(body.get("aspect_ratio", "1:1" if engine == "moss-image" else "16:9")).strip()
     resolution = str(body.get("resolution", "1k" if engine == "moss-image" else "2k")).strip()
     quality = str(body.get("quality", "hd")).strip()
@@ -660,7 +662,7 @@ async def api_create_task(request: Request) -> Response:
         resolution = body.get("resolution")
     if engine == "grok":
         resolved_model = model or request.app.state.queue_manager.grok_provider.model
-    if engine == "apimart":
+    if engine in ("apimart", "midjourney"):
         resolved_model = model or "midjourney-v8.2"
         quality = body.get("quality")
 
@@ -696,7 +698,7 @@ async def api_create_task(request: Request) -> Response:
         ):
             if body.get(key) is not None:
                 params[key] = body[key]
-    if engine == "apimart":
+    if engine in ("apimart", "midjourney"):
         for key in (
             "speed", "stylize", "chaos", "weird", "seed", "negative_prompt",
             "sref", "sw", "cref", "cw", "personalize", "hd", "raw",
@@ -726,7 +728,7 @@ async def api_create_task(request: Request) -> Response:
     queue_mgr = getattr(request.app.state, "queue_manager", None)
 
     try:
-        for key in ("channel_account_id", "budget_limit"):
+        for key in ("channel_account_id", "budget_limit", "budget_unit"):
             if body.get(key) is not None:
                 params[key] = body[key]
         if "budget_limit" not in params and queue_mgr is not None:
@@ -736,6 +738,8 @@ async def api_create_task(request: Request) -> Response:
                   "apimart": queue_mgr.apimart_channel}.get(engine)
             if ch is not None:
                 params["budget_limit"] = os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1")
+        if engine == "midjourney" and not body.get("resolution"):
+            params.pop("resolution", None)
         params = queue_mgr.prepare(engine, project_id, params)
     except ValueError as exc:
         err_code = str(exc)
@@ -1073,6 +1077,13 @@ async def api_delete_task(request: Request) -> Response:
                         status_code=409,
                     )
                 confirmed_terminal = True
+        if rec.engine == "midjourney":
+            if rec.status not in ("completed", "failed", "canceled") or queue_mgr is None or queue_mgr.midjourney_channel is None:
+                return JSONResponse({"error": "original_call_pending"}, status_code=409)
+            try:
+                await asyncio.to_thread(queue_mgr.midjourney_channel.delete_outputs, queue_mgr, rec)
+            except Exception:
+                return JSONResponse({"error": "artifact_delete_pending"}, status_code=503)
         tasks_store.delete_task(task_id, confirmed_terminal=confirmed_terminal)
         if rec.engine == "comfyui" and queue_mgr is not None:
             try:

@@ -12,6 +12,22 @@ SUPPORTED_CODEX_PROOF_MODELS = {
 
 def proof(task, artifacts):
     p = task.request_params
+    if task.engine == "midjourney" and task.status == "completed" and task.artifact_id:
+        outputs = []
+        call_id = None
+        for candidate in p.get("metadata", {}).get("candidates", []):
+            artifact = artifacts.get(candidate["artifact_id"], task.project_id)
+            meta = artifact.metadata
+            if artifact.sha256 != candidate["sha256"] or meta.get("primary_task_id") != task.task_id or not meta.get("content_ref"):
+                raise ValueError("execution_proof_not_ready")
+            if call_id is not None and call_id != meta.get("channel_call_id"):
+                raise ValueError("execution_proof_not_ready")
+            call_id = meta["channel_call_id"]
+            outputs.append(dict(meta["content_ref"], candidate_index=candidate["candidate_index"], sha256=artifact.sha256, size=artifact.size_bytes, mime=artifact.media_type))
+        if len(outputs) != 4 or [o["candidate_index"] for o in outputs] != [0, 1, 2, 3]:
+            raise ValueError("execution_proof_not_ready")
+        return dict(schema_version=1, run_id=task.task_id, service_id="image", route="midjourney", state="succeeded", project_id=task.project_id, model_id=task.model, call_id=call_id, outputs=outputs)
+
     if task.engine == "google-flow" and task.status == "completed" and task.artifact_id:
         artifact = artifacts.get(task.artifact_id, task.project_id)
         meta = artifact.metadata
