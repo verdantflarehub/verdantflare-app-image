@@ -20,7 +20,7 @@ from starlette.testclient import TestClient
 from src.artifacts import ArtifactStore
 from src.content_rating import ContentRatingStore
 from src.providers.sr import ImageSRProvider
-from src.dashboard import api_delete_task
+from src.dashboard import api_cleanup_tasks, api_delete_task
 from src.sr_dashboard import (
     api_sr_create_task,
     api_sr_get_task,
@@ -95,6 +95,7 @@ def sr_client(tmp_path, monkeypatch):
             Route("/api/sr/tasks", api_sr_create_task, methods=["POST"]),
             Route("/api/sr/tasks/{task_id}", api_sr_get_task, methods=["GET"]),
             Route("/api/sr/upload", api_sr_upload, methods=["POST"]),
+            Route("/api/tasks/cleanup", api_cleanup_tasks, methods=["POST"]),
             Route("/api/tasks/{task_id}/delete", api_delete_task, methods=["POST"]),
         ],
         middleware=[Middleware(_TestBearerMiddleware)],
@@ -438,9 +439,52 @@ def test_sr_ui_full_bleed_layout_and_delete_entries(sr_client):
     css = client.get("/sr/static/sr.css").text
     app_rule = re.search(r"\.sr-app \{([^}]*)\}", css).group(1)
     assert "max-width" not in app_rule
+    assert ".icon-btn-delete" in css
     html = client.get("/sr").text
+    assert 'id="btnCleanup"' in html
+    assert 'id="srCleanupDialog"' in html
     assert 'id="btnDeleteTask"' in html
     assert 'id="srDeleteDialog"' in html
     js = client.get("/sr/static/sr.js").text
     assert "/api/tasks/${encodeURIComponent(t.task_id)}/delete" in js
-    assert "data-action=\"delete\"" in js
+    assert "/api/tasks/cleanup" in js
+    assert 'class="icon-btn-delete" data-action="delete"' in js
+
+
+def test_cleanup_sr_failed_tasks_scoped_to_image_sr_engine(sr_client):
+    client, tasks, artifacts, _ratings, _sr_provider, _enqueue = sr_client
+    src = artifacts.create_from_bytes("default", "src.png", _make_image_bytes(64, 64), "image/png")
+
+    sr_failed = tasks.create(
+        "default", "k-sr-fail-1", "image-sr",
+        {"source_artifact_id": src.artifact_id, "scale": 2, "creativity": 2, "title": "sr-fail"},
+        "kandinsky-imagesr-2.0",
+    )
+    tasks.update_status(sr_failed.task_id, "failed", error="oom")
+    sr_done = tasks.create(
+        "default", "k-sr-done-1", "image-sr",
+        {"source_artifact_id": src.artifact_id, "scale": 2, "creativity": 2, "title": "sr-done"},
+        "kandinsky-imagesr-2.0",
+    )
+    tasks.update_status(sr_done.task_id, "completed")
+    other_failed = tasks.create(
+        "default", "k-chatgpt-fail-1", "chatgpt",
+        {"prompt": "keep me"},
+        "gpt-image-2.6",
+    )
+    tasks.update_status(other_failed.task_id, "failed", error="upstream")
+
+    assert client.post("/api/tasks/cleanup", json={"clean_unknown": False, "clean_failed": True, "engine": "image-sr"}).status_code == 401
+    resp = client.post(
+        "/api/tasks/cleanup",
+        json={"clean_unknown": False, "clean_failed": True, "engine": "image-sr"},
+        headers=AUTH,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["cleaned_failed_count"] == 1
+    assert body["cleaned_failed_task_ids"] == [sr_failed.task_id]
+    # SR completed task and non-SR failed task remain intact
+    assert tasks.get(sr_done.task_id).status == "completed"
+    assert tasks.get(other_failed.task_id).status == "failed"

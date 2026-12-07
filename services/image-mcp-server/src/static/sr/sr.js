@@ -343,10 +343,12 @@
       state.nextCursor = data.next_cursor || null;
 
       if (data.counts) {
+        state.counts = data.counts;
         document.querySelectorAll('[data-count]').forEach((el) => {
           const key = el.dataset.count;
           el.textContent = String(data.counts[key] ?? 0);
         });
+        syncCleanupButton();
       }
       if (Array.isArray(data.projects)) {
         const sel = $('projectFilter');
@@ -447,10 +449,73 @@
     }
   }
 
+  const TRASH_ICON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>';
+
   function deleteButtonHtml(t) {
     const busy = t.status === 'running';
     const tip = busy ? '任务正在 5090 执行中，完成或失败后才能删除' : '删除该任务';
-    return `<button type="button" class="btn btn-danger btn-sm" data-action="delete" title="${tip}"${busy ? ' disabled' : ''}>删除</button>`;
+    return `<button type="button" class="icon-btn-delete" data-action="delete" aria-label="删除任务" title="${tip}"${busy ? ' disabled' : ''}>${TRASH_ICON_SVG}</button>`;
+  }
+
+  function syncCleanupButton() {
+    const btn = $('btnCleanup');
+    if (!btn) return;
+    const failed = Number(state.counts?.failed || 0);
+    btn.disabled = failed <= 0;
+    btn.classList.toggle('has-cleanup', failed > 0);
+    btn.title = failed > 0 ? `批量清理 ${failed} 条已失败任务` : '当前没有可清理的已失败任务';
+  }
+
+  function syncCleanupDialogState() {
+    const failed = Number(state.counts?.failed || 0);
+    const chk = $('chkCleanFailed');
+    const card = $('cardCheckFailed');
+    if (card && chk) card.classList.toggle('checked-danger', chk.checked);
+    const badge = $('srCleanupFailedBadge');
+    if (badge) badge.textContent = `${failed} 项`;
+    const count = chk && chk.checked ? failed : 0;
+    const summary = $('srCleanupSummary');
+    if (summary) summary.textContent = `共 ${count} 项待清理`;
+    const confirmBtn = $('btnConfirmCleanup');
+    if (confirmBtn) confirmBtn.disabled = count <= 0;
+  }
+
+  let cleanupRunning = false;
+  async function openCleanupDialog() {
+    const dialog = $('srCleanupDialog');
+    if (!dialog || dialog.open || cleanupRunning) return;
+    const chk = $('chkCleanFailed');
+    if (chk) chk.checked = true;
+    syncCleanupDialogState();
+    const ok = await new Promise((resolve) => {
+      dialog.returnValue = '';
+      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+      dialog.showModal();
+    });
+    if (!ok || !chk?.checked) return;
+    cleanupRunning = true;
+    const btn = $('btnCleanup');
+    if (btn) { btn.disabled = true; btn.textContent = '清理中…'; }
+    try {
+      const resp = await studioRequest('/api/tasks/cleanup', {
+        method: 'POST',
+        body: { clean_unknown: false, clean_failed: true, engine: 'image-sr' },
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok !== true) {
+        throw new Error(data.error || `清理失败 (HTTP ${resp.status})`);
+      }
+      const n = Number(data.cleaned_failed_count || 0);
+      showToast(n > 0 ? `已清理 ${n} 条已失败任务` : '没有需要清理的已失败任务');
+      await loadStatus();
+      await loadTasks(false);
+    } catch (err) {
+      showToast(err.message || '清理失败');
+    } finally {
+      cleanupRunning = false;
+      if (btn) btn.textContent = '清理';
+      syncCleanupButton();
+    }
   }
 
   function bindDeleteButton(root, t) {
@@ -478,8 +543,13 @@
     if (!t || !t.task_id || pendingDeletes.has(t.task_id)) return;
     if (!await confirmDelete(t)) return;
     pendingDeletes.add(t.task_id);
-    const prevText = btn ? btn.textContent : '';
-    if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
+    const labelEl = btn ? btn.querySelector('.btn-label') : null;
+    const prevLabel = labelEl ? labelEl.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('is-busy');
+      if (labelEl) labelEl.textContent = '删除中…';
+    }
     try {
       const resp = await studioRequest(`/api/tasks/${encodeURIComponent(t.task_id)}/delete`, { method: 'POST', body: {} });
       const data = await resp.json().catch(() => ({}));
@@ -502,9 +572,11 @@
       }
     } catch (err) {
       showToast(err.message || '删除失败');
-      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+      if (btn) btn.disabled = false;
     } finally {
       pendingDeletes.delete(t.task_id);
+      if (btn) btn.classList.remove('is-busy');
+      if (labelEl) labelEl.textContent = prevLabel || '删除任务';
     }
   }
 
@@ -666,6 +738,8 @@
     $('btnDownloadBefore').disabled = true;
     $('btnRerunSame').disabled = true;
     $('btnDeleteTask').disabled = true;
+    const delLabel = $('btnDeleteTask').querySelector('.btn-label');
+    if (delLabel) delLabel.textContent = '删除任务';
 
     try {
       const resp = await studioRequest(`/api/sr/tasks/${encodeURIComponent(taskId)}`);
@@ -929,6 +1003,12 @@
     const b = e.target.closest('[data-close]');
     if (b) $('srDeleteDialog').close(b.dataset.close);
   });
+  $('btnCleanup').onclick = () => openCleanupDialog();
+  $('chkCleanFailed').onchange = () => syncCleanupDialogState();
+  $('srCleanupDialog').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-close]');
+    if (b) $('srCleanupDialog').close(b.dataset.close);
+  });
 
   $('btnRerunSame').onclick = () => {
     const t = state.activeTask;
@@ -992,7 +1072,7 @@
   }, { passive: false });
 
   window.addEventListener('keydown', (e) => {
-    if (state.page !== 'detail' || $('curtainStage').hidden || $('srDeleteDialog').open) return;
+    if (state.page !== 'detail' || $('curtainStage').hidden || $('srDeleteDialog').open || $('srCleanupDialog').open) return;
     if (e.code === 'Space' && !e.repeat) {
       e.preventDefault();
       state.holdingBefore = true;

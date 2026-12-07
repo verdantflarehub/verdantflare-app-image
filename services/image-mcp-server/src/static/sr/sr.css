@@ -514,7 +514,54 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
 }
 
-.sr-table td.col-actions { width: 1%; white-space: nowrap; text-align: right; }
+.sr-table th.col-actions,
+.sr-table td.col-actions { width: 56px; white-space: nowrap; text-align: center; }
+
+.icon-btn-delete {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+.icon-btn-delete:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: rgba(193, 74, 54, 0.28);
+}
+.icon-btn-delete:disabled { opacity: 0.35; cursor: not-allowed; }
+.icon-btn-delete.is-busy { opacity: 0.5; pointer-events: none; }
+
+.btn-danger { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.btn.has-cleanup { border-color: rgba(173, 106, 20, 0.36); background: rgba(173, 106, 20, 0.10); color: #ad6a14; font-weight: 600; }
+.btn.has-cleanup:hover:not(:disabled) { background: rgba(173, 106, 20, 0.18); }
+
+.cleanup-options { display: flex; flex-direction: column; gap: 8px; margin: 12px 0 14px; }
+.cleanup-check-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  cursor: pointer;
+  user-select: none;
+}
+.cleanup-check-card.checked-danger { border-color: rgba(193, 74, 54, 0.36); background: var(--danger-soft); }
+.cleanup-check-card input[type="checkbox"] { margin-top: 2px; width: 15px; height: 15px; accent-color: var(--danger); cursor: pointer; flex-shrink: 0; }
+.cleanup-check-body { flex: 1; min-width: 0; }
+.cleanup-check-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
+.cleanup-check-title { font-size: 13px; font-weight: 600; color: var(--text); }
+.cleanup-check-sub { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+.cleanup-dialog-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 6px; }
 
 .sr-dialog {
   width: min(92vw, 420px);

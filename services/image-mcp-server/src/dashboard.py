@@ -981,6 +981,7 @@ async def api_cleanup_tasks(request: Request) -> Response:
         return JSONResponse({"error": "invalid_json"}, status_code=400)
     clean_unknown = bool(body.get("clean_unknown", True))
     clean_failed = bool(body.get("clean_failed", False))
+    engine = str(body.get("engine") or "").strip() or None
     if not clean_unknown and not clean_failed:
         return JSONResponse({"error": "empty_cleanup_selection"}, status_code=400)
     queue_mgr = getattr(request.app.state, "queue_manager", None)
@@ -989,13 +990,14 @@ async def api_cleanup_tasks(request: Request) -> Response:
             queue_mgr.cleanup_tasks,
             clean_unknown=clean_unknown,
             clean_failed=clean_failed,
+            engine=engine,
         )
         return JSONResponse(result)
     tasks_store: TaskStore = request.app.state.tasks
     cleaned_unknown_ids: list[str] = []
     cleaned_failed_ids: list[str] = []
     if clean_failed:
-        failed_records, _ = tasks_store.list_tasks(status="failed", limit=10000, include_nsfw=True)
+        failed_records, _ = tasks_store.list_tasks(status="failed", engine=engine, limit=10000, include_nsfw=True)
         for rec in failed_records:
             tasks_store.delete_task(rec.task_id)
             cleaned_failed_ids.append(rec.task_id)

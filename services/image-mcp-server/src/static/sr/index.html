@@ -36,6 +36,7 @@
             <button id="btnViewGallery" class="view-btn active" type="button" data-view="gallery">画廊</button>
             <button id="btnViewTable" class="view-btn" type="button" data-view="table">表格</button>
           </div>
+          <button id="btnCleanup" class="btn btn-secondary" type="button" disabled>清理</button>
           <button id="btnRefresh" class="btn btn-secondary" type="button">刷新</button>
           <button id="btnGoNew" class="btn btn-primary" type="button">+ 新建任务</button>
         </div>
@@ -259,7 +260,7 @@
           <div class="insp-section insp-actions">
             <button id="btnRerunSame" class="btn btn-primary" type="button" disabled>同图换档再跑一次</button>
             <button id="btnDownloadBefore" class="btn btn-secondary" type="button" disabled>下载原图</button>
-            <button id="btnDeleteTask" class="btn btn-danger" type="button" disabled>删除任务</button>
+            <button id="btnDeleteTask" class="btn btn-danger" type="button" disabled><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path><path d="M10 11v6"></path><path d="M14 11v6"></path><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg><span class="btn-label">删除任务</span></button>
           </div>
           <details class="insp-details">
             <summary>技术信息</summary>
@@ -283,6 +284,30 @@
     <div class="dialog-actions">
       <button type="button" class="btn btn-secondary" data-close="cancel">取消</button>
       <button type="button" class="btn btn-danger-solid" data-close="confirm">确认删除</button>
+    </div>
+  </dialog>
+
+  <dialog id="srCleanupDialog" class="sr-dialog" aria-labelledby="srCleanupDialogTitle">
+    <h2 id="srCleanupDialogTitle">清理超分任务</h2>
+    <p class="sr-muted">请选择需要批量清理的 ImageSR 任务类别（不影响其他图像渠道任务）：</p>
+    <div class="cleanup-options">
+      <label class="cleanup-check-card checked-danger" id="cardCheckFailed">
+        <input type="checkbox" id="chkCleanFailed" checked />
+        <div class="cleanup-check-body">
+          <div class="cleanup-check-top">
+            <span class="cleanup-check-title">已失败任务</span>
+            <span class="status-badge failed" id="srCleanupFailedBadge">0 项</span>
+          </div>
+          <div class="cleanup-check-sub">批量移除列表中所有「已失败」的 ImageSR 任务记录，保持画廊整洁。</div>
+        </div>
+      </label>
+    </div>
+    <div class="cleanup-dialog-foot">
+      <span class="sr-muted" id="srCleanupSummary">共 0 项待清理</span>
+      <div class="dialog-actions" style="margin-top:0">
+        <button type="button" class="btn btn-secondary" data-close="cancel">取消</button>
+        <button type="button" class="btn btn-danger-solid" id="btnConfirmCleanup" data-close="confirm">确认清理</button>
+      </div>
     </div>
   </dialog>
 
