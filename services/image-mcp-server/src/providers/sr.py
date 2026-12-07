@@ -214,6 +214,30 @@ class ImageSRProvider:
             resp.raise_for_status()
             return resp.json()
 
+    def reclaim_guard(
+        self,
+        *,
+        lease_id: str,
+        fencing_token: int,
+        runtime_token: str = "",
+    ) -> dict[str, Any] | None:
+        hdrs: dict[str, str] = {"Content-Type": "application/json"}
+        tok = (runtime_token or self.request_token or "").strip()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                resp = client.post(
+                    f"{self.base_url}/internal/v1/gpu-guard/reclaim",
+                    headers=hdrs,
+                    json={"lease_id": lease_id, "fencing_token": int(fencing_token)},
+                )
+                if resp.status_code == 200:
+                    return resp.json()
+        except Exception:
+            pass
+        return None
+
     def upscale_capability(self) -> dict[str, Any]:
         hd = self.health_details()
         return {

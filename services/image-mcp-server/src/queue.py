@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Coroutine
 
 from .artifacts import ArtifactStore
-from .gpu_lease import GpuCoordinator, LeaseBusy, SchedulerLeaseClient
+from .gpu_lease import GpuCoordinator, K8sApi, LeaseBusy, SchedulerLeaseClient
 from .providers.codex import CodexProvider, DEFAULT_IMAGE_MODEL
 from .providers.gemini import (
     ADVERTISED_GEMINI_MODELS,
@@ -2090,25 +2090,64 @@ class TaskQueueManager:
         )
 
         grant = None
+        target_bound = False
+        post_ident: dict[str, Any] = {}
+        reclaim_proof: dict[str, Any] | None = None
+        settled = False
+        sr_k8s: K8sApi | None = None
+        sr_deployment = os.environ.get("IMAGE_SR_DEPLOYMENT_NAME", "image-sr").strip() or "image-sr"
+        sr_namespace = os.environ.get("MOSS_GPU_NAMESPACE", "verdantflare-app").strip() or "verdantflare-app"
+        if Path("/var/run/secrets/kubernetes.io/serviceaccount/token").is_file():
+            sr_k8s = K8sApi(namespace=sr_namespace)
+
         if self.scheduler.enabled:
             hd = self.sr_provider.health_details()
             pre_ident = hd.get("runtime_identity") if isinstance(hd.get("runtime_identity"), dict) else {}
             pre_vis = pre_ident.get("visible_gpu_uuids")
+            k8s_slots = 0 if hd.get("ok") else 1
             grant = self.scheduler.acquire_for_queue(
                 consumer_kind="image-sr",
                 task_id=job.task_id,
                 stage_id="upscale",
                 attempt_id=f"att-{job.task_id[:8]}-1",
-                k8s_slots_required=0 if hd.get("ok") else 1,
+                k8s_slots_required=k8s_slots,
                 pod_uid=str(pre_ident.get("pod_uid") or ""),
                 container_id=str(pre_ident.get("container_id") or ""),
                 boot_id=str(pre_ident.get("boot_id") or ""),
                 visible_gpu_uuids=pre_vis if isinstance(pre_vis, (list, tuple)) else None,
             )
+            post_ident = dict(pre_ident)
+            target_bound = bool(grant is not None and grant.is_target_bound)
 
         try:
-            self.tasks.update_status(job.task_id, "running", phase="upscaling")
+            self.tasks.update_status(job.task_id, "running", phase="starting_gpu")
             hd = self.sr_provider.health_details()
+            if not hd.get("ok") and sr_k8s is not None:
+                sr_k8s.patch_scale(sr_deployment, 1)
+                wait_deadline = time.monotonic() + float(os.environ.get("IMAGE_SR_STARTUP_TIMEOUT", "180") or "180")
+                last_hb = time.monotonic()
+                while time.monotonic() < wait_deadline:
+                    hd = self.sr_provider.health_details()
+                    if hd.get("ok"):
+                        break
+                    if grant is not None and (time.monotonic() - last_hb) >= 25.0:
+                        try:
+                            self.scheduler.heartbeat(grant, ttl_seconds=180)
+                        except Exception:
+                            pass
+                        last_hb = time.monotonic()
+                    time.sleep(2.0)
+                if not hd.get("ok"):
+                    raise RuntimeError("image-sr failed to become ready within startup timeout")
+
+            if grant is not None:
+                if isinstance(hd.get("runtime_identity"), dict):
+                    post_ident = dict(hd["runtime_identity"])
+                if not grant.is_target_bound or (post_ident.get("pod_uid") and post_ident.get("pod_uid") != grant.pod_uid):
+                    self.scheduler.bind_target(grant, runtime_identity=post_ident)
+                    target_bound = True
+
+            self.tasks.update_status(job.task_id, "running", phase="upscaling")
             store_id = str(hd.get("receipt_store_id") or "") or None
             artifact_id = "art-" + hashlib.sha256(f"sr:{job.task_id}".encode()).hexdigest()[:16]
             filename = f"sr-{job.task_id}.png"
@@ -2163,7 +2202,29 @@ class TaskQueueManager:
             )
         finally:
             if grant is not None:
+                if target_bound:
+                    reclaim_proof = self.sr_provider.reclaim_guard(
+                        lease_id=grant.lease_id,
+                        fencing_token=grant.fencing_token,
+                        runtime_token=self.scheduler.token,
+                    )
+                    settled = bool(
+                        isinstance(reclaim_proof, dict)
+                        and reclaim_proof.get("reclaimed") is True
+                        and reclaim_proof.get("worker_settled") is True
+                    )
+                    if sr_k8s is not None:
+                        try:
+                            sr_k8s.patch_scale(sr_deployment, 0)
+                        except Exception:
+                            pass
                 try:
-                    self.scheduler.release(grant, worker_settled=True, reclaim_mode="warm_idle_settled")
+                    self.scheduler.release(
+                        grant,
+                        worker_settled=settled if target_bound else False,
+                        runtime_identity=post_ident,
+                        reclaim_mode=("warm_idle_settled" if (target_bound and settled) else "abort_unstarted"),
+                        reclaim_proof=reclaim_proof,
+                    )
                 except Exception:
                     pass

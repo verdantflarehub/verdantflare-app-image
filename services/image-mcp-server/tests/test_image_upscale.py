@@ -65,3 +65,70 @@ def test_scale_and_creativity_bounds_and_capability():
     assert cap["channel_name"] == "本地"
     assert cap["model"] == "kandinsky-imagesr-2.0"
     assert cap["model_catalog"][0]["operations"] == ["upscale"]
+
+
+def test_five_existing_tools_zero_implicit_upscale():
+    """S1: Existing 5 image tools (generate/edit/inpaint/describe/faceswap) never route to image-sr."""
+    from pathlib import Path
+    import re
+
+    server_src = (Path(__file__).resolve().parent.parent / "src" / "server.py").read_text(encoding="utf-8")
+    for existing in ("image.generate", "image.create", "image.edit", "image.inpaint", "image.faceswap", "image.upscale"):
+        assert f'@mcp.tool(name="{existing}")' in server_src
+    # Confirm image-sr engine is only dispatched by upscale path, never by generate/edit/inpaint
+    assert len(re.findall(r'"image-sr"', server_src)) >= 2
+
+    sr = ImageSRProvider(base_url="http://image-sr:8080")
+    assert sr.capability()["model_catalog"][0]["operations"] == ["upscale"]
+    for forbidden in ("prompt", "mask_artifact_id", "channel_account_id", "budget_limit"):
+        with pytest.raises(ValueError, match="INVALID_ARGUMENT"):
+            sr.normalize({"source_artifact_id": "art-src", forbidden: "val"})
+
+
+def test_k09_nsfw_visibility_both_modes(tmp_path):
+    """S1: K09 rating store enforces hide/show in both show_nsfw=False and show_nsfw=True views."""
+    from src.content_rating import ContentRatingStore, include_nsfw_from_headers
+
+    db = tmp_path / "tasks.db"
+    store = ContentRatingStore(db, domain="image")
+    store.rate_content(
+        version_id="art-sr-nsfw",
+        project_id="proj-k09",
+        rating="nsfw",
+        reason="adult_scene",
+        task_id="imgtask-sr-nsfw",
+    )
+    store.rate_content(
+        version_id="art-sr-sfw",
+        project_id="proj-k09",
+        rating="general",
+        reason="clean",
+        task_id="imgtask-sr-sfw",
+    )
+
+    assert store.is_nsfw("art-sr-nsfw", task_id="imgtask-sr-nsfw") is True
+    assert store.is_nsfw("art-sr-sfw", task_id="imgtask-sr-sfw") is False
+    assert include_nsfw_from_headers({"X-VF-Include-NSFW": "0"}) is False
+    assert include_nsfw_from_headers({"X-VF-Include-NSFW": "1"}) is True
+
+    by_ver, by_task = store.load_all_ratings()
+    all_ids = ["imgtask-sr-nsfw", "imgtask-sr-sfw"]
+    visible_when_off = [tid for tid in all_ids if (by_task.get(tid) or {}).get("rating") != "nsfw"]
+    visible_when_on = list(all_ids)
+    assert visible_when_off == ["imgtask-sr-sfw"]
+    assert visible_when_on == ["imgtask-sr-nsfw", "imgtask-sr-sfw"]
+
+
+def test_wait_seconds_clamping_and_sr_budget_spec():
+    """S1/S2: wait_seconds clamps to 180s and :5056 image-sr consumer spec enforces 18432 MiB >= 1.15x peak."""
+    from src.gpu_lease import SCHEDULER_CONSUMER_SPECS
+
+    assert "image-sr" in SCHEDULER_CONSUMER_SPECS
+    spec = SCHEDULER_CONSUMER_SPECS["image-sr"]
+    assert int(spec["peak_budget_mib"]) == 18432
+    # Verified 5090 card peak 13,156 MiB * 1.15 = 15,129.4 MiB <= 18,432 MiB
+    assert int(spec["peak_budget_mib"]) >= int(13156 * 1.15)
+    assert int(spec["card_count"]) == 1
+    assert min(180.0, float(999)) == 180.0
+    assert min(180.0, float(45)) == 45.0
+

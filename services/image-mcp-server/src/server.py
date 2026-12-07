@@ -14,6 +14,7 @@ import re
 import sqlite3
 import time
 import tomllib
+import uuid
 import httpx
 from collections.abc import Mapping
 from pathlib import Path
@@ -1383,21 +1384,14 @@ async def image_upscale(
     effective_request_id = prepared["request_id"] or uuid.uuid4().hex
     prepared["request_id"] = effective_request_id
 
-    existing = await asyncio.to_thread(tasks.find_by_idempotency, project_id, effective_request_id)
-    if existing is not None:
-        existing_digest = (existing.request_params or {}).get("request_digest")
-        if existing_digest and existing_digest != prepared["request_digest"]:
-            raise ValueError("IDEMPOTENCY_CONFLICT: request_id already used with different parameters")
-        task = existing
-    else:
-        task = await _submit_task(
-            project_id,
-            effective_request_id,
-            "image-sr",
-            prepared["model"],
-            "upscale",
-            prepared,
-        )
+    task = await _submit_task(
+        project_id,
+        effective_request_id,
+        "image-sr",
+        prepared["model"],
+        "upscale",
+        prepared,
+    )
 
     if wait_seconds is not None and float(wait_seconds) > 0:
         clamped = min(180.0, float(wait_seconds))
