@@ -218,8 +218,15 @@ async def sr_page(request: Request) -> Response:
     index_path = SR_STATIC_DIR / "index.html"
     if not index_path.is_file():
         return JSONResponse({"error": "sr_ui_not_found"}, status_code=404)
+    req_path = request.url.path
+    if "/sr/tasks/" in req_path:
+        asset_prefix = "../static"
+    elif req_path.endswith("/sr/") or req_path.endswith("/sr/new"):
+        asset_prefix = "static"
+    else:
+        asset_prefix = "sr/static"
     st = index_path.stat()
-    etag = f'"img-sr-{st.st_mtime_ns}-{st.st_size}"'
+    etag = f'"img-sr-{st.st_mtime_ns}-{st.st_size}-{asset_prefix}"'
     headers = {
         "Cache-Control": "private, no-cache",
         "ETag": etag,
@@ -228,6 +235,8 @@ async def sr_page(request: Request) -> Response:
     if etag_matches(request.headers.get("if-none-match"), etag):
         return Response(status_code=304, headers=headers)
     content = await asyncio.to_thread(index_path.read_text, encoding="utf-8")
+    if asset_prefix != "sr/static":
+        content = content.replace('href="sr/static/sr.css"', f'href="{asset_prefix}/sr.css"').replace('src="sr/static/sr.js"', f'src="{asset_prefix}/sr.js"')
     return HTMLResponse(content, headers=headers)
 
 
