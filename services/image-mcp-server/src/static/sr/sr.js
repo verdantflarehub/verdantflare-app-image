@@ -394,7 +394,12 @@
           <div class="card-body">
             <div class="card-title">${escapeHtml(t.title || t.task_id)}</div>
             <div class="card-spec">${escapeHtml(formatSpec(t))}</div>
+            <div class="card-foot">
+              <span class="status-badge ${escapeHtml(t.status)}">${statusLabel(t.status)}</span>
+              ${deleteButtonHtml(t)}
+            </div>
           </div>`;
+        bindDeleteButton(card, t);
         if (thumbPath) {
           getBlobUrl(thumbPath + '?edge=320').then((url) => {
             if (!url) return;
@@ -422,7 +427,9 @@
           <td class="mono">${t.scale || 2}x / c=${t.creativity ?? 2}</td>
           <td><span class="status-badge ${escapeHtml(t.status)}">${statusLabel(t.status)}</span></td>
           <td class="mono">${escapeHtml(formatSpec(t))}</td>
-          <td class="mono sr-muted">${escapeHtml((t.created_at || '').slice(0, 19).replace('T', ' '))}</td>`;
+          <td class="mono sr-muted">${escapeHtml((t.created_at || '').slice(0, 19).replace('T', ' '))}</td>
+          <td class="col-actions">${deleteButtonHtml(t)}</td>`;
+        bindDeleteButton(tr, t);
         const thumbPath = t.output_thumbnail_path || t.source_media?.thumbnail_path || null;
         if (thumbPath) {
           getBlobUrl(thumbPath + '?edge=320').then((url) => {
@@ -437,6 +444,67 @@
         }
         body.appendChild(tr);
       }
+    }
+  }
+
+  function deleteButtonHtml(t) {
+    const busy = t.status === 'running';
+    const tip = busy ? '任务正在 5090 执行中，完成或失败后才能删除' : '删除该任务';
+    return `<button type="button" class="btn btn-danger btn-sm" data-action="delete" title="${tip}"${busy ? ' disabled' : ''}>删除</button>`;
+  }
+
+  function bindDeleteButton(root, t) {
+    const btn = root.querySelector('[data-action="delete"]');
+    if (!btn) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      deleteTask(t, btn);
+    });
+  }
+
+  function confirmDelete(t) {
+    const dialog = $('srDeleteDialog');
+    if (dialog.open) return Promise.resolve(false);
+    $('srDeleteDialogTarget').textContent = t.title && t.title !== t.task_id ? `${t.title}（${t.task_id}）` : t.task_id;
+    return new Promise((resolve) => {
+      dialog.returnValue = '';
+      dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+      dialog.showModal();
+    });
+  }
+
+  const pendingDeletes = new Set();
+  async function deleteTask(t, btn) {
+    if (!t || !t.task_id || pendingDeletes.has(t.task_id)) return;
+    if (!await confirmDelete(t)) return;
+    pendingDeletes.add(t.task_id);
+    const prevText = btn ? btn.textContent : '';
+    if (btn) { btn.disabled = true; btn.textContent = '删除中…'; }
+    try {
+      const resp = await studioRequest(`/api/tasks/${encodeURIComponent(t.task_id)}/delete`, { method: 'POST', body: {} });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 404) {
+        showToast('任务已不存在，已刷新列表');
+      } else if (resp.status === 409) {
+        throw new Error('任务仍在 5090 执行中，完成或失败后再删除。');
+      } else if (!resp.ok || data.ok !== true || data.deleted !== true || data.task_id !== t.task_id) {
+        throw new Error(data.error || `删除失败 (HTTP ${resp.status})`);
+      } else {
+        showToast('已删除任务');
+      }
+      state.tasks = state.tasks.filter((x) => x.task_id !== t.task_id);
+      if (state.page === 'detail') {
+        state.activeTask = null;
+        navigateTo('/sr');
+      } else {
+        loadStatus();
+        loadTasks(false);
+      }
+    } catch (err) {
+      showToast(err.message || '删除失败');
+      if (btn) { btn.disabled = false; btn.textContent = prevText; }
+    } finally {
+      pendingDeletes.delete(t.task_id);
     }
   }
 
@@ -597,6 +665,7 @@
     $('btnDownloadAfter').disabled = true;
     $('btnDownloadBefore').disabled = true;
     $('btnRerunSame').disabled = true;
+    $('btnDeleteTask').disabled = true;
 
     try {
       const resp = await studioRequest(`/api/sr/tasks/${encodeURIComponent(taskId)}`);
@@ -627,6 +696,9 @@
       $('techSeed').textContent = String(task.seed ?? '--');
       $('techSourceId').textContent = task.source_artifact_id || '--';
       $('techSha').textContent = task.outputSha256 || task.media?.sha256 || '--';
+
+      $('btnDeleteTask').disabled = task.status === 'running';
+      $('btnDeleteTask').title = task.status === 'running' ? '任务正在 5090 执行中，完成或失败后才能删除' : '删除该任务';
 
       if (task.source_media) {
         $('btnRerunSame').disabled = false;
@@ -852,6 +924,12 @@
     const idx = state.tasks.findIndex((x) => x.task_id === state.activeTask?.task_id);
     if (idx >= 0 && idx < state.tasks.length - 1) navigateTo(`/sr/tasks/${encodeURIComponent(state.tasks[idx + 1].task_id)}`);
   };
+  $('btnDeleteTask').onclick = () => deleteTask(state.activeTask, $('btnDeleteTask'));
+  $('srDeleteDialog').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-close]');
+    if (b) $('srDeleteDialog').close(b.dataset.close);
+  });
+
   $('btnRerunSame').onclick = () => {
     const t = state.activeTask;
     if (!t || !t.source_media) return;
@@ -914,7 +992,7 @@
   }, { passive: false });
 
   window.addEventListener('keydown', (e) => {
-    if (state.page !== 'detail' || $('curtainStage').hidden) return;
+    if (state.page !== 'detail' || $('curtainStage').hidden || $('srDeleteDialog').open) return;
     if (e.code === 'Space' && !e.repeat) {
       e.preventDefault();
       state.holdingBefore = true;

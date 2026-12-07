@@ -52,14 +52,17 @@ html, body {
 .break-all { word-break: break-all; }
 .sr-muted { color: var(--text-muted); font-size: 12px; }
 
+/* Full-bleed workspace, aligned with Image MCP dashboard `.main` (no narrow centered canvas). */
 .sr-app {
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 16px 20px 28px;
+  width: 100%;
+  min-width: 0;
+  padding: 24px 36px 48px;
 }
 .sr-app.detail-mode {
-  max-width: none;
   padding: 10px 16px 12px;
+}
+@media (max-width: 900px) {
+  .sr-app { padding: 16px 16px 28px; }
 }
 
 .sr-header { margin-bottom: 14px; }
@@ -123,6 +126,9 @@ html, body {
 .btn-secondary { background: var(--surface); color: var(--text); }
 .btn-ghost { background: transparent; border-color: transparent; }
 .btn-ghost:hover:not(:disabled) { background: var(--surface-2); }
+.btn-danger { background: var(--surface); color: var(--danger); border-color: var(--danger); }
+.btn-danger:hover:not(:disabled) { background: var(--danger-soft); }
+.btn-danger-solid { background: var(--danger); color: #ffffff; border-color: var(--danger); }
 .btn-sm { height: 28px; padding: 0 9px; font-size: 12px; }
 .btn-lg { height: 40px; padding: 0 18px; width: 100%; font-size: 14px; }
 
@@ -183,7 +189,7 @@ html, body {
 
 .gallery-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 14px;
 }
 .task-card {
@@ -237,6 +243,7 @@ html, body {
 .card-body { padding: 10px; display: flex; flex-direction: column; gap: 4px; }
 .card-title { font-weight: 600; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card-spec { font-size: 11px; color: var(--text-muted); font-family: ui-monospace, monospace; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 4px; }
 
 .table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .sr-table { width: 100%; border-collapse: collapse; font-size: 13px; }
@@ -353,7 +360,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   margin-bottom: 10px;
 }
 .dt-left, .dt-center, .dt-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.detail-title { font-size: 14px; max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.detail-title { font-size: 14px; max-width: 420px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .status-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: var(--surface-2); color: var(--text-muted); }
 .status-badge.completed { background: var(--accent-soft); color: var(--accent); }
 .status-badge.running, .status-badge.queued { background: var(--warn-soft); color: var(--warn); }
@@ -506,3 +513,20 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   z-index: 50;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
 }
+
+.sr-table td.col-actions { width: 1%; white-space: nowrap; text-align: right; }
+
+.sr-dialog {
+  width: min(92vw, 420px);
+  padding: 18px 20px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+}
+.sr-dialog::backdrop { background: rgba(10, 16, 14, 0.45); }
+.sr-dialog h2 { margin: 0 0 8px; font-size: 15px; }
+.sr-dialog p { margin: 0 0 6px; font-size: 13px; }
+.sr-dialog .dialog-target { font-weight: 600; word-break: break-all; }
+.sr-dialog .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

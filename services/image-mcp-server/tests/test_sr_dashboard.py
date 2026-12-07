@@ -20,6 +20,7 @@ from starlette.testclient import TestClient
 from src.artifacts import ArtifactStore
 from src.content_rating import ContentRatingStore
 from src.providers.sr import ImageSRProvider
+from src.dashboard import api_delete_task
 from src.sr_dashboard import (
     api_sr_create_task,
     api_sr_get_task,
@@ -94,6 +95,7 @@ def sr_client(tmp_path, monkeypatch):
             Route("/api/sr/tasks", api_sr_create_task, methods=["POST"]),
             Route("/api/sr/tasks/{task_id}", api_sr_get_task, methods=["GET"]),
             Route("/api/sr/upload", api_sr_upload, methods=["POST"]),
+            Route("/api/tasks/{task_id}/delete", api_delete_task, methods=["POST"]),
         ],
         middleware=[Middleware(_TestBearerMiddleware)],
     )
@@ -378,3 +380,67 @@ def test_t4_audit_matrix_complete(sr_client):
     p2_ids = {t["task_id"] for t in p2["tasks"]}
     assert p1_ids.isdisjoint(p2_ids)
     assert t_new.task_id not in p2_ids
+
+
+def test_delete_sr_tasks_via_shared_task_delete_endpoint(sr_client):
+    client, tasks, artifacts, _ratings, _sr_provider, _enqueue = sr_client
+    src = artifacts.create_from_bytes("default", "src.png", _make_image_bytes(64, 64), "image/png")
+
+    def _sr(key: str):
+        return tasks.create(
+            "default",
+            key,
+            "image-sr",
+            {"source_artifact_id": src.artifact_id, "scale": 2, "creativity": 2, "title": key},
+            "kandinsky-imagesr-2.0",
+        )
+
+    done = _sr("k-sr-del-completed")
+    tasks.update_status(done.task_id, "completed")
+    failed = _sr("k-sr-del-failed")
+    tasks.update_status(failed.task_id, "failed", error="boom")
+    queued = _sr("k-sr-del-queued")
+    running = _sr("k-sr-del-running")
+    tasks.update_status(running.task_id, "running")
+
+    before = client.get("/api/sr/tasks", headers=AUTH).json()
+    assert before["total"] == 4
+
+    # Bearer is required on the shared delete endpoint
+    assert client.post(f"/api/tasks/{done.task_id}/delete", json={}).status_code == 401
+
+    for rec in (done, failed, queued):
+        resp = client.post(f"/api/tasks/{rec.task_id}/delete", json={}, headers=AUTH)
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"ok": True, "deleted": True, "task_id": rec.task_id}
+        assert client.get(f"/api/sr/tasks/{rec.task_id}", headers=AUTH).status_code == 404
+
+    # Running SR task is protected until it reaches a terminal state
+    resp = client.post(f"/api/tasks/{running.task_id}/delete", json={}, headers=AUTH)
+    assert resp.status_code == 409
+    assert resp.json()["error"] == "original_call_pending"
+
+    after = client.get("/api/sr/tasks", headers=AUTH).json()
+    assert after["total"] == 1
+    assert [t["task_id"] for t in after["tasks"]] == [running.task_id]
+    assert after["counts"]["total"] == 1
+    assert after["counts"]["completed"] == 0
+    assert after["counts"]["failed"] == 0
+    assert after["counts"]["queued"] == 0
+
+    # Repeat delete is a clean 404, source artifact stays intact for other tasks
+    assert client.post(f"/api/tasks/{done.task_id}/delete", json={}, headers=AUTH).status_code == 404
+    assert artifacts.get(src.artifact_id, "default") is not None
+
+
+def test_sr_ui_full_bleed_layout_and_delete_entries(sr_client):
+    client, *_ = sr_client
+    css = client.get("/sr/static/sr.css").text
+    app_rule = re.search(r"\.sr-app \{([^}]*)\}", css).group(1)
+    assert "max-width" not in app_rule
+    html = client.get("/sr").text
+    assert 'id="btnDeleteTask"' in html
+    assert 'id="srDeleteDialog"' in html
+    js = client.get("/sr/static/sr.js").text
+    assert "/api/tasks/${encodeURIComponent(t.task_id)}/delete" in js
+    assert "data-action=\"delete\"" in js

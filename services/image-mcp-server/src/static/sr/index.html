@@ -74,6 +74,7 @@
               <th>状态</th>
               <th>服务端实测规格</th>
               <th>创建时间</th>
+              <th class="col-actions">操作</th>
             </tr>
           </thead>
           <tbody id="tableBody"></tbody>
@@ -258,6 +259,7 @@
           <div class="insp-section insp-actions">
             <button id="btnRerunSame" class="btn btn-primary" type="button" disabled>同图换档再跑一次</button>
             <button id="btnDownloadBefore" class="btn btn-secondary" type="button" disabled>下载原图</button>
+            <button id="btnDeleteTask" class="btn btn-danger" type="button" disabled>删除任务</button>
           </div>
           <details class="insp-details">
             <summary>技术信息</summary>
@@ -273,6 +275,16 @@
       </div>
     </section>
   </div>
+
+  <dialog id="srDeleteDialog" class="sr-dialog" aria-labelledby="srDeleteDialogTitle">
+    <h2 id="srDeleteDialogTitle">删除这个超分任务？</h2>
+    <p class="dialog-target" id="srDeleteDialogTarget"></p>
+    <p class="sr-muted">删除后任务记录将从列表移除，此操作不可恢复。</p>
+    <div class="dialog-actions">
+      <button type="button" class="btn btn-secondary" data-close="cancel">取消</button>
+      <button type="button" class="btn btn-danger-solid" data-close="confirm">确认删除</button>
+    </div>
+  </dialog>
 
   <div id="srToast" class="sr-toast" role="status" aria-live="polite" hidden></div>
   <script src="sr/static/sr.js"></script>
