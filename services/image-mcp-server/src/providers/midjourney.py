@@ -32,7 +32,7 @@ def validation_config(raw=None):
             return {}, ""
         if type(cfg["maxCalls"]) is float and cfg["maxCalls"].is_integer():
             cfg["maxCalls"] = int(cfg["maxCalls"])
-        if type(cfg["maxCalls"]) is not int or not 0 < cfg["maxCalls"] <= 9007199254740991 or cfg["speed"] != "relax":
+        if type(cfg["maxCalls"]) is not int or not 0 < cfg["maxCalls"] <= 9007199254740991 or cfg["speed"] not in ("relax", "fast"):
             return {}, ""
         for field in ("capabilities", "projectIds"):
             if not isinstance(cfg[field], list) or not cfg[field] or any(not isinstance(v, str) or not v for v in cfg[field]):

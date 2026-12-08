@@ -116,6 +116,12 @@ class MidjourneyTests(unittest.TestCase):
             self.create(self.manager())
         self.assertEqual(self.posts, 0)
         self.assertEqual(self.channel.first_validation_status, "first_validation_mismatch")
+        from src.providers.midjourney import validation_config
+        expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        fast_cfg, fast_digest = validation_config(json.dumps(dict(capabilities=["mj.v8_2.generate"], projectIds=["proj-1"], maxCalls=2, expiresAt=expiry, speed="fast")))
+        self.assertTrue(bool(fast_cfg and fast_digest))
+        turbo_cfg, turbo_digest = validation_config(json.dumps(dict(capabilities=["mj.v8_2.generate"], projectIds=["proj-1"], maxCalls=2, expiresAt=expiry, speed="turbo")))
+        self.assertEqual((turbo_cfg, turbo_digest), ({}, ""))
 
     def test_three_value_accepted(self):
         for accepted in (None, False, True):
