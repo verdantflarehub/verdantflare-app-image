@@ -170,7 +170,7 @@ class MidjourneyChannel(ImageChannel):
                 tasks.update_status(job.task_id, "failed", phase="failed", error=value.get("reason_code") or "channel_rejected")
                 return
             if value["state"] != "succeeded" or value["accepted"] is not True:
-                tasks.update_status(job.task_id, "running", phase="submission_unknown" if value["accepted"] is None else "channel_running")
+                tasks.update_status(job.task_id, "running", phase="submission_unknown" if value["state"] == "acceptance_unknown" else "channel_running")
                 return
             tasks.update_status(job.task_id, "running", phase="collecting")
             outputs = value.get("outputs")
