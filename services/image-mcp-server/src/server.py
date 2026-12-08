@@ -92,7 +92,8 @@ apimart_url = os.environ.get('IMAGE_APIMART_CHANNEL_URL', '')
 apimart_channel = ImageChannel(apimart_url, os.environ.get('IMAGE_APIMART_CHANNEL_TOKEN', ''),
                                channel_client) if apimart_url else None
 midjourney_url = os.environ.get("IMAGE_MIDJOURNEY_CHANNEL_URL", "")
-midjourney_channel = MidjourneyChannel(midjourney_url, os.environ.get("IMAGE_MIDJOURNEY_CHANNEL_TOKEN", ""), channel_client) if midjourney_url else None
+midjourney_channel = MidjourneyChannel(midjourney_url, os.environ.get("IMAGE_MIDJOURNEY_CHANNEL_TOKEN", ""),
+                                       create_authority_client(timeout=120.0)) if midjourney_url else None
 flow_url = os.environ.get("IMAGE_GOOGLE_FLOW_CHANNEL_URL", "")
 flow_channel = FlowChannel(flow_url, os.environ.get("IMAGE_GOOGLE_FLOW_CHANNEL_TOKEN", ""),
                            create_authority_client(timeout=120.0)) if flow_url else None
