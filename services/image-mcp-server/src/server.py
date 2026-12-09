@@ -1404,6 +1404,57 @@ async def image_upscale(
     """Upscale (2x/4x) or native-resolution refine (1x) an image via self-hosted image-sr."""
     if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
         await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=True)
+
+    # D4 forwarding alias: when IMAGESR_OPERATOR_MCP_URL is set, forward image.upscale
+    # directly to the ImageSR operator's imagesr.upscale endpoint without local queue/lease.
+    operator_mcp_url = os.environ.get("IMAGESR_OPERATOR_MCP_URL", "").strip()
+    if operator_mcp_url:
+        import urllib.request
+        import urllib.error
+
+        effective_request_id = (request_id or "").strip() or uuid.uuid4().hex
+        rpc_payload = json.dumps({
+            "jsonrpc": "2.0",
+            "id": effective_request_id,
+            "method": "tools/call",
+            "params": {
+                "name": "imagesr.upscale",
+                "arguments": {
+                    "project_id": project_id,
+                    "source_artifact_id": source_artifact_id,
+                    "scale": scale,
+                    "creativity": creativity,
+                    "request_id": effective_request_id,
+                },
+            },
+        }).encode("utf-8")
+
+        def _forward_to_operator() -> tuple[int, dict]:
+            req = urllib.request.Request(
+                operator_mcp_url,
+                data=rpc_payload,
+                headers={"Content-Type": "application/json", "X-Project-Id": project_id},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+                try:
+                    return exc.code, json.loads(raw_err)
+                except Exception:
+                    return exc.code, {"error": {"message": raw_err or "APP_STOPPED"}}
+
+        status_code, body = await asyncio.to_thread(_forward_to_operator)
+        if status_code >= 400 or "error" in body:
+            err_msg = (body.get("error") or {}).get("message") or f"operator error ({status_code})"
+            return _result({"error": err_msg, "deprecated_alias": True, "canonical_tool": "imagesr.upscale"})
+        res = dict(body.get("result") or {})
+        res["deprecated_alias"] = True
+        res["canonical_tool"] = "imagesr.upscale"
+        return _result(res)
+
     raw_params = {
         "source_artifact_id": source_artifact_id,
         "scale": scale,
