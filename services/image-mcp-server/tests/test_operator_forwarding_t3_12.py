@@ -10,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from src.channel_authority import CALLER
-from src.server import image_capabilities, image_create, image_faceswap, queue_manager
+from src.providers.channel import ImageChannel
+from src.server import image_capabilities, image_create, image_faceswap, image_upscale, queue_manager, tasks
 
 
 class _MockOperatorHandler(BaseHTTPRequestHandler):
@@ -164,3 +165,111 @@ class TestImageOperatorForwardingT312(unittest.TestCase):
             self.assertTrue(caps["faceswap"]["configured"])
             moss_eng = next(e for e in caps["engines"] if e["engine"] == "moss-image")
             self.assertEqual(moss_eng["canonical_tool"], "imagemoss.generate")
+
+    def test_image_upscale_unwraps_call_tool_result_and_propagates_app_stopped_on_unreachable(self) -> None:
+        token = CALLER.set({"user_id": "u-sr-1", "organization_id": "org-sr-1"})
+        try:
+            # 1. Standard CallToolResult envelope from image-sr-control v0.2.2
+            class _CallToolEnvelopeHandler(BaseHTTPRequestHandler):
+                stopped = False
+
+                def log_message(self, format: str, *args) -> None:  # noqa: A002
+                    return
+
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    payload = json.loads(raw.decode("utf-8"))
+                    if type(self).stopped:
+                        sc = {"status": "failed", "code": "APP_STOPPED", "error_code": "APP_STOPPED", "error": {"code": "APP_STOPPED", "message": "application is stopped"}}
+                        self.send_response(409)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": payload.get("id"),
+                            "result": {"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc, "isError": True},
+                        }).encode("utf-8"))
+                        return
+                    sc = {"task_id": "image-sr-20261209-0001", "status": "succeeded", "artifact_id": "art-1111222233334444", "width": 2048, "height": 2048}
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": payload.get("id"),
+                        "result": {"content": [{"type": "text", "text": json.dumps(sc)}], "structuredContent": sc, "isError": False},
+                    }).encode("utf-8"))
+
+            srv2 = HTTPServer(("127.0.0.1", 0), _CallToolEnvelopeHandler)
+            t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+            t2.start()
+            sr_url = f"http://127.0.0.1:{srv2.server_address[1]}/mcp"
+            try:
+                with patch.dict(os.environ, {"IMAGESR_OPERATOR_MCP_URL": sr_url, "IMAGE_PROJECT_SERVICE_URL": ""}):
+                    ok_res = asyncio.run(image_upscale(project_id="prj-1", source_artifact_id="art-0000000000000001", scale=2))
+                    self.assertFalse(ok_res.is_error)
+                    self.assertEqual(ok_res.structured_content["task_id"], "image-sr-20261209-0001")
+                    self.assertEqual(ok_res.structured_content["artifact_id"], "art-1111222233334444")
+                    self.assertTrue(ok_res.structured_content["deprecated_alias"])
+                    self.assertNotIn("structuredContent", ok_res.structured_content)
+
+                    _CallToolEnvelopeHandler.stopped = True
+                    stop_res = asyncio.run(image_upscale(project_id="prj-1", source_artifact_id="art-0000000000000001", scale=2))
+                    self.assertTrue(stop_res.is_error)
+                    self.assertEqual(stop_res.structured_content["error_code"], "APP_STOPPED")
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+
+            # 2. When image-sr-control is scaled 0/0 (connection refused), return APP_STOPPED (never raw exception)
+            with patch.dict(os.environ, {"IMAGESR_OPERATOR_MCP_URL": sr_url, "IMAGE_PROJECT_SERVICE_URL": ""}):
+                down_res = asyncio.run(image_upscale(project_id="prj-1", source_artifact_id="art-0000000000000001", scale=2))
+                self.assertTrue(down_res.is_error)
+                self.assertEqual(down_res.structured_content["error_code"], "APP_STOPPED")
+        finally:
+            CALLER.reset(token)
+
+    def test_stopped_grok_channel_rejects_image_create_with_zero_queued_tasks(self) -> None:
+        import socket
+        import httpx
+        token = CALLER.set({"user_id": "u-grok", "organization_id": "org-grok"})
+        prev_grok_ch = queue_manager.grok_channel
+        prev_dir = queue_manager.channel_directory
+        prev_auth = queue_manager.google_authorize
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        try:
+            # Closed local port simulates grok-channel scaled to 0/0 in AppCenter
+            dead_client = httpx.Client(timeout=1.0, trust_env=False)
+            try:
+                queue_manager.grok_channel = ImageChannel(
+                    f"http://127.0.0.1:{closed_port}",
+                    "t" * 40,
+                    dead_client,
+                )
+                queue_manager.channel_directory = None
+                queue_manager.google_authorize = lambda project_id, authority=None, *, require_write=True: {
+                    "user_id": "u-grok",
+                    "organization_id": "org-grok",
+                }
+                with patch.dict(os.environ, {"XAI_IMAGE_ENABLED": "true"}), patch.object(tasks, "create") as create_mock:
+                    res = asyncio.run(
+                        image_create(
+                            project_id="prj-grok-stop",
+                            prompt="cyberpunk city",
+                            model="grok-imagine-image-2.0",
+                        )
+                    )
+                    self.assertTrue(res.is_error)
+                    self.assertEqual(res.structured_content["code"], "channel_unavailable")
+                    self.assertEqual(res.structured_content["error_code"], "APP_STOPPED")
+                    create_mock.assert_not_called()
+            finally:
+                dead_client.close()
+        finally:
+            queue_manager.grok_channel = prev_grok_ch
+            queue_manager.channel_directory = prev_dir
+            queue_manager.google_authorize = prev_auth
+            CALLER.reset(token)

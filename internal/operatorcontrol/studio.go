@@ -324,6 +324,7 @@ func RunMain(srv *Server) {
 		log.Fatalf("initialize task ledger failed: %v", err)
 	}
 	defer srv.Close()
+	srv.StartBackground(ctx)
 
 	reg, enabled, err := NewEtcdRegistrarFromEnv(srv.Spec, srv.EffectiveAppVersion(), os.Getenv)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -88,13 +89,17 @@ type TaskRecord struct {
 	IdempotencyKey   string         `json:"idempotencyKey,omitempty"`
 	ParamsDigest     string         `json:"paramsDigest,omitempty"`
 	Status           string         `json:"status"`
-	SourceArtifactID string         `json:"sourceArtifactId,omitempty"`
-	Scale            int            `json:"scale,omitempty"`
-	Creativity       int            `json:"creativity,omitempty"`
-	Params           map[string]any `json:"params,omitempty"`
-	Result           map[string]any `json:"result,omitempty"`
-	CreatedAt        string         `json:"createdAt"`
-	UpdatedAt        string         `json:"updatedAt"`
+	SourceArtifactID   string         `json:"sourceArtifactId,omitempty"`
+	OutputArtifactID   string         `json:"outputArtifactId,omitempty"`
+	ErrorCode          string         `json:"errorCode,omitempty"`
+	Scale              int            `json:"scale,omitempty"`
+	Creativity         int            `json:"creativity,omitempty"`
+	Params             map[string]any `json:"params,omitempty"`
+	Result             map[string]any `json:"result,omitempty"`
+	InputPreviewURL    string         `json:"inputPreviewUrl,omitempty"`
+	OutputPreviewURL   string         `json:"outputPreviewUrl,omitempty"`
+	CreatedAt          string         `json:"createdAt"`
+	UpdatedAt          string         `json:"updatedAt"`
 }
 
 type RuntimeForwarder interface {
@@ -121,6 +126,9 @@ type Server struct {
 	Leases      LeaseClient
 	IsStopped   func(ctx context.Context) bool
 	Execute     func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
+	Authorize   func(ctx context.Context, userID, orgID, projectID, sourceArtifactID string, requireWrite bool) (*ResolvedInput, error)
+	SRExecutor  *ImageSRExecutor
+	Projects    *AppProjectClient
 
 	mu    sync.Mutex
 	seq   int
@@ -130,7 +138,7 @@ type Server struct {
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.1",
+		AppVersion:  "0.2.2",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -145,6 +153,9 @@ func ImageSRSpec() OperatorSpec {
 					"source_artifact_id": map[string]any{"type": "string"},
 					"scale":              map[string]any{"type": "integer", "enum": []int{1, 2, 4}},
 					"creativity":         map[string]any{"type": "integer"},
+					"seed":               map[string]any{"type": "integer"},
+					"repeat_passes":      map[string]any{"type": "integer"},
+					"async":              map[string]any{"type": "boolean"},
 					"request_id":         map[string]any{"type": "string"},
 				},
 				"required": []string{"project_id", "source_artifact_id"},
@@ -156,7 +167,7 @@ func ImageSRSpec() OperatorSpec {
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
-		AppVersion:  "0.2.6",
+		AppVersion:  "0.2.7",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,
@@ -191,7 +202,7 @@ func ImageMossSpec() OperatorSpec {
 func ImageFaceFusionSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-face-fusion",
-		AppVersion:  "0.2.7",
+		AppVersion:  "0.2.8",
 		DisplayName: "FaceFusion 3.9.0",
 		Subtitle:    "高精度身份替换与面部超分修复算子应用。",
 		GPUCount:    1,
@@ -334,13 +345,42 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		body, _ = io.ReadAll(io.LimitReader(r.Body, 64<<10))
 	}
+	if r.Method == http.MethodPost && sub == "warm" && s.SRExecutor != nil && s.SRExecutor.Configured() {
+		status, resp, err := s.SRExecutor.WarmManual(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, "RUNTIME_UNAVAILABLE", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write(resp)
+		return
+	}
+	if r.Method == http.MethodPost && sub == "reclaim" && s.SRExecutor != nil && s.SRExecutor.Configured() {
+		status, resp, err := s.SRExecutor.ReclaimManual(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusBadGateway, "RUNTIME_UNAVAILABLE", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_, _ = w.Write(resp)
+		return
+	}
 	if r.Method == http.MethodPost && sub == "warm" && s.Spec.GPUCount > 0 && s.Leases != nil {
 		grant, err := s.Leases.Acquire(r.Context(), s.Spec.AppID, "warm-"+s.Spec.AppID, s.Spec.GPUCount)
 		if err != nil {
-			writeErr(w, http.StatusConflict, "LEASE_REQUIRED", err.Error())
+			st, code := ErrorCodeOf(err)
+			if code == "" || st >= 500 {
+				st = http.StatusConflict
+				code = "LEASE_REQUIRED"
+			}
+			writeErr(w, st, code, err.Error())
 			return
 		}
-		body, _ = json.Marshal(map[string]any{"leaseId": grant.LeaseID, "gpuCount": grant.GPUCount})
+		body, _ = json.Marshal(map[string]any{"leaseId": grant.LeaseID})
+	} else if r.Method == http.MethodPost && sub == "reclaim" && len(bytes.TrimSpace(body)) == 0 {
+		body = []byte(`{}`)
 	}
 	status, resp, err := s.Runtime.Forward(r.Context(), r.Method, querySub, body)
 	if err != nil {
@@ -401,7 +441,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
-		if s.IsStopped != nil && s.IsStopped(r.Context()) {
+		if s.isStoppedNow(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
 			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
@@ -413,6 +454,8 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		if projectID == "" {
 			if p, ok := raw["projectId"].(string); ok {
 				projectID = strings.TrimSpace(p)
+			} else if p, ok := raw["project_id"].(string); ok {
+				projectID = strings.TrimSpace(p)
 			}
 		}
 		idemKey, _ := raw["idempotencyKey"].(string)
@@ -420,8 +463,9 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		if params == nil {
 			params = cloneWithoutKeys(raw, "projectId", "idempotencyKey", "params")
 		}
+		var srcArt string
 		if s.Spec.AppID == "image-sr" {
-			srcArt, _ := raw["sourceArtifactId"].(string)
+			srcArt, _ = raw["sourceArtifactId"].(string)
 			if srcArt == "" {
 				srcArt, _ = params["source_artifact_id"].(string)
 			}
@@ -432,15 +476,20 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "sourceArtifactId is required")
 				return
 			}
-			params["sourceArtifactId"] = strings.TrimSpace(srcArt)
+			srcArt = strings.TrimSpace(srcArt)
+			params["sourceArtifactId"] = srcArt
 		}
-		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(idemKey), params)
+		asyncFlag := true
+		if wv, ok := raw["wait"].(bool); ok && wv {
+			asyncFlag = false
+		}
+		if av, ok := raw["async"].(bool); ok {
+			asyncFlag = av
+		}
+		rec, replayed, err := s.submitTaskWithOptions(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(idemKey), srcArt, params, asyncFlag)
 		if err != nil {
-			if errors.Is(err, ErrIdempotencyConflict) {
-				writeErr(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
-				return
-			}
-			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			st, code := ErrorCodeOf(err)
+			writeErr(w, st, code, err.Error())
 			return
 		}
 		code := http.StatusCreated
@@ -461,6 +510,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
+		s.populateTaskPreviews(&rec)
 		writeJSON(w, http.StatusOK, rec)
 		return
 	}
@@ -508,11 +558,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		userID := strings.TrimSpace(r.Header.Get("X-User-Id"))
 		orgID := strings.TrimSpace(r.Header.Get("X-Organization-Id"))
 		if userID == "" || orgID == "" {
-			writeJSON(w, http.StatusForbidden, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32001, "message": "PERMISSION_DENIED"}})
+			writeMCPToolError(w, http.StatusForbidden, rpc.ID, "PERMISSION_DENIED", "verified caller identity required")
 			return
 		}
-		if s.IsStopped != nil && s.IsStopped(r.Context()) {
-			writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32002, "message": "APP_STOPPED"}})
+		if s.isStoppedNow(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
+			writeMCPToolError(w, http.StatusConflict, rpc.ID, "APP_STOPPED", "application is stopped")
 			return
 		}
 		var call struct {
@@ -520,7 +571,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Arguments map[string]any `json:"arguments"`
 		}
 		if err := json.Unmarshal(rpc.Params, &call); err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
+			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "UNKNOWN_TOOL", "unknown tool")
 			return
 		}
 		var matched *ToolSpec
@@ -531,33 +582,35 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if matched == nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
+			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "UNKNOWN_TOOL", "unknown tool")
 			return
 		}
 		for _, reqField := range matched.RequiredFields {
 			v, ok := call.Arguments[reqField]
 			if !ok || v == nil || (isString(v) && strings.TrimSpace(v.(string)) == "") {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32602, "message": reqField + " is required"}})
+				writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", reqField+" is required")
 				return
 			}
 		}
 		projectID, _ := call.Arguments["project_id"].(string)
 		if hdrProj := strings.TrimSpace(r.Header.Get("X-Project-Id")); hdrProj != "" && projectID != "" && hdrProj != projectID {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32602, "message": "project_scope_mismatch"}})
+			writeMCPToolError(w, http.StatusBadRequest, rpc.ID, "INVALID_ARGUMENT", "project_scope_mismatch")
 			return
 		}
 		idemKey, _ := call.Arguments["request_id"].(string)
 		if idemKey == "" {
 			idemKey, _ = call.Arguments["idempotency_key"].(string)
 		}
-		params := cloneWithoutKeys(call.Arguments, "request_id", "idempotency_key")
-		rec, _, err := s.submitTask(r.Context(), "mcp", userID, orgID, strings.TrimSpace(projectID), strings.TrimSpace(idemKey), params)
+		srcArt, _ := call.Arguments["source_artifact_id"].(string)
+		asyncMode := false
+		if av, ok := call.Arguments["async"].(bool); ok && av {
+			asyncMode = true
+		}
+		params := cloneWithoutKeys(call.Arguments, "request_id", "idempotency_key", "async")
+		rec, _, err := s.submitTaskWithOptions(r.Context(), "mcp", userID, orgID, strings.TrimSpace(projectID), strings.TrimSpace(idemKey), strings.TrimSpace(srcArt), params, asyncMode)
 		if err != nil {
-			if errors.Is(err, ErrIdempotencyConflict) {
-				writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32009, "message": "IDEMPOTENCY_CONFLICT"}})
-				return
-			}
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
+			st, code := ErrorCodeOf(err)
+			writeMCPToolError(w, st, rpc.ID, code, err.Error())
 			return
 		}
 		res := map[string]any{
@@ -566,16 +619,23 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"status":          rec.Status,
 			"operator_app_id": s.Spec.AppID,
 			"tool":            matched.Name,
+			"project_id":      rec.ProjectID,
 			"created_at":      rec.CreatedAt,
 		}
 		for k, v := range rec.Result {
 			res[k] = v
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"jsonrpc": "2.0",
-			"id":      rpc.ID,
-			"result":  res,
-		})
+		isErr := rec.Status == "failed"
+		if isErr && rec.ErrorCode != "" {
+			res["code"] = rec.ErrorCode
+			res["error_code"] = rec.ErrorCode
+			res["error"] = map[string]any{"code": rec.ErrorCode, "message": fmt.Sprintf("%v", rec.Result["error"])}
+		}
+		httpStatus := http.StatusOK
+		if isErr && rec.ErrorCode == "APP_STOPPED" {
+			httpStatus = http.StatusConflict
+		}
+		writeMCPToolResult(w, httpStatus, rpc.ID, res, isErr)
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "method not found"}})
 	}
@@ -600,11 +660,33 @@ func populateImageSRFields(rec *TaskRecord, params map[string]any) {
 }
 
 func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectID, idemKey string, params map[string]any) (TaskRecord, bool, error) {
+	srcArt := ""
+	if params != nil {
+		if v, ok := params["source_artifact_id"].(string); ok && v != "" {
+			srcArt = v
+		} else if v, ok := params["sourceArtifactId"].(string); ok && v != "" {
+			srcArt = v
+		}
+	}
+	return s.submitTaskWithOptions(ctx, source, userID, orgID, projectID, idemKey, srcArt, params, false)
+}
+
+func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgID, projectID, idemKey, srcArt string, params map[string]any, asyncMode bool) (TaskRecord, bool, error) {
+	// Pre-admission project & organization ACL check (S10 hard gate: 0 ledger rows inserted on 403/404).
+	var resolved *ResolvedInput
+	if s.Authorize != nil {
+		var authErr error
+		resolved, authErr = s.Authorize(ctx, userID, orgID, projectID, srcArt, true)
+		if authErr != nil {
+			return TaskRecord{}, false, authErr
+		}
+	}
+
 	digest := computeDigest(params)
 	buildRecord := func(seq int64) TaskRecord {
-		now := time.Now().UTC().Format(time.RFC3339)
+		now := nowRFC3339()
 		rec := TaskRecord{
-			TaskID:         s.Spec.AppID + "-" + time.Now().UTC().Format("20060102150405") + "-" + string(rune('a'+int(seq%26))),
+			TaskID:         fmt.Sprintf("%s-%s-%04d", s.Spec.AppID, time.Now().UTC().Format("20060102150405"), seq),
 			AppID:          s.Spec.AppID,
 			Source:         source,
 			UserID:         userID,
@@ -625,76 +707,227 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 		return rec
 	}
 
+	var rec TaskRecord
+	var replayed bool
 	if s.Store != nil {
-		rec, replayed, err := s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
+		var err error
+		rec, replayed, err = s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
 		if err != nil || replayed {
 			return rec, replayed, err
 		}
-		if s.Execute != nil {
-			var lease *LeaseGrant
-			if s.Spec.GPUCount > 0 && s.Leases != nil {
-				g, lErr := s.Leases.Acquire(ctx, s.Spec.AppID, rec.TaskID, s.Spec.GPUCount)
-				if lErr == nil {
-					lease = &g
-					defer func() { _ = s.Leases.Release(ctx, g.LeaseID) }()
-				}
-			}
-			out, execErr := s.Execute(ctx, rec, lease)
-			if execErr != nil {
-				rec.Status = "failed"
-				rec.Result = map[string]any{"error": execErr.Error()}
-			} else {
-				rec.Status = "succeeded"
-				rec.Result = out
-			}
-			rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			_ = s.Store.Update(ctx, rec)
-		}
-		return rec, false, nil
-	}
-
-	s.mu.Lock()
-	if idemKey != "" {
-		for _, t := range s.tasks {
-			if t.OrganizationID == orgID && t.ProjectID == projectID && t.IdempotencyKey == idemKey {
-				if t.ParamsDigest != digest {
-					s.mu.Unlock()
-					return TaskRecord{}, false, ErrIdempotencyConflict
-				}
-				s.mu.Unlock()
-				return t, true, nil
-			}
-		}
-	}
-	s.seq++
-	rec := buildRecord(int64(s.seq))
-	s.tasks = append(s.tasks, rec)
-	idx := len(s.tasks) - 1
-	s.mu.Unlock()
-
-	if s.Execute != nil {
-		var lease *LeaseGrant
-		if s.Spec.GPUCount > 0 && s.Leases != nil {
-			g, err := s.Leases.Acquire(ctx, s.Spec.AppID, rec.TaskID, s.Spec.GPUCount)
-			if err == nil {
-				lease = &g
-				defer func() { _ = s.Leases.Release(ctx, g.LeaseID) }()
-			}
-		}
-		out, execErr := s.Execute(ctx, rec, lease)
+	} else {
 		s.mu.Lock()
-		if execErr != nil {
-			rec.Status = "failed"
-			rec.Result = map[string]any{"error": execErr.Error()}
-		} else {
-			rec.Status = "succeeded"
-			rec.Result = out
+		if idemKey != "" {
+			for _, t := range s.tasks {
+				if t.OrganizationID == orgID && t.ProjectID == projectID && t.IdempotencyKey == idemKey {
+					if t.ParamsDigest != digest {
+						s.mu.Unlock()
+						return TaskRecord{}, false, ErrIdempotencyConflict
+					}
+					s.mu.Unlock()
+					return t, true, nil
+				}
+			}
 		}
-		rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		s.tasks[idx] = rec
+		s.seq++
+		rec = buildRecord(int64(s.seq))
+		s.tasks = append(s.tasks, rec)
 		s.mu.Unlock()
 	}
+
+	if s.SRExecutor != nil && s.SRExecutor.Configured() {
+		if asyncMode {
+			bgCtx := context.WithoutCancel(ctx)
+			go func() {
+				_, _ = s.SRExecutor.RunTask(bgCtx, s, rec, resolved)
+			}()
+			return rec, false, nil
+		}
+		doneRec, execErr := s.SRExecutor.RunTask(ctx, s, rec, resolved)
+		if execErr != nil && errors.Is(execErr, ErrAppStopped) {
+			return doneRec, false, ErrAppStopped
+		}
+		return doneRec, false, nil
+	}
+
+	if s.Execute != nil {
+		runExec := func(runCtx context.Context) TaskRecord {
+			var lease *LeaseGrant
+			if s.Spec.GPUCount > 0 && s.Leases != nil {
+				g, lErr := s.Leases.Acquire(runCtx, s.Spec.AppID, rec.TaskID, s.Spec.GPUCount)
+				if lErr != nil {
+					_, code := ErrorCodeOf(lErr)
+					return s.markTaskFailed(runCtx, rec, firstNonEmpty(code, "LEASE_FAILED"), lErr.Error())
+				}
+				lease = &g
+				defer func() { _ = s.Leases.Release(runCtx, g.LeaseID) }()
+			}
+			rec.Status = "running"
+			rec.UpdatedAt = nowRFC3339()
+			s.saveTask(runCtx, rec)
+
+			out, execErr := s.Execute(runCtx, rec, lease)
+			if execErr != nil {
+				_, code := ErrorCodeOf(execErr)
+				return s.markTaskFailed(runCtx, rec, firstNonEmpty(code, "EXECUTION_FAILED"), execErr.Error())
+			}
+			rec.Status = "succeeded"
+			rec.Result = out
+			if out != nil {
+				if aid, ok := out["output_artifact_id"].(string); ok && aid != "" {
+					rec.OutputArtifactID = aid
+				} else if aid, ok := out["artifact_id"].(string); ok && aid != "" {
+					rec.OutputArtifactID = aid
+				}
+			}
+			rec.UpdatedAt = nowRFC3339()
+			s.saveTask(runCtx, rec)
+			return rec
+		}
+		if asyncMode {
+			bgCtx := context.WithoutCancel(ctx)
+			go func() { _ = runExec(bgCtx) }()
+			return rec, false, nil
+		}
+		rec = runExec(ctx)
+	}
 	return rec, false, nil
+}
+
+func (s *Server) isStoppedNow(ctx context.Context) bool {
+	return s != nil && s.IsStopped != nil && s.IsStopped(ctx)
+}
+
+func (s *Server) saveTask(ctx context.Context, rec TaskRecord) {
+	if rec.Result != nil {
+		if aid, ok := rec.Result["output_artifact_id"].(string); ok && aid != "" {
+			rec.OutputArtifactID = aid
+		} else if aid, ok := rec.Result["artifact_id"].(string); ok && aid != "" {
+			rec.OutputArtifactID = aid
+		}
+	}
+	if s.Store != nil {
+		_ = s.Store.Update(ctx, rec)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.tasks {
+		if s.tasks[i].TaskID == rec.TaskID {
+			s.tasks[i] = rec
+			return
+		}
+	}
+}
+
+func (s *Server) markTaskFailed(ctx context.Context, rec TaskRecord, code, message string) TaskRecord {
+	rec.Status = "failed"
+	rec.ErrorCode = code
+	rec.Result = map[string]any{
+		"error":      code + ": " + message,
+		"error_code": code,
+		"code":       code,
+		"message":    message,
+	}
+	rec.UpdatedAt = nowRFC3339()
+	s.saveTask(ctx, rec)
+	return rec
+}
+
+func (s *Server) HasQueuedTasks(ctx context.Context) bool {
+	if s.Store != nil {
+		ok, err := s.Store.HasQueued(ctx)
+		return err == nil && ok
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, t := range s.tasks {
+		if t.Status == "queued" {
+			return true
+		}
+	}
+	return false
+}
+
+// FailQueuedTasks immediately marks all unleased queued tasks as failed with APP_STOPPED,
+// leaving any running leased tasks untouched to finish and write back (D2 / S7).
+func (s *Server) FailQueuedTasks(ctx context.Context, code, message string) int {
+	if s.Store != nil {
+		n, _ := s.Store.FailQueued(ctx, code, message)
+		return n
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := nowRFC3339()
+	n := 0
+	for i := range s.tasks {
+		if s.tasks[i].Status != "queued" {
+			continue
+		}
+		if s.tasks[i].Result != nil {
+			if lid, _ := s.tasks[i].Result["lease_id"].(string); lid != "" {
+				continue
+			}
+		}
+		s.tasks[i].Status = "failed"
+		s.tasks[i].ErrorCode = code
+		s.tasks[i].Result = map[string]any{
+			"error":      code + ": " + message,
+			"error_code": code,
+			"code":       code,
+			"message":    message,
+		}
+		s.tasks[i].UpdatedAt = now
+		n++
+	}
+	return n
+}
+
+func (s *Server) StartBackground(ctx context.Context) {
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if s.HasQueuedTasks(ctx) && s.isStoppedNow(ctx) {
+					s.FailQueuedTasks(ctx, "APP_STOPPED", "application is stopped")
+				}
+			}
+		}
+	}()
+}
+
+func (s *Server) populateTaskPreviews(rec *TaskRecord) {
+	if rec == nil || rec.Status != "succeeded" {
+		return
+	}
+	if rec.InputPreviewURL == "" && s.Projects != nil && rec.SourceArtifactID != "" {
+		rec.InputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, rec.SourceArtifactID, 640)
+	}
+	outID := rec.OutputArtifactID
+	if outID == "" && rec.Result != nil {
+		if v, ok := rec.Result["output_artifact_id"].(string); ok && v != "" {
+			outID = v
+		} else if v, ok := rec.Result["artifact_id"].(string); ok && v != "" {
+			outID = v
+		}
+	}
+	if outID != "" {
+		rec.OutputArtifactID = outID
+	}
+	if rec.OutputPreviewURL == "" && s.Projects != nil && outID != "" {
+		rec.OutputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, outID, 640)
+	}
+	if rec.OutputPreviewURL == "" && rec.Result != nil {
+		if localOut, ok := rec.Result["local_output_path"].(string); ok && localOut != "" {
+			if b, err := os.ReadFile(localOut); err == nil {
+				rec.OutputPreviewURL = BuildPreviewDataURL(b, 640)
+			}
+		}
+	}
 }
 
 func (s *Server) listTasks(ctx context.Context, orgID, projectID string) ([]TaskRecord, error) {
@@ -806,8 +1039,57 @@ func computeDigest(params map[string]any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func nowRFC3339() string {
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+func wrapMCPCallToolResult(structured map[string]any, isError bool) map[string]any {
+	if structured == nil {
+		structured = map[string]any{}
+	}
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		raw = []byte("{}")
+	}
+	return map[string]any{
+		"content": []map[string]any{
+			{"type": "text", "text": string(raw)},
+		},
+		"structuredContent": structured,
+		"isError":           isError,
+	}
+}
+
+func writeMCPToolResult(w http.ResponseWriter, status int, id any, structured map[string]any, isError bool) {
+	writeJSON(w, status, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"result":  wrapMCPCallToolResult(structured, isError),
+	})
+}
+
+func writeMCPToolError(w http.ResponseWriter, status int, id any, code, message string) {
+	if code == "" {
+		code = "INTERNAL_ERROR"
+	}
+	if status <= 0 {
+		status = http.StatusInternalServerError
+	}
+	structured := map[string]any{
+		"status":     "failed",
+		"code":       code,
+		"error_code": code,
+		"error": map[string]any{
+			"code":      code,
+			"message":   message,
+			"retryable": status >= 500,
+		},
+	}
+	writeMCPToolResult(w, status, id, structured, true)
+}
+
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]any{"code": code, "errorCode": code, "message": msg})
+	writeJSON(w, status, map[string]any{"code": code, "errorCode": code, "error_code": code, "message": msg})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

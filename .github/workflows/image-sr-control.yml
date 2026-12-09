@@ -20,7 +20,7 @@ concurrency:
 
 env:
   SERVICE: image-sr-control
-  VERSION: 0.2.1
+  VERSION: 0.2.2
 
 jobs:
   build:

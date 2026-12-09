@@ -29,6 +29,8 @@ type TaskStore interface {
 	Update(ctx context.Context, rec TaskRecord) error
 	List(ctx context.Context, orgID, projectID string) ([]TaskRecord, error)
 	Get(ctx context.Context, orgID, taskID string) (TaskRecord, bool, error)
+	FailQueued(ctx context.Context, code, message string) (int, error)
+	HasQueued(ctx context.Context) (bool, error)
 	Close()
 }
 
@@ -317,3 +319,61 @@ func (s *PostgresTaskStore) Get(ctx context.Context, orgID, taskID string) (Task
 	}
 	return rec, true, nil
 }
+
+func (s *PostgresTaskStore) HasQueued(ctx context.Context) (bool, error) {
+	q := fmt.Sprintf(`SELECT record_json FROM %s WHERE status = $1 LIMIT 1`, s.table)
+	var raw []byte
+	err := s.db.QueryRow(ctx, q, "queued").Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(raw) > 0, nil
+}
+
+func (s *PostgresTaskStore) FailQueued(ctx context.Context, code, message string) (int, error) {
+	q := fmt.Sprintf(`SELECT record_json FROM %s WHERE status = $1 ORDER BY seq ASC LIMIT 500`, s.table)
+	rows, err := s.db.Query(ctx, q, "queued")
+	if err != nil {
+		return 0, err
+	}
+	var queued []TaskRecord
+	for rows.Next() {
+		var raw []byte
+		if sErr := rows.Scan(&raw); sErr != nil {
+			rows.Close()
+			return 0, sErr
+		}
+		var rec TaskRecord
+		if json.Unmarshal(raw, &rec) == nil && rec.Status == "queued" {
+			queued = append(queued, rec)
+		}
+	}
+	rows.Close()
+
+	now := nowRFC3339()
+	count := 0
+	for _, rec := range queued {
+		if rec.Result != nil {
+			if lid, _ := rec.Result["lease_id"].(string); lid != "" {
+				continue
+			}
+		}
+		rec.Status = "failed"
+		rec.ErrorCode = code
+		rec.Result = map[string]any{
+			"error":      code + ": " + message,
+			"error_code": code,
+			"code":       code,
+			"message":    message,
+		}
+		rec.UpdatedAt = now
+		if uErr := s.Update(ctx, rec); uErr == nil {
+			count++
+		}
+	}
+	return count, nil
+}
+

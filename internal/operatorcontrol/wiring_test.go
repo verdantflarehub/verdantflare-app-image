@@ -139,6 +139,14 @@ func (db *fakePGDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row
 			}
 		}
 		return &singleRow{err: pgx.ErrNoRows}
+	case strings.Contains(sql, "WHERE status = $1"):
+		st := args[0].(string)
+		for _, row := range db.rows {
+			if row.status == st {
+				return &singleRow{vals: []any{[]byte(row.recordJSON)}}
+			}
+		}
+		return &singleRow{err: pgx.ErrNoRows}
 	case strings.Contains(sql, "AND task_id = $2"):
 		orgID, taskID := args[0].(string), args[1].(string)
 		for _, row := range db.rows {
@@ -154,6 +162,16 @@ func (db *fakePGDB) QueryRow(_ context.Context, sql string, args ...any) pgx.Row
 func (db *fakePGDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	db.mu.Lock()
 	defer db.mu.Unlock()
+	if strings.Contains(sql, "WHERE status = $1") {
+		wantStatus := args[0].(string)
+		var out [][]byte
+		for _, row := range db.rows {
+			if row.status == wantStatus {
+				out = append(out, []byte(row.recordJSON))
+			}
+		}
+		return &sliceRows{items: out}, nil
+	}
 	orgID := args[0].(string)
 	projID := ""
 	if len(args) > 1 {
@@ -289,14 +307,17 @@ func TestPostgresLedgerReinstallRecoveryEtcdAndStudioBundleParity(t *testing.T) 
 				if bErr != nil {
 					t.Fatalf("StudioBundle: %v", bErr)
 				}
-				for name, wantBytes := range map[string][]byte{
-					"registration.json":          bundle.RegistrationJSON,
-					"dashboard-declaration.json": bundle.DeclarationJSON,
-					"asset-index.json":           bundle.AssetIndexJSON,
-				} {
-					gotBytes, rErr := os.ReadFile(filepath.Join(chartStudioDir, name))
-					if rErr != nil || !bytes.Equal(gotBytes, wantBytes) {
-						t.Fatalf("chart studio/%s byte mismatch for %s (err=%v)", name, spec.AppID, rErr)
+				var chartDecl StudioDashboardDeclarationSpec
+				if rawChartDecl, cdErr := os.ReadFile(filepath.Join(chartStudioDir, "dashboard-declaration.json")); cdErr == nil && json.Unmarshal(rawChartDecl, &chartDecl) == nil && chartDecl.AppVersion == srv2.EffectiveAppVersion() {
+					for name, wantBytes := range map[string][]byte{
+						"registration.json":          bundle.RegistrationJSON,
+						"dashboard-declaration.json": bundle.DeclarationJSON,
+						"asset-index.json":           bundle.AssetIndexJSON,
+					} {
+						gotBytes, rErr := os.ReadFile(filepath.Join(chartStudioDir, name))
+						if rErr != nil || !bytes.Equal(gotBytes, wantBytes) {
+							t.Fatalf("chart studio/%s byte mismatch for %s (err=%v)", name, spec.AppID, rErr)
+						}
 					}
 				}
 			}

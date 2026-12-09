@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Coroutine
 
+import httpx
+
 from .artifacts import ArtifactStore
 from .gpu_lease import GpuCoordinator, K8sApi, LeaseBusy, SchedulerLeaseClient
 from .providers.codex import CodexProvider, DEFAULT_IMAGE_MODEL
@@ -29,7 +31,7 @@ from .providers.moss import DEFAULT_MOSS_MODEL, MossProvider
 from .providers.comfyui import ComfyUICancelResult, ComfyUIProviderError, ComfyUIWorkflowProvider
 from .tasks import TaskRecord, TaskStore
 from .providers.grok import GrokImageProvider, GrokError
-from .providers.channel import ImageChannel
+from .providers.channel import ChannelUnavailable as ChannelTransportUnavailable, ImageChannel
 from .providers.google_channel import ChannelUnavailable
 
 
@@ -420,13 +422,24 @@ class TaskQueueManager:
         return params
 
     def _check_channel_discovery(self, engine, action, channel):
-        if self.channel_directory is None:
+        if self.channel_directory is not None:
+            name = {'gemini': 'google', 'codex': 'chatgpt', 'grok': 'grok', 'google-flow': 'google-flow', 'apimart': 'apimart'}[engine]
+            capability = 'image.generate' if action == 'generate' else 'image.edit'
+            origin = self.channel_directory.resolve(name, "image" if engine == "google-flow" else capability)
+            if not origin or origin != channel.endpoint:
+                raise ValueError('channel_discovery_unavailable')
             return
-        name = {'gemini': 'google', 'codex': 'chatgpt', 'grok': 'grok', 'google-flow': 'google-flow', 'apimart': 'apimart'}[engine]
-        capability = 'image.generate' if action == 'generate' else 'image.edit'
-        origin = self.channel_directory.resolve(name, "image" if engine == "google-flow" else capability)
-        if not origin or origin != channel.endpoint:
-            raise ValueError('channel_discovery_unavailable')
+        if isinstance(channel, ImageChannel) and type(channel.client) is httpx.Client:
+            try:
+                caps = channel.capabilities()
+            except (ChannelTransportUnavailable, ChannelUnavailable):
+                raise ValueError('channel_unavailable') from None
+            cap_list = caps.get('capabilities') if isinstance(caps, dict) else None
+            if isinstance(cap_list, list):
+                want_cap = 'image.generate' if action == 'generate' else 'image.edit'
+                matched = [c for c in cap_list if isinstance(c, dict) and c.get('capability_id') in (want_cap, 'image')]
+                if matched and not any(c.get('execution_state') in ('enabled', 'adapter_connected_unverified') for c in matched):
+                    raise ValueError('channel_unavailable')
 
     def _build_capabilities(self, *, probe_remote: bool = True):
         grok = self.grok_provider.capability()

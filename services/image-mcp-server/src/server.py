@@ -499,6 +499,52 @@ def _result(value: dict[str, Any], *, is_error: bool = False) -> types.CallToolR
     )
 
 
+def _infer_engine_from_model(engine: str, model: str | None) -> str:
+    raw_engine = (engine or "codex").strip()
+    if raw_engine != "codex" or not model:
+        return raw_engine
+    m = str(model).strip()
+    ml = m.lower()
+    if m in ("midjourney-v8.2", "midjourney-niji-8"):
+        return "apimart"
+    if m.startswith("comfyui:"):
+        return "comfyui"
+    if ml in ("moss-image", "moss-image-sft", DEFAULT_MOSS_MODEL.lower()):
+        return "moss-image"
+    if ml.startswith("grok"):
+        return "grok"
+    if ml.startswith("gemini") or ml in ("nano2", "nano2.1", "nano3"):
+        return "gemini"
+    return raw_engine
+
+
+_STOPPED_CHANNEL_CODES = frozenset({
+    "channel_discovery_unavailable",
+    "channel_unavailable",
+    "channel_disabled",
+    "channel_not_configured",
+})
+
+
+def _channel_stopped_result(engine: str, reason_code: str) -> types.CallToolResult:
+    return _result(
+        {
+            "status": "failed",
+            "code": "channel_unavailable",
+            "error_code": "APP_STOPPED",
+            "channel": engine,
+            "error": {
+                "code": "channel_unavailable",
+                "error_code": "APP_STOPPED",
+                "reason_code": reason_code,
+                "message": f"Channel '{engine}' is stopped or unavailable for new submissions (APP_STOPPED).",
+                "retryable": False,
+            },
+        },
+        is_error=True,
+    )
+
+
 async def _forward_to_operator_mcp(
     operator_mcp_url: str,
     canonical_tool: str,
@@ -523,7 +569,7 @@ async def _forward_to_operator_mcp(
         },
     }).encode("utf-8")
 
-    headers: dict[str, str] = {"Content-Type": "application/json"}
+    headers: dict[str, str] = {"Content-Type": "application/json", "X-Request-Id": effective_request_id}
     if project_id:
         headers["X-Project-Id"] = project_id
     caller = CALLER.get()
@@ -541,32 +587,66 @@ async def _forward_to_operator_mcp(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with urllib.request.urlopen(req, timeout=180) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raw_err = exc.read().decode("utf-8", errors="replace")
             try:
                 return exc.code, json.loads(raw_err)
             except Exception:
-                return exc.code, {"error": {"message": raw_err or "APP_STOPPED"}}
+                return exc.code, {"error": {"code": "APP_STOPPED" if exc.code in (409, 503) else "OPERATOR_ERROR", "message": raw_err or "APP_STOPPED"}}
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return 409, {
+                "error": {
+                    "code": "APP_STOPPED",
+                    "message": f"APP_STOPPED: operator endpoint unavailable ({exc})",
+                }
+            }
 
     status_code, body = await asyncio.to_thread(_post_rpc)
-    if status_code >= 400 or "error" in body:
-        err_obj = body.get("error")
-        err_msg = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "")) or f"operator error ({status_code})"
+    raw_result = body.get("result")
+    call_is_error = False
+    structured: dict[str, Any] = {}
+    if isinstance(raw_result, dict):
+        call_is_error = bool(raw_result.get("isError") is True)
+        if isinstance(raw_result.get("structuredContent"), dict):
+            structured = dict(raw_result["structuredContent"])
+        elif "content" not in raw_result:
+            structured = dict(raw_result)
+
+    if status_code >= 400 or "error" in body or call_is_error or structured.get("status") == "failed":
+        err_obj = body.get("error") or structured.get("error")
+        err_msg = ""
+        err_code = ""
+        if isinstance(err_obj, dict):
+            err_msg = str(err_obj.get("message") or "")
+            raw_c = err_obj.get("code")
+            if isinstance(raw_c, str) and raw_c:
+                err_code = raw_c
+        elif err_obj:
+            err_msg = str(err_obj)
+        if not err_code:
+            err_code = str(structured.get("error_code") or structured.get("code") or "")
+        if not err_msg:
+            err_msg = err_code or f"operator error ({status_code})"
+        if "APP_STOPPED" in err_msg or "APP_STOPPED" in err_code:
+            err_code = "APP_STOPPED"
+        elif not err_code:
+            err_code = "OPERATOR_ERROR"
         return _result(
             {
+                "status": "failed",
+                "code": err_code,
                 "error": err_msg,
-                "error_code": "APP_STOPPED" if "APP_STOPPED" in err_msg else "OPERATOR_ERROR",
+                "error_code": err_code,
                 "deprecated_alias": True,
                 "canonical_tool": canonical_tool,
             },
             is_error=True,
         )
-    res = dict(body.get("result") or {})
-    res["deprecated_alias"] = True
-    res["canonical_tool"] = canonical_tool
-    return _result(res)
+    structured["deprecated_alias"] = True
+    structured["canonical_tool"] = canonical_tool
+    return _result(structured)
 
 
 def _maintenance_response(tool):
@@ -799,12 +879,7 @@ async def image_generate(
     - background: "auto", "transparent" (纯净透明通道，输出 PNG), "opaque"
     - instructions: 传递给上游主控中介模型的系统指令 (默认注入逐字直传规范)
     """
-    if model in ("midjourney-v8.2", "midjourney-niji-8") and engine == "codex":
-        engine = "apimart"
-    if model and str(model).strip().startswith("comfyui:") and engine == "codex":
-        engine = "comfyui"
-    if model and str(model).strip().lower() in ("moss-image", "moss-image-sft", DEFAULT_MOSS_MODEL.lower()) and engine == "codex":
-        engine = "moss-image"
+    engine = _infer_engine_from_model(engine, model)
     if engine.lower() == "moss-image":
         moss_operator_url = os.environ.get("IMAGEMOSS_OPERATOR_MCP_URL", "").strip()
         if moss_operator_url:
@@ -936,7 +1011,12 @@ async def image_generate(
         params["session_mode"] = str(session_mode).strip()
     if allow_multi_image is not None:
         params["allow_multi_image"] = bool(allow_multi_image)
-    params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    try:
+        params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    except ValueError as exc:
+        if str(exc) in _STOPPED_CHANNEL_CODES:
+            return _channel_stopped_result(engine, str(exc))
+        raise
     task = await _submit_task(
         project_id, idempotency_key, engine, params.get("model") or resolved_model, "generate", params,
         batch_id=_admitted_batch.get(),
@@ -1020,6 +1100,7 @@ async def image_create(
     支持传入 session_id / continue_from_task_id / session_mode（auto/ws_native/history_replay）在 ChatGPT 渠道内续接同一会话上下文。
     """
     import uuid
+    inferred_engine = _infer_engine_from_model(engine, model)
     if engine in ("grok", "google-flow") and not idempotency_key:
         raise ValueError("idempotency_key_required")
     actual_idem = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
@@ -1027,7 +1108,7 @@ async def image_create(
         project_id=project_id,
         idempotency_key=actual_idem,
         prompt=prompt,
-        engine=engine,
+        engine=inferred_engine,
         model=model,
         aspect_ratio=aspect_ratio,
         resolution=resolution,
@@ -1241,10 +1322,7 @@ async def image_edit(
     - background: "auto", "transparent" (扣除背景生成透明底), "opaque"
     - quality: "auto", "low", "medium", "high", "xhigh", "max"
     """
-    if model in ("midjourney-v8.2", "midjourney-niji-8") and engine == "codex":
-        engine = "apimart"
-    if model and str(model).strip().startswith("comfyui:") and engine == "codex":
-        engine = "comfyui"
+    engine = _infer_engine_from_model(engine, model)
     if moss_mode is not None and engine.lower() != "moss-image":
         raise ValueError("INVALID_ARGUMENT: moss_mode requires moss-image")
     resolved_model = model or (
@@ -1300,7 +1378,12 @@ async def image_edit(
         params["session_mode"] = str(session_mode).strip()
     if allow_multi_image is not None:
         params["allow_multi_image"] = bool(allow_multi_image)
-    params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    try:
+        params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    except ValueError as exc:
+        if str(exc) in _STOPPED_CHANNEL_CODES:
+            return _channel_stopped_result(engine, str(exc))
+        raise
     task = await _submit_task(project_id, idempotency_key, engine, params.get("model") or resolved_model, "edit", params)
 
     if wait_seconds is not None and float(wait_seconds) > 0:
@@ -1340,10 +1423,7 @@ async def image_inpaint(
     prompt 描述修改范围、材质尺度和保留项；质感清理保留真实细节、光线与场次状态。
     生成后检查遮罩边缘及周围内容，不保证无痕或像素级不变。
     """
-    if model in ("midjourney-v8.2", "midjourney-niji-8") and engine == "codex":
-        engine = "apimart"
-    if model and str(model).strip().startswith("comfyui:") and engine == "codex":
-        engine = "comfyui"
+    engine = _infer_engine_from_model(engine, model)
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
          "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2"}.get(engine.lower(), "")
@@ -1374,7 +1454,12 @@ async def image_inpaint(
         params["budget_limit"] = effective_budget
     if budget_unit is not None:
         params["budget_unit"] = budget_unit
-    params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    try:
+        params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+    except ValueError as exc:
+        if str(exc) in _STOPPED_CHANNEL_CODES:
+            return _channel_stopped_result(engine, str(exc))
+        raise
     task = await _submit_task(project_id, idempotency_key, engine, params.get("model") or resolved_model, "inpaint", params)
 
     if wait_seconds is not None and float(wait_seconds) > 0:
@@ -1544,16 +1629,19 @@ async def image_upscale(
     operator_mcp_url = os.environ.get("IMAGESR_OPERATOR_MCP_URL", "").strip()
     if operator_mcp_url:
         effective_request_id = (request_id or "").strip() or uuid.uuid4().hex
+        sr_args: dict[str, Any] = {
+            "project_id": project_id,
+            "source_artifact_id": source_artifact_id,
+            "scale": scale,
+            "creativity": creativity,
+            "request_id": effective_request_id,
+        }
+        if seed is not None:
+            sr_args["seed"] = seed
         return await _forward_to_operator_mcp(
             operator_mcp_url,
             "imagesr.upscale",
-            {
-                "project_id": project_id,
-                "source_artifact_id": source_artifact_id,
-                "scale": scale,
-                "creativity": creativity,
-                "request_id": effective_request_id,
-            },
+            sr_args,
             project_id=project_id,
             request_id=effective_request_id,
         )

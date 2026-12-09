@@ -26,9 +26,20 @@
     .icon-btn.danger { color: var(--danger); }
     .strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
     .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+    .card.selectable { cursor: pointer; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+    .card.selectable.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(8,126,96,0.18); }
     .stack { display: flex; flex-direction: column; gap: 14px; }
-    .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; }
+    .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
     .compare-stage { margin-bottom: 14px; }
+    .split-wrap { position: relative; width: 100%; max-width: 760px; margin: 10px auto 0; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); background: #101613; user-select: none; }
+    .split-wrap img { display: block; width: 100%; max-height: 440px; object-fit: contain; background: #101613; }
+    .split-overlay { position: absolute; inset: 0; pointer-events: none; clip-path: inset(0 50% 0 0); }
+    .split-divider { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #ffffff; box-shadow: 0 0 8px rgba(0,0,0,0.55); pointer-events: none; transform: translateX(-1px); }
+    .split-badge { position: absolute; top: 10px; padding: 3px 8px; border-radius: 6px; background: rgba(15,20,17,0.75); color: #fff; font-size: 11.5px; pointer-events: none; }
+    .split-badge.left { left: 10px; }
+    .split-badge.right { right: 10px; }
+    .split-controls { display: flex; align-items: center; gap: 10px; max-width: 760px; margin: 10px auto 0; }
+    .split-range { flex: 1; accent-color: var(--accent); cursor: ew-resize; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
     .right { text-align: right; }
@@ -68,6 +79,7 @@
         <button type="button" class="btn" onclick="toggleNewTask()">收起</button>
       </div>
       <div class="toolbar">
+        <input id="projectIdInput" class="input" type="text" placeholder="项目编号 (默认跟随当前工作区)">
         <input id="srcArtifactInput" class="input" type="text" placeholder="输入素材编号或提示词">
         <select id="scaleSelect" class="select">
           <option value="2">2x 超分</option>
@@ -77,16 +89,34 @@
         <button type="button" class="btn primary" onclick="submitNewTask()">立即提交</button>
       </div>
     </div>
-    <div class="panel compare-stage">
+    <div id="compare-stage" class="panel compare-stage">
       <div class="panel-head">
         <span>图像对比卷轴</span>
         <div class="tabs">
-          <button type="button" class="tab active">分屏卷轴对比</button>
-          <button type="button" class="tab">输入原图</button>
-          <button type="button" class="tab">输出结果</button>
+          <button type="button" class="tab active" id="cmpModeSplit" onclick="setCompareMode('split')">分屏卷轴对比</button>
+          <button type="button" class="tab" id="cmpModeInput" onclick="setCompareMode('input')">输入原图</button>
+          <button type="button" class="tab" id="cmpModeOutput" onclick="setCompareMode('output')">输出结果</button>
         </div>
       </div>
-      <div class="sub">选择已完成图像任务即可通过分屏卷轴对比输入原图与输出产物细节。</div>
+      <div id="compareEmpty" class="sub">选择已完成图像任务即可通过分屏卷轴对比输入原图与输出产物细节。</div>
+      <div id="compareActive" hidden>
+        <div id="compareMeta" class="sub"></div>
+        <div class="split-wrap" id="compareViewport">
+          <img id="compareOutputImg" alt="输出产物">
+          <div class="split-overlay" id="compareInputOverlay">
+            <img id="compareInputImg" alt="输入原图">
+          </div>
+          <div class="split-divider" id="compareDivider"></div>
+          <span class="split-badge left" id="badgeLeft">输入原图</span>
+          <span class="split-badge right" id="badgeRight">输出产物</span>
+        </div>
+        <div class="split-controls" id="compareSliderRow">
+          <span class="sub">原图</span>
+          <input id="compareSlider" class="split-range" type="range" min="0" max="100" value="50" aria-label="前后图像分屏对比滑块" oninput="updateSplitPosition(this.value)">
+          <span class="sub" id="comparePctLabel">50%</span>
+          <span class="sub">成片</span>
+        </div>
+      </div>
     </div>
     <div id="taskGrid" class="grid"></div>
   </section>
@@ -135,15 +165,44 @@
   </section>
   <script>
     let allTasks = [], allEvents = [], eventPage = 1;
+    let selectedTaskId = '', compareMode = 'split', activeCompare = null, hostReadySent = false;
+
+    function getAppSDK() {
+      const wProps = window.$wujie && window.$wujie.props;
+      return (wProps && (wProps.appSDK || wProps.sdk)) || window.AppSDK || window.__VF_APP_SDK__ || null;
+    }
+
+    function notifyDashboardHostReady() {
+      if (hostReadySent) return;
+      hostReadySent = true;
+      try {
+        window.$wujie?.props?.dashboardHost?.ready?.();
+      } catch (_) {}
+    }
+
+    function currentContextProjectId() {
+      try {
+        const sdk = getAppSDK();
+        const ctx = sdk && sdk.context && typeof sdk.context.get === 'function' ? sdk.context.get() : null;
+        return (ctx && ctx.projectId) ? String(ctx.projectId) : '';
+      } catch (_) {
+        return '';
+      }
+    }
+
     async function apiCall(method, path, bodyObj) {
-      const sdk = window.AppSDK || window.__VF_APP_SDK__ || (window.$wujie && window.$wujie.props && window.$wujie.props.sdk);
-      if (sdk && typeof sdk.app?.request === 'function') {
+      const sdk = getAppSDK();
+      if (sdk && sdk.app && typeof sdk.app.request === 'function') {
         const req = { method, path };
         if (bodyObj !== undefined) req.body = bodyObj;
         const res = await sdk.app.request(req);
-        return { ok: true, data: res && res.data !== undefined ? res.data : res };
+        const status = (res && typeof res.status === 'number') ? res.status : 200;
+        const data = (res && res.data !== undefined) ? res.data : (res || {});
+        return { ok: status >= 200 && status < 300, status, data };
       }
       const opts = { method, headers: {} };
+      const ctxProj = currentContextProjectId();
+      if (ctxProj) opts.headers['X-Project-Id'] = ctxProj;
       if (bodyObj !== undefined) {
         opts.headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(bodyObj);
@@ -152,6 +211,7 @@
       const data = await r.json().catch(() => ({}));
       return { ok: r.ok, status: r.status, data };
     }
+
     function switchTab(tab) {
       document.getElementById('viewTasks').hidden = tab !== 'tasks';
       document.getElementById('viewEngine').hidden = tab !== 'engine';
@@ -159,20 +219,29 @@
       document.getElementById('tabEngine').classList.toggle('active', tab === 'engine');
       if (tab === 'engine') loadEngine(); else loadTasks();
     }
+
     function toggleNewTask() {
       const el = document.getElementById('newTaskPanel');
       el.hidden = !el.hidden;
+      if (!el.hidden) {
+        const pInput = document.getElementById('projectIdInput');
+        if (pInput && !pInput.value) pInput.value = currentContextProjectId();
+      }
     }
+
     async function submitNewTask() {
       const val = document.getElementById('srcArtifactInput').value.trim();
+      const proj = (document.getElementById('projectIdInput').value || '').trim() || currentContextProjectId();
       const scale = parseInt(document.getElementById('scaleSelect').value, 10) || 2;
       if (!val) return;
-      const r = await apiCall('POST', '/api/v1/tasks', {
+      const payload = {
         sourceArtifactId: val,
         scale,
         params: { source_artifact_id: val, prompt: val, scale }
-      });
-      if (r.status === 409 && r.data && r.data.code === 'APP_STOPPED') {
+      };
+      if (proj) payload.projectId = proj;
+      const r = await apiCall('POST', '/api/v1/tasks', payload);
+      if (r.status === 409 && r.data && (r.data.code === 'APP_STOPPED' || r.data.errorCode === 'APP_STOPPED')) {
         document.getElementById('stopBanner').style.display = 'block';
         return;
       }
@@ -180,6 +249,86 @@
       document.getElementById('newTaskPanel').hidden = true;
       loadTasks();
     }
+
+    function updateSplitPosition(pctRaw) {
+      const pct = Math.min(100, Math.max(0, Number(pctRaw) || 0));
+      const overlay = document.getElementById('compareInputOverlay');
+      const divider = document.getElementById('compareDivider');
+      const label = document.getElementById('comparePctLabel');
+      if (overlay) overlay.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+      if (divider) divider.style.left = `${pct}%`;
+      if (label) label.textContent = `${Math.round(pct)}%`;
+    }
+
+    function setCompareMode(mode) {
+      compareMode = mode;
+      document.getElementById('cmpModeSplit').classList.toggle('active', mode === 'split');
+      document.getElementById('cmpModeInput').classList.toggle('active', mode === 'input');
+      document.getElementById('cmpModeOutput').classList.toggle('active', mode === 'output');
+      applyCompareView();
+    }
+
+    function applyCompareView() {
+      const emptyEl = document.getElementById('compareEmpty');
+      const activeEl = document.getElementById('compareActive');
+      if (!activeCompare || (!activeCompare.inputUrl && !activeCompare.outputUrl)) {
+        emptyEl.hidden = false;
+        activeEl.hidden = true;
+        return;
+      }
+      emptyEl.hidden = true;
+      activeEl.hidden = false;
+      const outImg = document.getElementById('compareOutputImg');
+      const inImg = document.getElementById('compareInputImg');
+      const overlay = document.getElementById('compareInputOverlay');
+      const divider = document.getElementById('compareDivider');
+      const sliderRow = document.getElementById('compareSliderRow');
+      const slider = document.getElementById('compareSlider');
+      outImg.src = activeCompare.outputUrl || activeCompare.inputUrl;
+      inImg.src = activeCompare.inputUrl || activeCompare.outputUrl;
+      if (compareMode === 'input') {
+        overlay.hidden = false;
+        overlay.style.clipPath = 'inset(0 0% 0 0)';
+        divider.hidden = true;
+        sliderRow.hidden = true;
+      } else if (compareMode === 'output') {
+        overlay.hidden = true;
+        divider.hidden = true;
+        sliderRow.hidden = true;
+      } else {
+        overlay.hidden = false;
+        divider.hidden = false;
+        sliderRow.hidden = false;
+        updateSplitPosition(slider.value || 50);
+      }
+    }
+
+    async function selectTask(taskId) {
+      if (!taskId) return;
+      selectedTaskId = taskId;
+      renderTaskItems();
+      const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
+      if (!r.ok || !r.data) return;
+      const t = r.data;
+      const res = t.result || {};
+      const inUrl = t.inputPreviewUrl || res.inputPreviewUrl || res.input_preview_url || '';
+      const outUrl = t.outputPreviewUrl || res.outputPreviewUrl || res.output_preview_url || '';
+      const outArt = t.outputArtifactId || res.output_artifact_id || res.artifact_id || '';
+      const dims = (res.width && res.height) ? ` · ${res.width}×${res.height}` : '';
+      document.getElementById('compareMeta').textContent =
+        `${t.taskId} · 原图 ${t.sourceArtifactId || '-'} → 产物 ${outArt || '-'}${t.scale ? ' · ' + t.scale + 'x' : ''}${dims}`;
+      if (t.status === 'succeeded' && (inUrl || outUrl)) {
+        activeCompare = { inputUrl: inUrl || outUrl, outputUrl: outUrl || inUrl };
+      } else {
+        activeCompare = null;
+      }
+      applyCompareView();
+    }
+
+    function escapeHtml(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
     function renderTaskItems() {
       const q = (document.getElementById('qInput').value || '').trim().toLowerCase();
       const src = document.getElementById('srcFilter').value;
@@ -189,16 +338,26 @@
         return true;
       });
       const grid = document.getElementById('taskGrid');
-      grid.innerHTML = items.map(t =>
-        `<article class="card"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div><div class="sub">${t.createdAt}</div></article>`
-      ).join('') || '<div class="sub">暂无任务记录</div>';
+      grid.innerHTML = items.map(t => {
+        const sel = t.taskId === selectedTaskId ? ' selected' : '';
+        const errTag = t.errorCode ? ` · ${escapeHtml(t.errorCode)}` : '';
+        return `<article class="card selectable${sel}" data-task-id="${escapeHtml(t.taskId)}" onclick="selectTask('${escapeHtml(t.taskId)}')"><div><strong>${escapeHtml(t.taskId)}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${escapeHtml(t.status)}${errTag}</div><div class="sub">${escapeHtml(t.createdAt)}</div></article>`;
+      }).join('') || '<div class="sub">暂无任务记录</div>';
     }
+
     async function loadTasks() {
-      const r = await apiCall('GET', '/api/v1/tasks');
-      if (!r.ok) return;
-      allTasks = (r.data && r.data.items) || [];
-      renderTaskItems();
+      try {
+        const r = await apiCall('GET', '/api/v1/tasks');
+        if (!r.ok) return;
+        allTasks = (r.data && r.data.items) || [];
+        renderTaskItems();
+        if (!selectedTaskId) {
+          const done = allTasks.find(t => t.status === 'succeeded');
+          if (done && done.taskId) selectTask(done.taskId);
+        }
+      } catch (_) {}
     }
+
     function renderEvents() {
       const capped = allEvents.slice(0, 50);
       const pages = Math.max(1, Math.ceil(capped.length / 10));
@@ -207,22 +366,25 @@
       document.getElementById('eventPageInfo').textContent = `第 ${eventPage} / ${pages} 页 · 每页 10 条`;
       const slice = capped.slice((eventPage - 1) * 10, eventPage * 10);
       document.getElementById('eventRows').innerHTML = slice.map(e =>
-        `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><strong>${e.reason || 'Event'}</strong> · ${e.message || ''}</div>`
+        `<div style="padding:6px 0;border-bottom:1px solid var(--line)"><strong>${escapeHtml(e.reason || 'Event')}</strong> · ${escapeHtml(e.message || '')}</div>`
       ).join('') || '<div class="sub">暂无事件记录</div>';
     }
+
     function stepEvents(delta) { eventPage += delta; renderEvents(); }
+
     async function loadEngine() {
       const [st, ev] = await Promise.all([apiCall('GET', '/api/v1/engine/status'), apiCall('GET', '/api/v1/engine/events')]);
       if (st.ok && st.data) {
         const s = st.data;
         const ready = s.readyReplicas || 0, desired = s.desiredReplicas ?? s.replicas ?? 0;
         document.getElementById('sumReplicas').textContent = `${ready} / ${desired}`;
-        const running = ready > 0;
+        document.getElementById('sumLease').textContent = s.leaseHolder ? `已持有 (${s.leaseHolder})` : (ready > 0 ? '就绪' : '空闲');
+        const running = ready > 0 || desired > 0;
         document.getElementById('workloadBody').innerHTML = `<tr>
           <td>{{APP_ID}}</td>
-          <td>${running ? '运行中' : '休眠 (0 副本)'}</td>
-          <td>${s.resourcesSummary || 'CPU 500m · 内存 4 GiB · GPU 1 卡'}</td>
-          <td>${s.uptime || '-'}</td>
+          <td>${ready > 0 ? '运行中' : (desired > 0 ? '启动中' : '休眠 (0 副本)')}</td>
+          <td>${escapeHtml(s.resourcesSummary || 'CPU 500m · 内存 4 GiB · GPU 1 卡')}</td>
+          <td>${escapeHtml(s.uptime || '-')}</td>
           <td class="right">${running
             ? '<button class="icon-btn danger" title="缩容至 0 并释放显存" onclick="engineAct(\'reclaim\')">■</button>'
             : '<button class="icon-btn" title="启动" onclick="engineAct(\'warm\')">▶</button>'}</td>
@@ -231,14 +393,24 @@
       if (ev.ok && ev.data) { allEvents = ev.data.items || []; renderEvents(); }
       loadLogs();
     }
+
     async function loadLogs() {
       const c = document.getElementById('logContainer').value;
       const r = await apiCall('GET', '/api/v1/engine/logs/' + encodeURIComponent(c));
       if (r.ok && r.data) { document.getElementById('logBox').textContent = r.data.logs || '暂无日志'; }
     }
+
     async function engineAct(act) {
-      await apiCall('POST', '/api/v1/engine/' + act, {});
+      const r = await apiCall('POST', '/api/v1/engine/' + act, {});
+      if (r.status === 409 && r.data && (r.data.code === 'APP_STOPPED' || r.data.errorCode === 'APP_STOPPED')) {
+        document.getElementById('stopBanner').style.display = 'block';
+      }
       loadEngine();
+    }
+
+    notifyDashboardHostReady();
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', notifyDashboardHostReady, { once: true });
     }
     loadTasks();
   </script>
