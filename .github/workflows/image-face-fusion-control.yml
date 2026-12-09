@@ -5,6 +5,7 @@ on:
     branches: [release]
     paths:
       - go.mod
+      - go.sum
       - internal/operatorcontrol/**
       - services/image-face-fusion-control/**
       - .github/workflows/image-face-fusion-control.yml
@@ -19,7 +20,7 @@ concurrency:
 
 env:
   SERVICE: image-face-fusion-control
-  VERSION: 0.2.0
+  VERSION: 0.2.1
 
 jobs:
   build:

@@ -8,13 +8,20 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/verdantflarehub/verdantflare-app-image/internal/operatorcontrol"
 )
 
-func TestImageSRControlMCPAndUnifiedLedgerAndStopGate(t *testing.T) {
+func TestImageSRControlMCPDashboardAndUnifiedLedgerAndStopGate(t *testing.T) {
 	stopped := false
-	srv := &Server{
-		AppID:     "image-sr",
-		IsStopped: func(context.Context) bool { return stopped },
+	srv := newImageSRServer()
+	srv.IsStopped = func(context.Context) bool { return stopped }
+
+	// 0. Embedded v0.2 dual-tab Dashboard is served on /
+	wDash := httptest.NewRecorder()
+	srv.ServeHTTP(wDash, httptest.NewRequest(http.MethodGet, "/", nil))
+	if wDash.Code != http.StatusOK || !strings.Contains(wDash.Body.String(), "任务列表") || !strings.Contains(wDash.Body.String(), "引擎监控") || !strings.Contains(wDash.Body.String(), "图像对比卷轴") {
+		t.Fatalf("image-sr dashboard missing expected tabs: %d %s", wDash.Code, wDash.Body.String())
 	}
 
 	// 1. tools/list exposes imagesr.upscale
@@ -59,13 +66,15 @@ func TestImageSRControlMCPAndUnifiedLedgerAndStopGate(t *testing.T) {
 		t.Fatalf("ui task submit failed: %d %s", wUI.Code, wUI.Body.String())
 	}
 
-	// Unified task list for org-1 has 2 items (1 mcp, 1 ui); org-2 has 0
+	// Unified task list for org-1 has 2 items (1 mcp, 1 ui)
 	reqTasks := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
 	reqTasks.Header.Set("X-User-Id", "u1")
 	reqTasks.Header.Set("X-Organization-Id", "org-1")
 	wTasks := httptest.NewRecorder()
 	srv.ServeHTTP(wTasks, reqTasks)
-	var listResp struct{ Items []TaskRecord }
+	var listResp struct {
+		Items []operatorcontrol.TaskRecord `json:"items"`
+	}
 	if err := json.Unmarshal(wTasks.Body.Bytes(), &listResp); err != nil || len(listResp.Items) != 2 {
 		t.Fatalf("expected 2 unified tasks, got %s", wTasks.Body.String())
 	}

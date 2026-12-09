@@ -1,5 +1,5 @@
 // Package operatorcontrol implements the shared lightweight CPU-only control plane
-// for VerdantFlare Image Operator Apps (image-moss, image-face-fusion).
+// for VerdantFlare Image Operator Apps (image-sr, image-moss, image-face-fusion).
 package operatorcontrol
 
 import (
@@ -52,26 +52,49 @@ type ToolSpec struct {
 
 type OperatorSpec struct {
 	AppID       string
+	AppVersion  string
+	ServiceName string
 	DisplayName string
 	Subtitle    string
 	GPUCount    int
 	Tool        ToolSpec
+	Tools       []ToolSpec
+}
+
+func (s OperatorSpec) EffectiveServiceName() string {
+	if strings.TrimSpace(s.ServiceName) != "" {
+		return strings.TrimSpace(s.ServiceName)
+	}
+	return strings.TrimSpace(s.AppID) + "-control"
+}
+
+func (s OperatorSpec) EffectiveTools() []ToolSpec {
+	if len(s.Tools) > 0 {
+		return s.Tools
+	}
+	if strings.TrimSpace(s.Tool.Name) != "" {
+		return []ToolSpec{s.Tool}
+	}
+	return nil
 }
 
 type TaskRecord struct {
-	TaskID         string         `json:"taskId"`
-	AppID          string         `json:"appId"`
-	Source         string         `json:"source"` // "ui" or "mcp"
-	UserID         string         `json:"userId"`
-	OrganizationID string         `json:"organizationId"`
-	ProjectID      string         `json:"projectId"`
-	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
-	ParamsDigest   string         `json:"paramsDigest,omitempty"`
-	Status         string         `json:"status"`
-	Params         map[string]any `json:"params,omitempty"`
-	Result         map[string]any `json:"result,omitempty"`
-	CreatedAt      string         `json:"createdAt"`
-	UpdatedAt      string         `json:"updatedAt"`
+	TaskID           string         `json:"taskId"`
+	AppID            string         `json:"appId"`
+	Source           string         `json:"source"` // "ui" or "mcp"
+	UserID           string         `json:"userId"`
+	OrganizationID   string         `json:"organizationId"`
+	ProjectID        string         `json:"projectId"`
+	IdempotencyKey   string         `json:"idempotencyKey,omitempty"`
+	ParamsDigest     string         `json:"paramsDigest,omitempty"`
+	Status           string         `json:"status"`
+	SourceArtifactID string         `json:"sourceArtifactId,omitempty"`
+	Scale            int            `json:"scale,omitempty"`
+	Creativity       int            `json:"creativity,omitempty"`
+	Params           map[string]any `json:"params,omitempty"`
+	Result           map[string]any `json:"result,omitempty"`
+	CreatedAt        string         `json:"createdAt"`
+	UpdatedAt        string         `json:"updatedAt"`
 }
 
 type RuntimeForwarder interface {
@@ -90,26 +113,56 @@ type LeaseClient interface {
 }
 
 type Server struct {
-	Spec      OperatorSpec
-	Runtime   RuntimeForwarder
-	Leases    LeaseClient
-	IsStopped func(ctx context.Context) bool
-	Execute   func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
+	Spec        OperatorSpec
+	AppVersion  string
+	StudioToken string
+	Store       TaskStore
+	Runtime     RuntimeForwarder
+	Leases      LeaseClient
+	IsStopped   func(ctx context.Context) bool
+	Execute     func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
 
 	mu    sync.Mutex
 	seq   int
 	tasks []TaskRecord
 }
 
+func ImageSRSpec() OperatorSpec {
+	return OperatorSpec{
+		AppID:       "image-sr",
+		AppVersion:  "0.2.1",
+		DisplayName: "Kandinsky ImageSR 2.0",
+		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
+		GPUCount:    1,
+		Tool: ToolSpec{
+			Name:           "imagesr.upscale",
+			Description:    "Upscale (2x/4x) or native-resolution refine (1x) an image via Kandinsky ImageSR 2.0.",
+			RequiredFields: []string{"project_id", "source_artifact_id"},
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"project_id":         map[string]any{"type": "string"},
+					"source_artifact_id": map[string]any{"type": "string"},
+					"scale":              map[string]any{"type": "integer", "enum": []int{1, 2, 4}},
+					"creativity":         map[string]any{"type": "integer"},
+					"request_id":         map[string]any{"type": "string"},
+				},
+				"required": []string{"project_id", "source_artifact_id"},
+			},
+		},
+	}
+}
+
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
+		AppVersion:  "0.2.6",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,
 		Tool: ToolSpec{
-			Name:        "imagemoss.generate",
-			Description: "Generate typography and layout-accurate images via MOSS Image (INT8-ConvRot).",
+			Name:           "imagemoss.generate",
+			Description:    "Generate typography and layout-accurate images via MOSS Image (INT8-ConvRot).",
 			RequiredFields: []string{"project_id", "prompt"},
 			InputSchema: map[string]any{
 				"type": "object",
@@ -138,12 +191,13 @@ func ImageMossSpec() OperatorSpec {
 func ImageFaceFusionSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-face-fusion",
+		AppVersion:  "0.2.7",
 		DisplayName: "FaceFusion 3.9.0",
 		Subtitle:    "高精度身份替换与面部超分修复算子应用。",
 		GPUCount:    1,
 		Tool: ToolSpec{
-			Name:        "facefusion.swap",
-			Description: "Swap source face identity onto target image artifact with optional face restoration.",
+			Name:           "facefusion.swap",
+			Description:    "Swap source face identity onto target image artifact with optional face restoration.",
 			RequiredFields: []string{"project_id", "target_artifact_id", "source_identity_artifact_id"},
 			InputSchema: map[string]any{
 				"type": "object",
@@ -167,17 +221,67 @@ func NewServer(spec OperatorSpec) *Server {
 	return &Server{Spec: spec}
 }
 
+func (s *Server) EffectiveAppVersion() string {
+	if v := strings.TrimSpace(s.AppVersion); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("VF_APP_VERSION")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(s.Spec.AppVersion); v != "" {
+		return v
+	}
+	return "0.2.1"
+}
+
+func (s *Server) InitStoreFromEnv(ctx context.Context) error {
+	if s.Store != nil {
+		return nil
+	}
+	pgStore, configured, err := OpenPostgresTaskStoreFromEnv(ctx, s.Spec.AppID, os.Getenv)
+	if err != nil {
+		return err
+	}
+	if configured && pgStore != nil {
+		s.Store = pgStore
+	}
+	return nil
+}
+
+func (s *Server) Close() {
+	if s != nil && s.Store != nil {
+		s.Store.Close()
+	}
+}
+
+func contextPlaceholder() context.Context {
+	return context.Background()
+}
+
+func withShortTimeout(d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), d)
+}
+
+func (s *Server) renderDashboardHTML() string {
+	normalized := strings.ReplaceAll(embeddedDashboardHTML, "\r\n", "\n")
+	return strings.NewReplacer(
+		"{{TITLE}}", s.Spec.DisplayName,
+		"{{SUBTITLE}}", s.Spec.Subtitle,
+		"{{APP_ID}}", s.Spec.AppID,
+	).Replace(normalized)
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet && r.URL.Path == "/healthz" {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Spec.AppID})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "appId": s.Spec.AppID, "version": s.EffectiveAppVersion()})
+		return
+	}
+	if r.URL.Path == StudioDeclarationPath || r.URL.Path == StudioAssetIndexPath || strings.HasPrefix(r.URL.Path, StudioAssetPathPrefix) {
+		s.handleStudio(w, r)
 		return
 	}
 	if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/dashboard") {
-		html := strings.NewReplacer(
-			"{{TITLE}}", s.Spec.DisplayName,
-			"{{SUBTITLE}}", s.Spec.Subtitle,
-			"{{APP_ID}}", s.Spec.AppID,
-		).Replace(embeddedDashboardHTML)
+		html := s.renderDashboardHTML()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, html)
@@ -204,8 +308,16 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sub := strings.TrimPrefix(r.URL.Path, "/api/v1/engine/")
+	querySub := sub
+	if strings.HasPrefix(sub, "logs/") {
+		container := strings.TrimPrefix(sub, "logs/")
+		sub = "logs"
+		querySub = "logs?container=" + container
+	} else if r.URL.RawQuery != "" {
+		querySub = sub + "?" + r.URL.RawQuery
+	}
 	if r.Method != http.MethodGet {
-		if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true") {
+		if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-App-Manage")), "true") && !s.hasValidStudioBearer(r) {
 			writeErr(w, http.StatusForbidden, "PERMISSION_DENIED", "app:manage required")
 			return
 		}
@@ -229,10 +341,6 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		body, _ = json.Marshal(map[string]any{"leaseId": grant.LeaseID, "gpuCount": grant.GPUCount})
-	}
-	querySub := sub
-	if r.URL.RawQuery != "" {
-		querySub = sub + "?" + r.URL.RawQuery
 	}
 	status, resp, err := s.Runtime.Forward(r.Context(), r.Method, querySub, body)
 	if err != nil {
@@ -284,7 +392,12 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodGet {
-		writeJSON(w, http.StatusOK, map[string]any{"items": s.listTasks(orgID, projectID)})
+		items, err := s.listTasks(r.Context(), orgID, projectID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
@@ -292,21 +405,42 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
-		var req struct {
-			ProjectID      string         `json:"projectId"`
-			IdempotencyKey string         `json:"idempotencyKey"`
-			Params         map[string]any `json:"params"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
+		var raw map[string]any
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&raw); err != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid task payload")
 			return
 		}
 		if projectID == "" {
-			projectID = strings.TrimSpace(req.ProjectID)
+			if p, ok := raw["projectId"].(string); ok {
+				projectID = strings.TrimSpace(p)
+			}
 		}
-		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(req.IdempotencyKey), req.Params)
+		idemKey, _ := raw["idempotencyKey"].(string)
+		params, _ := raw["params"].(map[string]any)
+		if params == nil {
+			params = cloneWithoutKeys(raw, "projectId", "idempotencyKey", "params")
+		}
+		if s.Spec.AppID == "image-sr" {
+			srcArt, _ := raw["sourceArtifactId"].(string)
+			if srcArt == "" {
+				srcArt, _ = params["source_artifact_id"].(string)
+			}
+			if srcArt == "" {
+				srcArt, _ = params["sourceArtifactId"].(string)
+			}
+			if strings.TrimSpace(srcArt) == "" {
+				writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "sourceArtifactId is required")
+				return
+			}
+			params["sourceArtifactId"] = strings.TrimSpace(srcArt)
+		}
+		rec, replayed, err := s.submitTask(r.Context(), "ui", userID, orgID, projectID, strings.TrimSpace(idemKey), params)
 		if err != nil {
-			writeErr(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
+			if errors.Is(err, ErrIdempotencyConflict) {
+				writeErr(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", err.Error())
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
 		code := http.StatusCreated
@@ -318,7 +452,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") && r.Method == http.MethodGet {
 		taskID := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
-		rec, ok := s.getTask(orgID, taskID)
+		rec, ok, err := s.getTask(r.Context(), orgID, taskID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			return
+		}
 		if !ok {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
@@ -340,6 +478,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": "invalid json"}})
 		return
 	}
+	tools := s.Spec.EffectiveTools()
 	switch rpc.Method {
 	case "initialize":
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -348,20 +487,22 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"result": map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": s.Spec.AppID + "-control", "version": "0.2.0"},
+				"serverInfo":      map[string]any{"name": s.Spec.EffectiveServiceName(), "version": s.EffectiveAppVersion()},
 			},
 		})
 	case "tools/list":
+		list := make([]map[string]any, 0, len(tools))
+		for _, t := range tools {
+			list = append(list, map[string]any{
+				"name":        t.Name,
+				"description": t.Description,
+				"inputSchema": t.InputSchema,
+			})
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rpc.ID,
-			"result": map[string]any{
-				"tools": []map[string]any{{
-					"name":        s.Spec.Tool.Name,
-					"description": s.Spec.Tool.Description,
-					"inputSchema": s.Spec.Tool.InputSchema,
-				}},
-			},
+			"result":  map[string]any{"tools": list},
 		})
 	case "tools/call":
 		userID := strings.TrimSpace(r.Header.Get("X-User-Id"))
@@ -378,11 +519,22 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
 		}
-		if err := json.Unmarshal(rpc.Params, &call); err != nil || call.Name != s.Spec.Tool.Name {
+		if err := json.Unmarshal(rpc.Params, &call); err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
 			return
 		}
-		for _, reqField := range s.Spec.Tool.RequiredFields {
+		var matched *ToolSpec
+		for i := range tools {
+			if tools[i].Name == call.Name {
+				matched = &tools[i]
+				break
+			}
+		}
+		if matched == nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32601, "message": "unknown tool"}})
+			return
+		}
+		for _, reqField := range matched.RequiredFields {
 			v, ok := call.Arguments[reqField]
 			if !ok || v == nil || (isString(v) && strings.TrimSpace(v.(string)) == "") {
 				writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32602, "message": reqField + " is required"}})
@@ -401,7 +553,11 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		params := cloneWithoutKeys(call.Arguments, "request_id", "idempotency_key")
 		rec, _, err := s.submitTask(r.Context(), "mcp", userID, orgID, strings.TrimSpace(projectID), strings.TrimSpace(idemKey), params)
 		if err != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32009, "message": "IDEMPOTENCY_CONFLICT"}})
+			if errors.Is(err, ErrIdempotencyConflict) {
+				writeJSON(w, http.StatusConflict, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32009, "message": "IDEMPOTENCY_CONFLICT"}})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
 			return
 		}
 		res := map[string]any{
@@ -409,7 +565,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"request_id":      rec.IdempotencyKey,
 			"status":          rec.Status,
 			"operator_app_id": s.Spec.AppID,
-			"tool":            s.Spec.Tool.Name,
+			"tool":            matched.Name,
 			"created_at":      rec.CreatedAt,
 		}
 		for k, v := range rec.Result {
@@ -425,15 +581,85 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func populateImageSRFields(rec *TaskRecord, params map[string]any) {
+	if src, ok := params["source_artifact_id"].(string); ok && src != "" {
+		rec.SourceArtifactID = src
+	} else if src, ok := params["sourceArtifactId"].(string); ok && src != "" {
+		rec.SourceArtifactID = src
+	}
+	if v, ok := params["scale"].(float64); ok && (v == 1 || v == 2 || v == 4) {
+		rec.Scale = int(v)
+	} else if v, ok := params["scale"].(int); ok && (v == 1 || v == 2 || v == 4) {
+		rec.Scale = v
+	}
+	if v, ok := params["creativity"].(float64); ok {
+		rec.Creativity = int(v)
+	} else if v, ok := params["creativity"].(int); ok {
+		rec.Creativity = v
+	}
+}
+
 func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectID, idemKey string, params map[string]any) (TaskRecord, bool, error) {
 	digest := computeDigest(params)
+	buildRecord := func(seq int64) TaskRecord {
+		now := time.Now().UTC().Format(time.RFC3339)
+		rec := TaskRecord{
+			TaskID:         s.Spec.AppID + "-" + time.Now().UTC().Format("20060102150405") + "-" + string(rune('a'+int(seq%26))),
+			AppID:          s.Spec.AppID,
+			Source:         source,
+			UserID:         userID,
+			OrganizationID: orgID,
+			ProjectID:      projectID,
+			IdempotencyKey: idemKey,
+			ParamsDigest:   digest,
+			Status:         "queued",
+			Params:         params,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}
+		if s.Spec.AppID == "image-sr" {
+			rec.Scale = 2
+			rec.Creativity = 2
+			populateImageSRFields(&rec, params)
+		}
+		return rec
+	}
+
+	if s.Store != nil {
+		rec, replayed, err := s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
+		if err != nil || replayed {
+			return rec, replayed, err
+		}
+		if s.Execute != nil {
+			var lease *LeaseGrant
+			if s.Spec.GPUCount > 0 && s.Leases != nil {
+				g, lErr := s.Leases.Acquire(ctx, s.Spec.AppID, rec.TaskID, s.Spec.GPUCount)
+				if lErr == nil {
+					lease = &g
+					defer func() { _ = s.Leases.Release(ctx, g.LeaseID) }()
+				}
+			}
+			out, execErr := s.Execute(ctx, rec, lease)
+			if execErr != nil {
+				rec.Status = "failed"
+				rec.Result = map[string]any{"error": execErr.Error()}
+			} else {
+				rec.Status = "succeeded"
+				rec.Result = out
+			}
+			rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+			_ = s.Store.Update(ctx, rec)
+		}
+		return rec, false, nil
+	}
+
 	s.mu.Lock()
 	if idemKey != "" {
 		for _, t := range s.tasks {
 			if t.OrganizationID == orgID && t.ProjectID == projectID && t.IdempotencyKey == idemKey {
 				if t.ParamsDigest != digest {
 					s.mu.Unlock()
-					return TaskRecord{}, false, errors.New("idempotency key reused with different parameters")
+					return TaskRecord{}, false, ErrIdempotencyConflict
 				}
 				s.mu.Unlock()
 				return t, true, nil
@@ -441,21 +667,7 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 		}
 	}
 	s.seq++
-	now := time.Now().UTC().Format(time.RFC3339)
-	rec := TaskRecord{
-		TaskID:         s.Spec.AppID + "-" + time.Now().UTC().Format("20060102150405") + "-" + string(rune('a'+s.seq%26)),
-		AppID:          s.Spec.AppID,
-		Source:         source,
-		UserID:         userID,
-		OrganizationID: orgID,
-		ProjectID:      projectID,
-		IdempotencyKey: idemKey,
-		ParamsDigest:   digest,
-		Status:         "queued",
-		Params:         params,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-	}
+	rec := buildRecord(int64(s.seq))
 	s.tasks = append(s.tasks, rec)
 	idx := len(s.tasks) - 1
 	s.mu.Unlock()
@@ -485,7 +697,10 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 	return rec, false, nil
 }
 
-func (s *Server) listTasks(orgID, projectID string) []TaskRecord {
+func (s *Server) listTasks(ctx context.Context, orgID, projectID string) ([]TaskRecord, error) {
+	if s.Store != nil {
+		return s.Store.List(ctx, orgID, projectID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]TaskRecord, 0)
@@ -499,18 +714,21 @@ func (s *Server) listTasks(orgID, projectID string) []TaskRecord {
 		}
 		out = append(out, t)
 	}
-	return out
+	return out, nil
 }
 
-func (s *Server) getTask(orgID, taskID string) (TaskRecord, bool) {
+func (s *Server) getTask(ctx context.Context, orgID, taskID string) (TaskRecord, bool, error) {
+	if s.Store != nil {
+		return s.Store.Get(ctx, orgID, taskID)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, t := range s.tasks {
 		if t.OrganizationID == orgID && t.TaskID == taskID {
-			return t, true
+			return t, true, nil
 		}
 	}
-	return TaskRecord{}, false
+	return TaskRecord{}, false, nil
 }
 
 type HTTPRuntimeForwarder struct {
@@ -589,7 +807,7 @@ func computeDigest(params map[string]any) string {
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]any{"errorCode": code, "message": msg})
+	writeJSON(w, status, map[string]any{"code": code, "errorCode": code, "message": msg})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

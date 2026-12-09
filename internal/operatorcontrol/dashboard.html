@@ -28,6 +28,7 @@
     .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
     .stack { display: flex; flex-direction: column; gap: 14px; }
     .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; }
+    .compare-stage { margin-bottom: 14px; }
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
     .right { text-align: right; }
@@ -52,14 +53,40 @@
 
   <section id="viewTasks">
     <div class="toolbar">
-      <input id="qInput" class="input" type="search" placeholder="搜索任务号">
-      <select id="srcFilter" class="select">
+      <input id="qInput" class="input" type="search" placeholder="搜索任务号" oninput="renderTaskItems()">
+      <select id="srcFilter" class="select" onchange="renderTaskItems()">
         <option value="all">全部来源</option>
         <option value="ui">UI 试跑</option>
         <option value="mcp">MCP 调用</option>
       </select>
       <button type="button" class="btn" onclick="loadTasks()">刷新</button>
-      <button type="button" class="btn primary" id="newTaskBtn">+ 新建任务</button>
+      <button type="button" class="btn primary" id="newTaskBtn" onclick="toggleNewTask()">+ 新建任务</button>
+    </div>
+    <div id="newTaskPanel" class="panel compare-stage" hidden>
+      <div class="panel-head">
+        <span>新建图像试跑任务</span>
+        <button type="button" class="btn" onclick="toggleNewTask()">收起</button>
+      </div>
+      <div class="toolbar">
+        <input id="srcArtifactInput" class="input" type="text" placeholder="输入素材编号或提示词">
+        <select id="scaleSelect" class="select">
+          <option value="2">2x 超分</option>
+          <option value="4">4x 超分</option>
+          <option value="1">1x 细节增强</option>
+        </select>
+        <button type="button" class="btn primary" onclick="submitNewTask()">立即提交</button>
+      </div>
+    </div>
+    <div class="panel compare-stage">
+      <div class="panel-head">
+        <span>图像对比卷轴</span>
+        <div class="tabs">
+          <button type="button" class="tab active">分屏卷轴对比</button>
+          <button type="button" class="tab">输入原图</button>
+          <button type="button" class="tab">输出结果</button>
+        </div>
+      </div>
+      <div class="sub">选择已完成图像任务即可通过分屏卷轴对比输入原图与输出产物细节。</div>
     </div>
     <div id="taskGrid" class="grid"></div>
   </section>
@@ -107,7 +134,24 @@
     </div>
   </section>
   <script>
-    let allEvents = [], eventPage = 1;
+    let allTasks = [], allEvents = [], eventPage = 1;
+    async function apiCall(method, path, bodyObj) {
+      const sdk = window.AppSDK || window.__VF_APP_SDK__ || (window.$wujie && window.$wujie.props && window.$wujie.props.sdk);
+      if (sdk && typeof sdk.app?.request === 'function') {
+        const req = { method, path };
+        if (bodyObj !== undefined) req.body = bodyObj;
+        const res = await sdk.app.request(req);
+        return { ok: true, data: res && res.data !== undefined ? res.data : res };
+      }
+      const opts = { method, headers: {} };
+      if (bodyObj !== undefined) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.body = JSON.stringify(bodyObj);
+      }
+      const r = await fetch(path, opts);
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, status: r.status, data };
+    }
     function switchTab(tab) {
       document.getElementById('viewTasks').hidden = tab !== 'tasks';
       document.getElementById('viewEngine').hidden = tab !== 'engine';
@@ -115,14 +159,45 @@
       document.getElementById('tabEngine').classList.toggle('active', tab === 'engine');
       if (tab === 'engine') loadEngine(); else loadTasks();
     }
-    async function loadTasks() {
-      const r = await fetch('/api/v1/tasks');
-      if (!r.ok) return;
-      const d = await r.json();
+    function toggleNewTask() {
+      const el = document.getElementById('newTaskPanel');
+      el.hidden = !el.hidden;
+    }
+    async function submitNewTask() {
+      const val = document.getElementById('srcArtifactInput').value.trim();
+      const scale = parseInt(document.getElementById('scaleSelect').value, 10) || 2;
+      if (!val) return;
+      const r = await apiCall('POST', '/api/v1/tasks', {
+        sourceArtifactId: val,
+        scale,
+        params: { source_artifact_id: val, prompt: val, scale }
+      });
+      if (r.status === 409 && r.data && r.data.code === 'APP_STOPPED') {
+        document.getElementById('stopBanner').style.display = 'block';
+        return;
+      }
+      document.getElementById('srcArtifactInput').value = '';
+      document.getElementById('newTaskPanel').hidden = true;
+      loadTasks();
+    }
+    function renderTaskItems() {
+      const q = (document.getElementById('qInput').value || '').trim().toLowerCase();
+      const src = document.getElementById('srcFilter').value;
+      const items = allTasks.filter(t => {
+        if (src !== 'all' && t.source !== src) return false;
+        if (q && !String(t.taskId || '').toLowerCase().includes(q)) return false;
+        return true;
+      });
       const grid = document.getElementById('taskGrid');
-      grid.innerHTML = (d.items || []).map(t =>
+      grid.innerHTML = items.map(t =>
         `<article class="card"><div><strong>${t.taskId}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${t.status}</div><div class="sub">${t.createdAt}</div></article>`
       ).join('') || '<div class="sub">暂无任务记录</div>';
+    }
+    async function loadTasks() {
+      const r = await apiCall('GET', '/api/v1/tasks');
+      if (!r.ok) return;
+      allTasks = (r.data && r.data.items) || [];
+      renderTaskItems();
     }
     function renderEvents() {
       const capped = allEvents.slice(0, 50);
@@ -137,10 +212,10 @@
     }
     function stepEvents(delta) { eventPage += delta; renderEvents(); }
     async function loadEngine() {
-      const [st, ev] = await Promise.all([fetch('/api/v1/engine/status'), fetch('/api/v1/engine/events')]);
-      if (st.ok) {
-        const s = await st.json();
-        const ready = s.readyReplicas || 0, desired = s.replicas || 0;
+      const [st, ev] = await Promise.all([apiCall('GET', '/api/v1/engine/status'), apiCall('GET', '/api/v1/engine/events')]);
+      if (st.ok && st.data) {
+        const s = st.data;
+        const ready = s.readyReplicas || 0, desired = s.desiredReplicas ?? s.replicas ?? 0;
         document.getElementById('sumReplicas').textContent = `${ready} / ${desired}`;
         const running = ready > 0;
         document.getElementById('workloadBody').innerHTML = `<tr>
@@ -153,18 +228,19 @@
             : '<button class="icon-btn" title="启动" onclick="engineAct(\'warm\')">▶</button>'}</td>
         </tr>`;
       }
-      if (ev.ok) { const ed = await ev.json(); allEvents = ed.items || []; renderEvents(); }
+      if (ev.ok && ev.data) { allEvents = ev.data.items || []; renderEvents(); }
       loadLogs();
     }
     async function loadLogs() {
       const c = document.getElementById('logContainer').value;
-      const r = await fetch('/api/v1/engine/logs?container=' + encodeURIComponent(c));
-      if (r.ok) { const d = await r.json(); document.getElementById('logBox').textContent = d.logs || '暂无日志'; }
+      const r = await apiCall('GET', '/api/v1/engine/logs/' + encodeURIComponent(c));
+      if (r.ok && r.data) { document.getElementById('logBox').textContent = r.data.logs || '暂无日志'; }
     }
     async function engineAct(act) {
-      await fetch('/api/v1/engine/' + act, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      await apiCall('POST', '/api/v1/engine/' + act, {});
       loadEngine();
     }
+    loadTasks();
   </script>
 </body>
 </html>

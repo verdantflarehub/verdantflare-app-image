@@ -4,6 +4,9 @@ on:
   push:
     branches: [release]
     paths:
+      - go.mod
+      - go.sum
+      - internal/operatorcontrol/**
       - services/image-sr-control/**
       - .github/workflows/image-sr-control.yml
   workflow_dispatch:
@@ -17,7 +20,7 @@ concurrency:
 
 env:
   SERVICE: image-sr-control
-  VERSION: 0.2.0
+  VERSION: 0.2.1
 
 jobs:
   build:
@@ -51,7 +54,8 @@ jobs:
           grep -Eqi 'manifest unknown|not found' /tmp/image-inspect.log || { echo "Registry preflight failed" >&2; exit 1; }
       - uses: docker/build-push-action@v6
         with:
-          context: services/${{ env.SERVICE }}
+          context: .
+          file: services/${{ env.SERVICE }}/Dockerfile
           push: true
           platforms: linux/amd64
           provenance: false
