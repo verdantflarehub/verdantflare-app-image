@@ -128,7 +128,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"], "default": "codex"},
                 "model": {
                     "type": "string",
-                    "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-3.1-flash-lite-image",
+                    "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-3, gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-3.1-flash-lite-image",
                 },
                 "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"], "default": "16:9"},
                 "resolution": {"type": "string", "enum": ["1k", "2k", "4k"], "description": "Omit for Google Flow"},
@@ -499,6 +499,76 @@ def _result(value: dict[str, Any], *, is_error: bool = False) -> types.CallToolR
     )
 
 
+async def _forward_to_operator_mcp(
+    operator_mcp_url: str,
+    canonical_tool: str,
+    arguments: dict[str, Any],
+    *,
+    project_id: str | None = None,
+    request_id: str | None = None,
+) -> types.CallToolResult:
+    """D4 controlled forwarding alias helper: forwards to independent operator MCP without local queue or GPU lease."""
+    import urllib.error
+    import urllib.request
+    from .channel_authority import CALLER
+
+    effective_request_id = (request_id or "").strip() or uuid.uuid4().hex
+    rpc_payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": effective_request_id,
+        "method": "tools/call",
+        "params": {
+            "name": canonical_tool,
+            "arguments": arguments,
+        },
+    }).encode("utf-8")
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if project_id:
+        headers["X-Project-Id"] = project_id
+    caller = CALLER.get()
+    if isinstance(caller, dict):
+        if caller.get("user_id"):
+            headers["X-User-Id"] = str(caller["user_id"])
+        if caller.get("organization_id"):
+            headers["X-Organization-Id"] = str(caller["organization_id"])
+
+    def _post_rpc() -> tuple[int, dict[str, Any]]:
+        req = urllib.request.Request(
+            operator_mcp_url,
+            data=rpc_payload,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            try:
+                return exc.code, json.loads(raw_err)
+            except Exception:
+                return exc.code, {"error": {"message": raw_err or "APP_STOPPED"}}
+
+    status_code, body = await asyncio.to_thread(_post_rpc)
+    if status_code >= 400 or "error" in body:
+        err_obj = body.get("error")
+        err_msg = (err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "")) or f"operator error ({status_code})"
+        return _result(
+            {
+                "error": err_msg,
+                "error_code": "APP_STOPPED" if "APP_STOPPED" in err_msg else "OPERATOR_ERROR",
+                "deprecated_alias": True,
+                "canonical_tool": canonical_tool,
+            },
+            is_error=True,
+        )
+    res = dict(body.get("result") or {})
+    res["deprecated_alias"] = True
+    res["canonical_tool"] = canonical_tool
+    return _result(res)
+
+
 def _maintenance_response(tool):
     @functools.wraps(tool)
     async def call(*args, **kwargs):
@@ -721,7 +791,7 @@ async def image_generate(
     - engine: 默认 "codex" (OpenAI Responses API 驱动)，亦可选 "gemini", "grok", "moss-image"
     - model:
         codex 引擎推荐: "gpt-image-2.6-sunburst" 或 "gpt-image-2.6-flare"；细节密度按目标景别与材质描述
-        gemini 引擎 (Google 渠道 Nano Banana 系列): 默认 "gemini-nano-banana-2.1" (Nano Banana 2.1，Flash 级高保真与多轮一致性)，可选 "gemini-3-pro-image" (Nano Banana Pro，旗舰光学摄影感，兼容 "-preview")、"gemini-3.1-flash-image" (Nano Banana 2，极速现实锚定，兼容 "-preview")、"gemini-3.1-flash-lite-image" (Nano Banana 2 Lite，轻量高性价比) 或 "gemini-2.5-flash-image" (Nano Banana，经典兼容底座)
+        gemini 引擎 (Google 渠道 Nano Banana 系列): 默认 "gemini-nano-banana-3" (Nano Banana 3，支持自动分层/可编辑 SVG/对象级无漂移精修)，可选 "gemini-nano-banana-2.1" (Nano Banana 2.1)、"gemini-3-pro-image" (Nano Banana Pro，旗舰光学摄影感，兼容 "-preview")、"gemini-3.1-flash-image" (Nano Banana 2，极速现实锚定，兼容 "-preview")、"gemini-3.1-flash-lite-image" (Nano Banana 2 Lite，轻量高性价比) 或 "gemini-2.5-flash-image" (Nano Banana，经典兼容底座)
         moss-image 引擎: "moss-image-sft-int8-convrot" (自托管 INT8-ConvRot 文字排版与版式生成)
     - aspect_ratio: "16:9", "9:16", "1:1", "4:3", "3:4"
     - resolution: "2k" (默认), "4k" (对齐 3840x2160 / 2160x3840 官方尺寸约束)
@@ -733,6 +803,40 @@ async def image_generate(
         engine = "apimart"
     if model and str(model).strip().startswith("comfyui:") and engine == "codex":
         engine = "comfyui"
+    if model and str(model).strip().lower() in ("moss-image", "moss-image-sft", DEFAULT_MOSS_MODEL.lower()) and engine == "codex":
+        engine = "moss-image"
+    if engine.lower() == "moss-image":
+        moss_operator_url = os.environ.get("IMAGEMOSS_OPERATOR_MCP_URL", "").strip()
+        if moss_operator_url:
+            if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
+                await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=True)
+            moss_args: dict[str, Any] = {
+                "project_id": project_id,
+                "prompt": prompt,
+                "aspect_ratio": aspect_ratio,
+                "request_id": idempotency_key,
+            }
+            for k, v in (
+                ("negative_prompt", negative_prompt or None),
+                ("resolution", resolution),
+                ("width", width),
+                ("height", height),
+                ("steps", steps),
+                ("cfg_scale", cfg_scale),
+                ("seed", seed),
+                ("layout", layout),
+                ("reference_artifact_ids", reference_artifact_ids or reference_images),
+                ("face_reference_artifact_id", face_reference_artifact_id),
+            ):
+                if v is not None:
+                    moss_args[k] = v
+            return await _forward_to_operator_mcp(
+                moss_operator_url,
+                "imagemoss.generate",
+                moss_args,
+                project_id=project_id,
+                request_id=idempotency_key,
+            )
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
          "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
@@ -1133,7 +1237,7 @@ async def image_edit(
     - reference_artifact_ids: 可选附加参考图 ID 列表 (如单品服装图、环境参考图)
     - mask_artifact_id: 可选局部修改遮罩 ID
     - prompt: 编辑指令，建议使用 "Change only X, preserve exact facial features, skin tone, and body pose"
-    - model: codex 默认 "gpt-image-2.6-sunburst" (或 "gpt-image-2.6-flare")；gemini 默认 "gemini-nano-banana-2.1" (Nano Banana 2.1)，可选 "gemini-3-pro-image" (Nano Banana Pro)、"gemini-3.1-flash-image" (Nano Banana 2)、"gemini-3.1-flash-lite-image" (Nano Banana 2 Lite)、"gemini-2.5-flash-image" (Nano Banana)
+    - model: codex 默认 "gpt-image-2.6-sunburst" (或 "gpt-image-2.6-flare")；gemini 默认 "gemini-nano-banana-3" (Nano Banana 3)，可选 "gemini-nano-banana-2.1" (Nano Banana 2.1)、"gemini-3-pro-image" (Nano Banana Pro)、"gemini-3.1-flash-image" (Nano Banana 2)、"gemini-3.1-flash-lite-image" (Nano Banana 2 Lite)、"gemini-2.5-flash-image" (Nano Banana)
     - background: "auto", "transparent" (扣除背景生成透明底), "opaque"
     - quality: "auto", "low", "medium", "high", "xhigh", "max"
     """
@@ -1308,6 +1412,36 @@ async def image_faceswap(
     - project_id: 可选项目 ID（若未指定则自动从 target_artifact 继承）
     - target_face_index: 按人脸面积降序排列的目标索引，默认 0
     """
+    facefusion_operator_url = os.environ.get("FACEFUSION_OPERATOR_MCP_URL", "").strip()
+    if facefusion_operator_url:
+        eff_project_id = (project_id or "").strip()
+        if not eff_project_id and target_artifact_id:
+            try:
+                rec = artifacts.get(target_artifact_id)
+                if rec is not None and getattr(rec, "project_id", ""):
+                    eff_project_id = str(rec.project_id)
+            except Exception:
+                pass
+        if eff_project_id and os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
+            await asyncio.to_thread(authorize, authority_client, eff_project_id, None, require_write=True)
+        eff_req_id = (request_id or "").strip() or uuid.uuid4().hex
+        return await _forward_to_operator_mcp(
+            facefusion_operator_url,
+            "facefusion.swap",
+            {
+                "project_id": eff_project_id or "default",
+                "target_artifact_id": target_artifact_id,
+                "source_identity_artifact_id": source_identity_artifact_id,
+                "identity_strength": identity_strength,
+                "restore_face": restore_face,
+                "restoration_fidelity": restoration_fidelity,
+                "target_face_index": target_face_index,
+                "request_id": eff_req_id,
+            },
+            project_id=eff_project_id or None,
+            request_id=eff_req_id,
+        )
+
     store = tasks
     tracked = bool(os.environ.get("FACEFUSION_REQUEST_TOKEN"))
     if request_id is not None:
@@ -1409,51 +1543,20 @@ async def image_upscale(
     # directly to the ImageSR operator's imagesr.upscale endpoint without local queue/lease.
     operator_mcp_url = os.environ.get("IMAGESR_OPERATOR_MCP_URL", "").strip()
     if operator_mcp_url:
-        import urllib.request
-        import urllib.error
-
         effective_request_id = (request_id or "").strip() or uuid.uuid4().hex
-        rpc_payload = json.dumps({
-            "jsonrpc": "2.0",
-            "id": effective_request_id,
-            "method": "tools/call",
-            "params": {
-                "name": "imagesr.upscale",
-                "arguments": {
-                    "project_id": project_id,
-                    "source_artifact_id": source_artifact_id,
-                    "scale": scale,
-                    "creativity": creativity,
-                    "request_id": effective_request_id,
-                },
+        return await _forward_to_operator_mcp(
+            operator_mcp_url,
+            "imagesr.upscale",
+            {
+                "project_id": project_id,
+                "source_artifact_id": source_artifact_id,
+                "scale": scale,
+                "creativity": creativity,
+                "request_id": effective_request_id,
             },
-        }).encode("utf-8")
-
-        def _forward_to_operator() -> tuple[int, dict]:
-            req = urllib.request.Request(
-                operator_mcp_url,
-                data=rpc_payload,
-                headers={"Content-Type": "application/json", "X-Project-Id": project_id},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    return resp.status, json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                raw_err = exc.read().decode("utf-8", errors="replace")
-                try:
-                    return exc.code, json.loads(raw_err)
-                except Exception:
-                    return exc.code, {"error": {"message": raw_err or "APP_STOPPED"}}
-
-        status_code, body = await asyncio.to_thread(_forward_to_operator)
-        if status_code >= 400 or "error" in body:
-            err_msg = (body.get("error") or {}).get("message") or f"operator error ({status_code})"
-            return _result({"error": err_msg, "deprecated_alias": True, "canonical_tool": "imagesr.upscale"})
-        res = dict(body.get("result") or {})
-        res["deprecated_alias"] = True
-        res["canonical_tool"] = "imagesr.upscale"
-        return _result(res)
+            project_id=project_id,
+            request_id=effective_request_id,
+        )
 
     raw_params = {
         "source_artifact_id": source_artifact_id,

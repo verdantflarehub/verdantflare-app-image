@@ -631,13 +631,48 @@ class TaskQueueManager:
                             enabled=any(c["execution_state"] == "enabled" for c in mj_catalog),
                             configured=self.midjourney_channel is not None,
                             budget_unit="gpu_minutes", project_write_authorization_required=True))
-        engines.append(self.moss_provider.capability())
-        engines.append(self.sr_provider.capability())
+        moss_cap = dict(self.moss_provider.capability())
+        sr_cap = dict(self.sr_provider.capability())
+        upscale_cap = dict(self.sr_provider.upscale_capability())
+
+        operators_summary = self._build_operators_projection(probe_remote=probe_remote)
+        by_app = {item["app_id"]: item for item in operators_summary}
+        if by_app.get("image-moss", {}).get("configured"):
+            moss_cap.update(
+                operator_app_id="image-moss",
+                canonical_tool="imagemoss.generate",
+                forwarding_mode="operator_mcp",
+                enabled=bool(by_app["image-moss"]["enabled"]),
+            )
+        if by_app.get("image-sr", {}).get("configured"):
+            sr_cap.update(
+                operator_app_id="image-sr",
+                canonical_tool="imagesr.upscale",
+                forwarding_mode="operator_mcp",
+                enabled=bool(by_app["image-sr"]["enabled"]),
+            )
+            upscale_cap.update(
+                operator_app_id="image-sr",
+                canonical_tool="imagesr.upscale",
+                deprecated_alias="image.upscale",
+                enabled=bool(by_app["image-sr"]["enabled"]),
+            )
+
+        engines.append(moss_cap)
+        engines.append(sr_cap)
         engines.append(comfyui_cap)
         return {
             "default_engine": "codex",
             "engines": engines,
-            "upscale": self.sr_provider.upscale_capability(),
+            "upscale": upscale_cap,
+            "faceswap": {
+                "operator_app_id": "image-face-fusion",
+                "canonical_tool": "facefusion.swap",
+                "deprecated_alias": "image.faceswap",
+                "configured": bool(by_app.get("image-face-fusion", {}).get("configured")),
+                "enabled": bool(by_app.get("image-face-fusion", {}).get("enabled", True)),
+            },
+            "operators": operators_summary,
             "content_rating": {
                 "supported": True,
                 "tool": "image.rate_content",
@@ -645,6 +680,66 @@ class TaskQueueManager:
                 "add_only": True,
             },
         }
+
+    def _build_operators_projection(self, *, probe_remote: bool = False) -> list[dict[str, Any]]:
+        specs = [
+            {
+                "app_id": "image-sr",
+                "display_name": "Kandinsky ImageSR 2.0",
+                "canonical_tool": "imagesr.upscale",
+                "deprecated_aliases": ["image.upscale"],
+                "mcp_url": os.environ.get("IMAGESR_OPERATOR_MCP_URL", "").strip(),
+            },
+            {
+                "app_id": "image-moss",
+                "display_name": "MOSS Image",
+                "canonical_tool": "imagemoss.generate",
+                "deprecated_aliases": ["image.create(model=moss-image)", "image.generate(engine=moss-image)"],
+                "mcp_url": os.environ.get("IMAGEMOSS_OPERATOR_MCP_URL", "").strip(),
+            },
+            {
+                "app_id": "image-face-fusion",
+                "display_name": "FaceFusion 3.9.0",
+                "canonical_tool": "facefusion.swap",
+                "deprecated_aliases": ["image.faceswap"],
+                "mcp_url": os.environ.get("FACEFUSION_OPERATOR_MCP_URL", "").strip(),
+            },
+        ]
+        raw_override = os.environ.get("IMAGE_OPERATORS_JSON", "").strip()
+        overrides: dict[str, dict[str, Any]] = {}
+        if raw_override:
+            try:
+                parsed = json.loads(raw_override)
+                if isinstance(parsed, list):
+                    for entry in parsed:
+                        if isinstance(entry, dict) and isinstance(entry.get("app_id"), str):
+                            overrides[entry["app_id"]] = entry
+            except Exception:
+                pass
+        out: list[dict[str, Any]] = []
+        for item in specs:
+            app_id = item["app_id"]
+            ov = overrides.get(app_id, {})
+            mcp_url = str(ov.get("mcp_url") or item["mcp_url"] or "").strip()
+            configured = bool(mcp_url) or bool(ov.get("configured"))
+            enabled = bool(ov["enabled"]) if "enabled" in ov else configured
+            if probe_remote and mcp_url and "enabled" not in ov:
+                health_url = mcp_url[:-4] + "/healthz" if mcp_url.endswith("/mcp") else mcp_url.rstrip("/") + "/healthz"
+                try:
+                    with httpx.Client(timeout=1.5) as client:
+                        r = client.get(health_url)
+                        enabled = r.status_code == 200
+                except Exception:
+                    enabled = configured
+            out.append({
+                "app_id": app_id,
+                "display_name": ov.get("display_name") or item["display_name"],
+                "canonical_tool": ov.get("canonical_tool") or item["canonical_tool"],
+                "deprecated_aliases": list(item["deprecated_aliases"]),
+                "configured": configured,
+                "enabled": enabled,
+            })
+        return out
 
     def _refresh_capabilities_bg(self) -> None:
         try:
