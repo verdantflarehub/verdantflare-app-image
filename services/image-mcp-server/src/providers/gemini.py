@@ -14,14 +14,16 @@ UNIVERSAL_CONSTRAINTS = (
     "Pure illustrative and cinematic visual artwork."
 )
 FIX_TEXT = "The image is purely visual artwork with absolutely NO text, labels, words, or letters."
-DEFAULT_GEMINI_MODEL = "gemini-nano-banana-2.1"
+DEFAULT_GEMINI_MODEL = "gemini-nano-banana-3"
 ADVERTISED_GEMINI_MODELS = (
+    "gemini-nano-banana-3",
     "gemini-nano-banana-2.1",
     "gemini-3-pro-image",
     "gemini-3.1-flash-image",
     "gemini-3.1-flash-lite-image",
 )
 SUPPORTED_GEMINI_MODELS = {
+    "gemini-nano-banana-3",
     "gemini-nano-banana-2.1",
     "gemini-3.1-flash-lite-image",
     "gemini-3.1-flash-image",
@@ -35,6 +37,19 @@ GEMINI_MODEL_ALIASES = {
     "gemini-3-pro-image-preview": "gemini-3-pro-image",
 }
 GEMINI_MODEL_CATALOG = (
+    {
+        "model_id": "gemini-nano-banana-3",
+        "display_name": "Nano Banana 3",
+        "official_title": "Gemini Nano Banana 3",
+        "model_logo": "nano-banana.png",
+        "model_logo_mime": "image/png",
+        "mark": "NB3",
+        "biz": "新一代主力图像生成与分层编辑（默认）",
+        "price_per_image_usd": "0.0336",
+        "pricing_line": "Text: $1.50 / $7.50 · Image: 1K $0.0336 / 2K $0.0504 / 4K $0.113",
+        "release_meta": "发布: 2026-12-08 · 支持分层/SVG/对象级精修",
+        "desc": "Google 最新一代多模态生图与精修模型 (Gemini Nano Banana 3)，支持 3–6 层自动分层、可编辑 SVG、对象级局部修改与物理阴影倒影联动。",
+    },
     {
         "model_id": "gemini-nano-banana-2.1",
         "display_name": "Nano Banana 2.1",

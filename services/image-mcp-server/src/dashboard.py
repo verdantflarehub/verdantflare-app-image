@@ -653,7 +653,7 @@ async def api_create_task(request: Request) -> Response:
         "gpt-image-2.6-sunburst" if engine == "codex"
         else "moss-image-sft-int8-convrot" if engine == "moss-image"
         else "" if engine == "comfyui"
-        else "gemini-nano-banana-2.1"
+        else "gemini-nano-banana-3"
     )
 
     if engine == "google-flow":

@@ -2211,6 +2211,7 @@
     };
 
     const MODEL_DISPLAY_MAP = {
+      'gemini-nano-banana-3': 'Nano Banana 3',
       'gemini-nano-banana-2.1': 'Nano Banana 2.1',
       'gemini-3-pro-image': 'Nano Banana Pro',
       'gemini-3-pro-image-preview': 'Nano Banana Pro',
@@ -2238,7 +2239,7 @@
       if (MODEL_CODE_ALIASES[lower]) return MODEL_CODE_ALIASES[lower];
       if (!raw && engine === 'google-flow') return 'nano2';
       if (!raw && String(engine || '').toLowerCase().includes('apimart')) return 'midjourney-v8.2';
-      if (!raw && String(engine || '').toLowerCase().includes('gemini')) return 'gemini-nano-banana-2.1';
+      if (!raw && String(engine || '').toLowerCase().includes('gemini')) return 'gemini-nano-banana-3';
       if (!raw && String(engine || '').toLowerCase().includes('moss')) return 'moss-image-sft-int8-convrot';
       return raw || 'gpt-image-2.6-sunburst';
     }

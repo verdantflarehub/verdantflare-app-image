@@ -125,6 +125,7 @@ class GoogleQueueTests(unittest.TestCase):
 
     def test_supported_gemini_models_allowed_and_unsupported_rejected(self):
         valid_models = {
+            'gemini-nano-banana-3': 'gemini-nano-banana-3',
             'gemini-nano-banana-2.1': 'gemini-nano-banana-2.1',
             'gemini-3.1-flash-lite-image': 'gemini-3.1-flash-lite-image',
             'gemini-3.1-flash-image': 'gemini-3.1-flash-image',
@@ -147,10 +148,11 @@ class GoogleQueueTests(unittest.TestCase):
     def test_capabilities_declares_supported_gemini_models_and_channel_catalog(self):
         caps = self.queue.capabilities()
         gemini_cap = next(e for e in caps['engines'] if e.get('engine') == 'gemini')
-        self.assertEqual(gemini_cap.get('model'), 'gemini-nano-banana-2.1')
+        self.assertEqual(gemini_cap.get('model'), 'gemini-nano-banana-3')
         self.assertEqual(
             gemini_cap.get('supported_models'),
             [
+                'gemini-nano-banana-3',
                 'gemini-nano-banana-2.1',
                 'gemini-3-pro-image',
                 'gemini-3.1-flash-image',
@@ -159,7 +161,7 @@ class GoogleQueueTests(unittest.TestCase):
         )
         self.assertEqual(
             [item['display_name'] for item in gemini_cap.get('model_catalog', [])],
-            ['Nano Banana 2.1', 'Nano Banana Pro', 'Nano Banana 2', 'Nano Banana 2 Lite'],
+            ['Nano Banana 3', 'Nano Banana 2.1', 'Nano Banana Pro', 'Nano Banana 2', 'Nano Banana 2 Lite'],
         )
         self.channel.capabilities.return_value = {
             'schema_version': 1,
