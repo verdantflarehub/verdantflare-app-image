@@ -128,7 +128,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"], "default": "codex"},
                 "model": {
                     "type": "string",
-                    "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-3, gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-3.1-flash-lite-image",
+                    "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-3, gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-3.1-flash-lite-image, midjourney-v9, midjourney-v8.2, midjourney-niji-8",
                 },
                 "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"], "default": "16:9"},
                 "resolution": {"type": "string", "enum": ["1k", "2k", "4k"], "description": "Omit for Google Flow"},
@@ -172,8 +172,9 @@ IMAGE_TOOLS_SCHEMA = [
                 "cref": {"type": "string", "description": "Midjourney --cref HTTPS character reference URL (apimart, non-Niji 8)"},
                 "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] character weight (apimart, non-Niji 8)"},
                 "personalize": {"type": "string", "description": "Midjourney moodboard/personalization code(s) (apimart)"},
-                "hd": {"type": "boolean", "description": "Midjourney native HD output for v8.2 / Niji 8 (apimart)"},
-                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v8.2 / Niji 8 (apimart)"},
+                "hd": {"type": "boolean", "description": "Midjourney native HD output for v9 / v8.2 / Niji 8 (apimart / midjourney)"},
+                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v9 / v8.2 / Niji 8 (apimart / midjourney)"},
+                "thinking": {"type": "boolean", "description": "Midjourney V9 --thinking reasoning mode (apimart / midjourney, midjourney-v9 only)"},
                 "upscale": {"type": "string", "description": "Optional upscale mode (2k/4k for google-flow; true/2k for apimart)"},
                 "upscale_index": {"type": "integer", "description": "Midjourney upscale quadrant 1-4 (apimart, default 1)"},
                 "denoise": {"type": "number", "description": "Denoise strength (comfyui)"},
@@ -215,8 +216,9 @@ IMAGE_TOOLS_SCHEMA = [
                 "cref": {"type": "string", "description": "Midjourney --cref HTTPS URL (apimart, non-Niji 8)"},
                 "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] (apimart, non-Niji 8)"},
                 "personalize": {"type": "string", "description": "Midjourney moodboard/personalization code(s) (apimart)"},
-                "hd": {"type": "boolean", "description": "Midjourney native HD edit for v8.2 / Niji 8 (apimart)"},
-                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v8.2 / Niji 8 (apimart)"},
+                "hd": {"type": "boolean", "description": "Midjourney native HD edit for v9 / v8.2 / Niji 8 (apimart)"},
+                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v9 / v8.2 / Niji 8 (apimart)"},
+                "thinking": {"type": "boolean", "description": "Midjourney V9 --thinking reasoning mode (apimart, midjourney-v9 only)"},
                 "upscale": {"type": "string", "description": "Optional upscale mode (2k/4k for google-flow; true/2k for apimart)"},
                 "upscale_index": {"type": "integer", "description": "Midjourney upscale quadrant 1-4 (apimart, default 1)"},
                 "project_id": {"type": "string"},
@@ -505,7 +507,7 @@ def _infer_engine_from_model(engine: str, model: str | None) -> str:
         return raw_engine
     m = str(model).strip()
     ml = m.lower()
-    if m in ("midjourney-v8.2", "midjourney-niji-8"):
+    if m in ("midjourney-v9", "midjourney-v8.2", "midjourney-niji-8"):
         return "apimart"
     if m.startswith("comfyui:"):
         return "comfyui"
@@ -856,6 +858,7 @@ async def image_generate(
     personalize: str | None = None,
     hd: bool | None = None,
     raw: bool | None = None,
+    thinking: bool | None = None,
     upscale_index: int | None = None,
     session_id: str | None = None,
     continue_from_task_id: str | None = None,
@@ -914,7 +917,7 @@ async def image_generate(
             )
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v9", "midjourney": "midjourney-v9", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params: dict[str, Any] = {
         "action": "generate",
@@ -934,7 +937,7 @@ async def image_generate(
     for key, val in (
         ("speed", speed), ("stylize", stylize), ("chaos", chaos), ("weird", weird),
         ("sref", sref), ("sw", sw), ("cref", cref), ("cw", cw),
-        ("personalize", personalize), ("hd", hd), ("raw", raw), ("upscale_index", upscale_index),
+        ("personalize", personalize), ("hd", hd), ("raw", raw), ("thinking", thinking), ("upscale_index", upscale_index),
     ):
         if val is not None:
             params[key] = val
@@ -1086,6 +1089,7 @@ async def image_create(
     personalize: str | None = None,
     hd: bool | None = None,
     raw: bool | None = None,
+    thinking: bool | None = None,
     upscale_index: int | None = None,
     session_id: str | None = None,
     continue_from_task_id: str | None = None,
@@ -1155,6 +1159,7 @@ async def image_create(
         personalize=personalize,
         hd=hd,
         raw=raw,
+        thinking=thinking,
         upscale_index=upscale_index,
         session_id=session_id,
         continue_from_task_id=continue_from_task_id,
@@ -1303,6 +1308,7 @@ async def image_edit(
     personalize: str | None = None,
     hd: bool | None = None,
     raw: bool | None = None,
+    thinking: bool | None = None,
     upscale_index: int | None = None,
     session_id: str | None = None,
     continue_from_task_id: str | None = None,
@@ -1327,7 +1333,7 @@ async def image_edit(
         raise ValueError("INVALID_ARGUMENT: moss_mode requires moss-image")
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v9", "midjourney": "midjourney-v9", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params = {
         "action": "edit",
@@ -1357,7 +1363,7 @@ async def image_edit(
         ("negative_prompt", negative_prompt), ("seed", seed), ("speed", speed),
         ("stylize", stylize), ("chaos", chaos), ("weird", weird),
         ("sref", sref), ("sw", sw), ("cref", cref), ("cw", cw),
-        ("personalize", personalize), ("hd", hd), ("raw", raw), ("upscale_index", upscale_index),
+        ("personalize", personalize), ("hd", hd), ("raw", raw), ("thinking", thinking), ("upscale_index", upscale_index),
     ):
         if val is not None:
             params[key] = val
@@ -1426,7 +1432,7 @@ async def image_inpaint(
     engine = _infer_engine_from_model(engine, model)
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2"}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v9"}.get(engine.lower(), "")
     )
     params = {
         "action": "inpaint",

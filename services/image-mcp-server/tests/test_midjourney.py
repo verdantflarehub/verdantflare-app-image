@@ -33,7 +33,7 @@ class MidjourneyTests(unittest.TestCase):
         self.outputs = []
         self.commits = []
         self.fail_after = None
-        self.cfg = dict(capabilities=["mj.v8_2.generate"], projectIds=[self.project], maxCalls=3,
+        self.cfg = dict(capabilities=["mj.v9.generate", "mj.v8_2.generate"], projectIds=[self.project], maxCalls=3,
                         expiresAt=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat(), speed="relax")
         self.enterContext(patch.dict(os.environ, IMAGE_CHANNEL_FIRST_VALIDATION_JSON=json.dumps(self.cfg)))
         self.remote_digest = validation_config()[1]
@@ -54,8 +54,10 @@ class MidjourneyTests(unittest.TestCase):
         self.assertEqual(req.headers["x-organization-id"], self.actor["organization_id"])
         if req.url.path == "/v1/capabilities":
             return httpx.Response(200, json=dict(schema_version=1, channel_id="midjourney",
-                first_validation_digest=self.remote_digest, capabilities=[dict(capability_id="mj.v8_2.generate",
-                model_id="midjourney-v8.2", execution_state="adapter_connected_unverified")]))
+                first_validation_digest=self.remote_digest, capabilities=[
+                    dict(capability_id="mj.v9.generate", model_id="midjourney-v9", execution_state="adapter_connected_unverified"),
+                    dict(capability_id="mj.v8_2.generate", model_id="midjourney-v8.2", execution_state="adapter_connected_unverified"),
+                ]))
         if req.method == "POST":
             self.posts += 1
             body = json.loads(req.content)
@@ -135,6 +137,13 @@ class MidjourneyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 normalize(dict(prompt="x", action="generate") | params)
         self.assertEqual(normalize(dict(prompt="x", action="generate", budget_limit="1.5", budget_unit="gpu_minutes"))["budget_limit"], "1.5")
+        v9_norm = normalize(dict(prompt="complex blueprint", action="generate", model="midjourney-v9", thinking=True, raw=True, hd=True))
+        self.assertEqual(v9_norm["capability_id"], "mj.v9.generate")
+        self.assertTrue(v9_norm["thinking"])
+        v82_norm = normalize(dict(prompt="legacy frame", action="generate", model="midjourney-v8.2"))
+        self.assertEqual(v82_norm["capability_id"], "mj.v8_2.generate")
+        with self.assertRaises(ValueError):
+            normalize(dict(prompt="legacy frame", action="generate", model="midjourney-v8.2", thinking=True))
 
     def test_first_validation_quota_is_atomic_and_durable(self):
         manager = self.manager()

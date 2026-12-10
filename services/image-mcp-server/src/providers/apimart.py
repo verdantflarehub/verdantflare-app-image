@@ -1,18 +1,27 @@
-"""APIMart Midjourney v8.2 / Niji 8 metadata and parameter normalization."""
+"""APIMart Midjourney v9 / v8.2 / Niji 8 metadata and parameter normalization."""
 from __future__ import annotations
 
 import re
 from urllib.parse import urlsplit
 
-DEFAULT_APIMART_MODEL = "midjourney-v8.2"
-SUPPORTED_APIMART_MODELS = ("midjourney-v8.2", "midjourney-niji-8")
+DEFAULT_APIMART_MODEL = "midjourney-v9"
+SUPPORTED_APIMART_MODELS = ("midjourney-v9", "midjourney-v8.2", "midjourney-niji-8")
 APIMART_ASPECT_RATIOS = ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3")
 APIMART_SPEEDS = ("fast", "relax", "turbo")
 _INLINE_DRAFT = re.compile(r"(?:^|\s)--draft(?:\s|$)", re.IGNORECASE)
 _INLINE_STYLE_RAW = re.compile(r"(?:^|\s)--style\s+raw(?:\s|$)", re.IGNORECASE)
+_INLINE_THINKING = re.compile(r"(?:^|\s)--thinking(?:\s|$)", re.IGNORECASE)
 _SREF_TOKEN = re.compile(r"^(?:\d+|random)$", re.IGNORECASE)
 
 APIMART_MODEL_CATALOG = (
+    {
+        "model_id": "midjourney-v9",
+        "display_name": "Midjourney v9",
+        "card_title": "Midjourney v9",
+        "card_group": "midjourney-v9",
+        "operations": ["image.generate", "image.edit"],
+        "execution_state": "enabled",
+    },
     {
         "model_id": "midjourney-v8.2",
         "display_name": "Midjourney v8.2",
@@ -45,7 +54,9 @@ def normalize_apimart_params(params: dict) -> dict:
         raise ValueError("invalid_prompt")
     if p.get("action") == "edit" and _INLINE_DRAFT.search(prompt):
         raise ValueError("unsupported_parameter")
-    if model == "midjourney-v8.2" and _INLINE_STYLE_RAW.search(prompt):
+    if model in ("midjourney-v9", "midjourney-v8.2") and _INLINE_STYLE_RAW.search(prompt):
+        raise ValueError("unsupported_parameter")
+    if model != "midjourney-v9" and (p.get("thinking") is True or _INLINE_THINKING.search(prompt)):
         raise ValueError("unsupported_parameter")
     if model == "midjourney-niji-8" and (p.get("cref") is not None or p.get("cw") is not None):
         raise ValueError("unsupported_parameter")
@@ -99,7 +110,7 @@ def normalize_apimart_params(params: dict) -> dict:
             if not isinstance(val, str) or len(val.strip()) > max_len:
                 raise ValueError("unsupported_parameter")
             p[key] = val.strip()
-    for flag in ("hd", "raw"):
+    for flag in ("hd", "raw", "thinking"):
         val = p.get(flag)
         if val is not None:
             if not isinstance(val, bool):

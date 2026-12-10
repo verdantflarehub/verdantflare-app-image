@@ -2228,6 +2228,7 @@
       'gpt-image-2.5-sunburst': 'GPT Image 2.5 Sunburst',
       'gpt-image-2.5-flare': 'GPT Image 2.5 Flare',
       'grok-imagine-image-2.0': 'Grok Imagine Image 2.0',
+      'midjourney-v9': 'Midjourney v9',
       'midjourney-v8.2': 'Midjourney v8.2',
       'midjourney-niji-8': 'Midjourney Niji 8',
       'hyperswap_1a_256': 'FaceFusion 3.9.0'
@@ -2238,7 +2239,7 @@
       const lower = raw.toLowerCase();
       if (MODEL_CODE_ALIASES[lower]) return MODEL_CODE_ALIASES[lower];
       if (!raw && engine === 'google-flow') return 'nano2';
-      if (!raw && String(engine || '').toLowerCase().includes('apimart')) return 'midjourney-v8.2';
+      if (!raw && (String(engine || '').toLowerCase().includes('apimart') || String(engine || '').toLowerCase() === 'midjourney')) return 'midjourney-v9';
       if (!raw && String(engine || '').toLowerCase().includes('gemini')) return 'gemini-nano-banana-3';
       if (!raw && String(engine || '').toLowerCase().includes('moss')) return 'moss-image-sft-int8-convrot';
       return raw || 'gpt-image-2.6-sunburst';

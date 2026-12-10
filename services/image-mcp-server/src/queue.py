@@ -606,7 +606,7 @@ class TaskQueueManager:
                                         'biz': '图像生成',
                                         'operations': [],
                                         'execution_state': cap.get('execution_state') or 'enabled',
-                                        'input_summary': '最多 4张参考图 · 支持 --ar / --stylize / --hd',
+                                        'input_summary': '最多 4张参考图 · 支持 --ar / --stylize / --hd / --thinking',
                                     }
                                 op = cap.get('operation')
                                 if isinstance(op, str) and op and op not in merged_by_model[mid]['operations']:
@@ -1096,7 +1096,7 @@ class TaskQueueManager:
                     }
                     for key in (
                         'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
-                        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw',
+                        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',
                         'upscale', 'upscale_index',
                     ):
                         if job.params.get(key) is not None:

@@ -14,6 +14,11 @@ from .google_flow import image_info
 from .apimart import normalize_apimart_params, SUPPORTED_APIMART_MODELS
 
 RUNTIME = "midjourney-channel-v1"
+CAPABILITY_PREFIX_BY_MODEL = {
+    "midjourney-v9": "mj.v9.",
+    "midjourney-v8.2": "mj.v8_2.",
+    "midjourney-niji-8": "mj.niji_8.",
+}
 
 
 def validation_config(raw=None):
@@ -54,7 +59,7 @@ def normalize(params):
     # T3.1 deliberately keeps unverified edit/inpaint/upscale adapters closed.
     if p["action"] != "generate" or p.get("upscale") is not None:
         raise ValueError("capability_not_supported")
-    allowed = {"model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "seed", "stylize", "chaos", "stealth", "channel_account_id", "budget_limit", "budget_unit", "resubmit_of"}
+    allowed = {"model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "thinking", "seed", "stylize", "chaos", "stealth", "channel_account_id", "budget_limit", "budget_unit", "resubmit_of"}
     if any(k not in allowed and v not in (None, "", [], "auto") for k, v in p.items()):
         raise ValueError("unsupported_parameter")
     p = {k: v for k, v in p.items() if k in allowed and v is not None}
@@ -72,7 +77,10 @@ def normalize(params):
             raise ValueError("invalid_field") from None
     elif p.get("budget_unit") not in (None, "gpu_minutes"):
         raise ValueError("invalid_field")
-    p["capability_id"] = ("mj.v8_2." if p["model"] == SUPPORTED_APIMART_MODELS[0] else "mj.niji_8.") + p["action"]
+    prefix = CAPABILITY_PREFIX_BY_MODEL.get(p["model"])
+    if not prefix:
+        raise ValueError("capability_not_supported")
+    p["capability_id"] = prefix + p["action"]
     return p
 
 
@@ -142,7 +150,7 @@ class MidjourneyChannel(ImageChannel):
                 payload = dict(organization_id=actor["organization_id"], project_id=job.project_id,
                                user_id=actor["user_id"], domain_task_id=job.task_id, idempotency_key=job.task_id,
                                capability_id=params["capability_id"], model_id=params["model"], inputs=[],
-                               parameters={k: params[k] for k in ("prompt", "speed", "stylize", "chaos", "seed", "hd", "raw", "stealth") if params.get(k) is not None})
+                               parameters={k: params[k] for k in ("prompt", "speed", "stylize", "chaos", "seed", "hd", "raw", "thinking", "stealth") if params.get(k) is not None})
                 if params.get("aspect_ratio"):
                     payload["parameters"]["ar"] = params["aspect_ratio"]
                 for key in ("channel_account_id", "budget_limit", "budget_unit", "validation_run", "first_validation_digest", "resubmit_of"):

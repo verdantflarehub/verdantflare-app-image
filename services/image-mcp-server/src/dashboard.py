@@ -641,7 +641,7 @@ async def api_create_task(request: Request) -> Response:
     if engine not in ("codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"):
         return JSONResponse({"error": "unsupported_engine"}, status_code=400)
 
-    if not raw_engine and model in ("midjourney-v8.2", "midjourney-niji-8"):
+    if not raw_engine and model in ("midjourney-v9", "midjourney-v8.2", "midjourney-niji-8"):
         engine = "apimart"
     aspect_ratio = str(body.get("aspect_ratio", "1:1" if engine == "moss-image" else "16:9")).strip()
     resolution = str(body.get("resolution", "1k" if engine == "moss-image" else "2k")).strip()
@@ -663,7 +663,7 @@ async def api_create_task(request: Request) -> Response:
     if engine == "grok":
         resolved_model = model or request.app.state.queue_manager.grok_provider.model
     if engine in ("apimart", "midjourney"):
-        resolved_model = model or "midjourney-v8.2"
+        resolved_model = model or "midjourney-v9"
         quality = body.get("quality")
 
     source_artifact_id = str(body.get("source_artifact_id", "")).strip()
@@ -701,7 +701,7 @@ async def api_create_task(request: Request) -> Response:
     if engine in ("apimart", "midjourney"):
         for key in (
             "speed", "stylize", "chaos", "weird", "seed", "negative_prompt",
-            "sref", "sw", "cref", "cw", "personalize", "hd", "raw",
+            "sref", "sw", "cref", "cw", "personalize", "hd", "raw", "thinking",
             "upscale", "upscale_index",
         ):
             if body.get(key) is not None:

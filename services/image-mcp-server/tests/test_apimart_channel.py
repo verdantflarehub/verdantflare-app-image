@@ -12,6 +12,7 @@ from src.providers.apimart import (
 class ApimartProviderTests(unittest.TestCase):
     def test_defaults_and_niji_normalization(self):
         norm = normalize_apimart_params({"action": "generate", "prompt": "a quiet mountain temple"})
+        self.assertEqual(norm["model"], "midjourney-v9")
         self.assertEqual(norm["model"], DEFAULT_APIMART_MODEL)
         self.assertEqual(norm["speed"], "fast")
 
@@ -118,6 +119,37 @@ class ApimartProviderTests(unittest.TestCase):
                 "cref": "https://cdn.example.com/char.png",
             })
         self.assertEqual(str(ctx_niji.exception), "unsupported_parameter")
+
+    def test_v9_thinking_and_guardrails(self):
+        norm_v9 = normalize_apimart_params({
+            "action": "edit",
+            "model": "midjourney-v9",
+            "prompt": "integrate hero into wet neon alley",
+            "aspect_ratio": "16:9",
+            "raw": True,
+            "hd": True,
+            "thinking": True,
+        })
+        self.assertEqual(norm_v9["model"], "midjourney-v9")
+        self.assertTrue(norm_v9["thinking"])
+
+        with self.assertRaises(ValueError) as ctx_v9_raw:
+            normalize_apimart_params({
+                "action": "generate",
+                "model": "midjourney-v9",
+                "prompt": "portrait --style raw",
+            })
+        self.assertEqual(str(ctx_v9_raw.exception), "unsupported_parameter")
+
+        for legacy in ("midjourney-v8.2", "midjourney-niji-8"):
+            with self.assertRaises(ValueError) as ctx_think:
+                normalize_apimart_params({
+                    "action": "generate",
+                    "model": legacy,
+                    "prompt": "scene",
+                    "thinking": True,
+                })
+            self.assertEqual(str(ctx_think.exception), "unsupported_parameter")
 
 
 if __name__ == "__main__":
