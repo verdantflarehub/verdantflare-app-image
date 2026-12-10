@@ -20,7 +20,7 @@ func newImageSRServer() *operatorcontrol.Server {
 	var gate *operatorcontrol.RuntimeStopGate
 	if strings.TrimSpace(rt.BaseURL) != "" {
 		gate = &operatorcontrol.RuntimeStopGate{Runtime: rt, TTL: 2 * time.Second}
-		srv.IsStopped = gate.IsStopped
+		srv.StopGate = gate
 	}
 
 	leases := operatorcontrol.NewDefaultSchedulerLeaseClient(spec.AppID)

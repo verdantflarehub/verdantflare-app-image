@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -398,4 +399,77 @@ func TestPostgresLedgerReinstallRecoveryEtcdAndStudioBundleParity(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestPostgresStopGateBypassZeroRowsWithin2sTTL(t *testing.T) {
+	db := &fakePGDB{}
+	store, err := NewPostgresTaskStore(context.Background(), db, "app_image_sr")
+	if err != nil {
+		t.Fatalf("NewPostgresTaskStore: %v", err)
+	}
+	defer store.Close()
+
+	stopped := false
+	rt := &funcRuntime{fn: func(_ context.Context, _ string, sub string, _ []byte) (int, []byte, error) {
+		if sub == "warm" {
+			if stopped {
+				return http.StatusConflict, []byte(`{"error_code":"APP_STOPPED","message":"application is stopped"}`), nil
+			}
+			return http.StatusConflict, []byte(`{"error_code":"LEASE_REQUIRED","message":"lease required"}`), nil
+		}
+		return http.StatusOK, []byte(`{}`), nil
+	}}
+	gate := &RuntimeStopGate{Runtime: rt, TTL: 2 * time.Second}
+
+	srv := NewServer(ImageSRSpec())
+	srv.Store = store
+	srv.Runtime = rt
+	srv.StopGate = gate
+
+	// Prime 2-second positive cache (stopped=false).
+	if gate.IsStopped(context.Background()) {
+		t.Fatalf("expected running before stop")
+	}
+	// Flip upstream stop gate <10ms later (well within 2s TTL).
+	stopped = true
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"projectId":"prj-1","sourceArtifactId":"art-1","scale":2,"idempotencyKey":"pg-stop-1"}`))
+	req.Header.Set("X-User-Id", "u1")
+	req.Header.Set("X-Organization-Id", "org-1")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, req)
+
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "APP_STOPPED") {
+		t.Fatalf("expected immediate 409 APP_STOPPED on POST /api/v1/tasks within 2s TTL, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Re-prime stopped=false 2s TTL cache and test MCP tools/call immediately (<10ms) after stop.
+	stopped = false
+	if gate.IsStoppedFresh(context.Background()) {
+		t.Fatalf("expected fresh running state")
+	}
+	stopped = true
+	mcpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":"pg-mcp-1","method":"tools/call","params":{"name":"imagesr.upscale","arguments":{"project_id":"prj-1","source_artifact_id":"art-1","scale":2,"request_id":"pg-stop-mcp-1"}}}`))
+	mcpReq.Header.Set("X-User-Id", "u1")
+	mcpReq.Header.Set("X-Organization-Id", "org-1")
+	wMCP := httptest.NewRecorder()
+	srv.ServeHTTP(wMCP, mcpReq)
+	if wMCP.Code != http.StatusConflict || !strings.Contains(wMCP.Body.String(), "APP_STOPPED") {
+		t.Fatalf("expected immediate 409 APP_STOPPED on MCP tools/call within 2s TTL, got %d %s", wMCP.Code, wMCP.Body.String())
+	}
+
+	db.mu.Lock()
+	rowCount := len(db.rows)
+	db.mu.Unlock()
+	if rowCount != 0 {
+		t.Fatalf("expected 0 rows inserted into app_image_sr.tasks after stop, got %d", rowCount)
+	}
+}
+
+type funcRuntime struct {
+	fn func(ctx context.Context, method, subPath string, body []byte) (int, []byte, error)
+}
+
+func (f *funcRuntime) Forward(ctx context.Context, method, subPath string, body []byte) (int, []byte, error) {
+	return f.fn(ctx, method, subPath, body)
 }

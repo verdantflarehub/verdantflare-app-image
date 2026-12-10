@@ -126,6 +126,17 @@ func (g *RuntimeStopGate) MarkStopped() {
 }
 
 func (g *RuntimeStopGate) IsStopped(ctx context.Context) bool {
+	return g.check(ctx, false)
+}
+
+// IsStoppedFresh bypasses the TTL cache so write-admission endpoints (POST /api/v1/tasks,
+// MCP tools/call, engine warm) and post-inference stop-drain settlement observe APP_STOPPED
+// immediately without a 2-second positive-cache window.
+func (g *RuntimeStopGate) IsStoppedFresh(ctx context.Context) bool {
+	return g.check(ctx, true)
+}
+
+func (g *RuntimeStopGate) check(ctx context.Context, bypassCache bool) bool {
 	if g == nil || g.Runtime == nil {
 		return false
 	}
@@ -133,13 +144,15 @@ func (g *RuntimeStopGate) IsStopped(ctx context.Context) bool {
 	if ttl <= 0 {
 		ttl = 2 * time.Second
 	}
-	g.mu.Lock()
-	if !g.checked.IsZero() && time.Since(g.checked) < ttl {
-		st := g.stopped
+	if !bypassCache {
+		g.mu.Lock()
+		if !g.checked.IsZero() && time.Since(g.checked) < ttl {
+			st := g.stopped
+			g.mu.Unlock()
+			return st
+		}
 		g.mu.Unlock()
-		return st
 	}
-	g.mu.Unlock()
 
 	code, body, err := g.Runtime.Forward(ctx, http.MethodPost, "warm", []byte(`{}`))
 	g.mu.Lock()
@@ -153,11 +166,11 @@ func (g *RuntimeStopGate) IsStopped(ctx context.Context) bool {
 		ec := firstNonEmpty(resp.ErrorCode, resp.Code)
 		if code == http.StatusConflict && ec == "APP_STOPPED" {
 			g.stopped = true
-		} else if code == http.StatusConflict && ec == "LEASE_REQUIRED" {
+		} else if (code == http.StatusConflict && ec == "LEASE_REQUIRED") || (code >= 200 && code < 300) {
 			g.stopped = false
 		}
+		g.checked = time.Now()
 	}
-	g.checked = time.Now()
 	return g.stopped
 }
 
@@ -344,15 +357,13 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 			}
 			if json.Unmarshal(metaBytes, &meta) == nil && meta.ProjectID == projectID && meta.Filename != "" {
 				contentPath := filepath.Join(c.ArtifactRoot, projectID, sourceArtifactID+"-"+filepath.Base(meta.Filename))
-				if imgBytes, rErr := os.ReadFile(contentPath); rErr == nil {
-					w, h := inspectImageDims(imgBytes)
+				if shaHex, _, w, h, fErr := inspectFileSHA256AndDims(contentPath); fErr == nil {
 					return &ResolvedInput{
 						ProjectID:  projectID,
 						RevisionID: openSnap.RevisionID,
 						ArtifactID: sourceArtifactID,
 						LocalPath:  contentPath,
-						RawBytes:   imgBytes,
-						SHA256:     sha256HexBytes(imgBytes),
+						SHA256:     shaHex,
 						Width:      w,
 						Height:     h,
 					}, nil
@@ -401,27 +412,23 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				return nil, &ControlError{Status: http.StatusBadGateway, Code: "ARTIFACT_DOWNLOAD_FAILED", Message: fmt.Sprintf("artifact download status %d", resp.StatusCode)}
 			}
-			imgBytes, err := io.ReadAll(io.LimitReader(resp.Body, 48<<20))
-			if err != nil {
-				return nil, err
-			}
 			stageDir := filepath.Join(c.ArtifactRoot, projectID, "sr_inputs")
 			if mkErr := os.MkdirAll(stageDir, 0o755); mkErr != nil {
 				stageDir = filepath.Join(os.TempDir(), "vf-sr-inputs", projectID)
 				_ = os.MkdirAll(stageDir, 0o755)
 			}
 			localPath := filepath.Join(stageDir, sourceArtifactID+".png")
-			if wErr := writeFileAtomic(localPath, imgBytes); wErr != nil {
+			shaHex, _, wErr := streamReaderToFileAtomic(resp.Body, 48<<20, localPath)
+			if wErr != nil {
 				return nil, wErr
 			}
-			w, h := inspectImageDims(imgBytes)
+			w, h := inspectImageDimsFile(localPath)
 			return &ResolvedInput{
 				ProjectID:      projectID,
 				RevisionID:     openSnap.RevisionID,
 				ArtifactID:     sourceArtifactID,
 				LocalPath:      localPath,
-				RawBytes:       imgBytes,
-				SHA256:         sha256HexBytes(imgBytes),
+				SHA256:         shaHex,
 				Width:          w,
 				Height:         h,
 				FromProjectAPI: true,
@@ -440,15 +447,13 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 	return &ResolvedInput{ProjectID: projectID, ArtifactID: sourceArtifactID}, nil
 }
 
-// SaveOutputArtifact persists the generated PNG to the shared image-projects ArtifactStore
-// and (when Station Artifact v2 + app-project revision are configured) uploads to Artifact v2.
-func (c *AppProjectClient) SaveOutputArtifact(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID string, pngBytes []byte, meta map[string]any) (map[string]any, error) {
-	sum := sha256.Sum256(pngBytes)
-	shaHex := hex.EncodeToString(sum[:])
+// SaveOutputArtifactFromFile streams a generated PNG from disk into the shared image-projects
+// ArtifactStore and (when configured) Station Artifact v2 without loading full ~35 MB buffers into RAM.
+func (c *AppProjectClient) SaveOutputArtifactFromFile(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID, srcPNGPath string, meta map[string]any) (map[string]any, error) {
 	artSum := sha256.Sum256([]byte("sr:" + taskID))
 	artifactID := "art-" + hex.EncodeToString(artSum[:])[:16]
 	filename := "sr-" + taskID + ".png"
-	w, h := inspectImageDims(pngBytes)
+	w, h := inspectImageDimsFile(srcPNGPath)
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	outMeta := make(map[string]any, len(meta)+4)
@@ -461,27 +466,43 @@ func (c *AppProjectClient) SaveOutputArtifact(ctx context.Context, userID, orgID
 		outMeta["height"] = h
 	}
 
-	var localContentPath string
+	var (
+		localContentPath string
+		shaHex           string
+		sizeBytes        int64
+	)
 	if c != nil && c.ArtifactRoot != "" {
 		projDir := filepath.Join(c.ArtifactRoot, projectID)
 		if err := os.MkdirAll(projDir, 0o755); err == nil {
-			localContentPath = filepath.Join(projDir, artifactID+"-"+filename)
-			_ = writeFileAtomic(localContentPath, pngBytes)
-			recDoc := map[string]any{
-				"artifact_id": artifactID,
-				"project_id":  projectID,
-				"filename":    filename,
-				"media_type":  "image/png",
-				"size_bytes":  len(pngBytes),
-				"sha256":      shaHex,
-				"created_at":  now,
-				"source_url":  nil,
-				"metadata":    outMeta,
-			}
-			if rawRec, mErr := json.Marshal(recDoc); mErr == nil {
-				_ = writeFileAtomic(filepath.Join(projDir, artifactID+".json"), rawRec)
+			dstPath := filepath.Join(projDir, artifactID+"-"+filename)
+			if sHex, sz, cErr := copyFileAtomicAndHash(srcPNGPath, dstPath); cErr == nil {
+				localContentPath = dstPath
+				shaHex = sHex
+				sizeBytes = sz
+				recDoc := map[string]any{
+					"artifact_id": artifactID,
+					"project_id":  projectID,
+					"filename":    filename,
+					"media_type":  "image/png",
+					"size_bytes":  int(sizeBytes),
+					"sha256":      shaHex,
+					"created_at":  now,
+					"source_url":  nil,
+					"metadata":    outMeta,
+				}
+				if rawRec, mErr := json.Marshal(recDoc); mErr == nil {
+					_ = writeFileAtomic(filepath.Join(projDir, artifactID+".json"), rawRec)
+				}
 			}
 		}
+	}
+	if shaHex == "" {
+		sHex, sz, _, _, hErr := inspectFileSHA256AndDims(srcPNGPath)
+		if hErr != nil {
+			return nil, hErr
+		}
+		shaHex = sHex
+		sizeBytes = sz
 	}
 
 	res := map[string]any{
@@ -489,7 +510,7 @@ func (c *AppProjectClient) SaveOutputArtifact(ctx context.Context, userID, orgID
 		"output_artifact_id": artifactID,
 		"filename":           filename,
 		"media_type":         "image/png",
-		"size_bytes":         len(pngBytes),
+		"size_bytes":         int(sizeBytes),
 		"sha256":             shaHex,
 		"output_sha256":      shaHex,
 		"width":              w,
@@ -499,9 +520,12 @@ func (c *AppProjectClient) SaveOutputArtifact(ctx context.Context, userID, orgID
 		res["local_output_path"] = localContentPath
 	}
 
-	// Best-effort upload to Station Artifact v2 + app-project commit if configured with revision
+	uploadPath := localContentPath
+	if uploadPath == "" {
+		uploadPath = srcPNGPath
+	}
 	if c != nil && c.ArtifactURL != "" && c.ArtifactToken != "" && userID != "" && orgID != "" {
-		if v2Ref, revID, err := c.uploadAndCommitV2(ctx, userID, orgID, projectID, expectedRevID, taskID, filename, shaHex, pngBytes); err == nil && v2Ref != nil {
+		if v2Ref, revID, err := c.uploadAndCommitV2FromFile(ctx, userID, orgID, projectID, expectedRevID, taskID, filename, shaHex, sizeBytes, uploadPath); err == nil && v2Ref != nil {
 			res["artifact_v2"] = v2Ref
 			if revID != "" {
 				res["new_revision_id"] = revID
@@ -511,13 +535,37 @@ func (c *AppProjectClient) SaveOutputArtifact(ctx context.Context, userID, orgID
 	return res, nil
 }
 
-func (c *AppProjectClient) uploadAndCommitV2(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID, filename, shaHex string, pngBytes []byte) (map[string]string, string, error) {
+// SaveOutputArtifact persists the generated PNG bytes via a temporary file and delegates to SaveOutputArtifactFromFile.
+func (c *AppProjectClient) SaveOutputArtifact(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID string, pngBytes []byte, meta map[string]any) (map[string]any, error) {
+	tmpDir := os.TempDir()
+	if c != nil && c.ArtifactRoot != "" {
+		if st, err := os.Stat(c.ArtifactRoot); err == nil && st.IsDir() {
+			tmpDir = c.ArtifactRoot
+		}
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, ".sr-save-*.png")
+	if err != nil {
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if _, err := tmpFile.Write(pngBytes); err != nil {
+		_ = tmpFile.Close()
+		return nil, err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, err
+	}
+	return c.SaveOutputArtifactFromFile(ctx, userID, orgID, projectID, expectedRevID, taskID, tmpPath, meta)
+}
+
+func (c *AppProjectClient) uploadAndCommitV2FromFile(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID, filename, shaHex string, sizeBytes int64, filePath string) (map[string]string, string, error) {
 	reqID := newUUIDv7()
 	prepBody, _ := json.Marshal(map[string]any{
 		"write_id": newUUIDv7(),
 		"source":   map[string]any{"kind": "operator_output", "project_id": projectID},
 		"sha256":   shaHex,
-		"size":     len(pngBytes),
+		"size":     sizeBytes,
 		"mime":     "image/png",
 	})
 	prepReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ArtifactURL+"/v2/artifacts/uploads", bytes.NewReader(prepBody))
@@ -544,9 +592,18 @@ func (c *AppProjectClient) uploadAndCommitV2(ctx context.Context, userID, orgID,
 		return nil, "", errors.New("missing upload_id")
 	}
 
-	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, c.ArtifactURL+"/v2/artifacts/uploads/"+url.PathEscape(prepDoc.UploadID)+"/content", bytes.NewReader(pngBytes))
+	bodyFile, err := os.Open(filePath)
 	if err != nil {
 		return nil, "", err
+	}
+	defer bodyFile.Close()
+	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, c.ArtifactURL+"/v2/artifacts/uploads/"+url.PathEscape(prepDoc.UploadID)+"/content", bodyFile)
+	if err != nil {
+		return nil, "", err
+	}
+	putReq.ContentLength = sizeBytes
+	putReq.GetBody = func() (io.ReadCloser, error) {
+		return os.Open(filePath)
 	}
 	putReq.Header.Set("Authorization", "Bearer "+c.ArtifactToken)
 	putReq.Header.Set("Content-Type", "application/octet-stream")
@@ -664,6 +721,80 @@ func writeFileAtomic(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+func streamReaderToFileAtomic(r io.Reader, maxBytes int64, dstPath string) (string, int64, error) {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
+		return "", 0, err
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", dstPath, time.Now().UnixNano())
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", 0, err
+	}
+	h := sha256.New()
+	limited := io.Reader(r)
+	if maxBytes > 0 {
+		limited = io.LimitReader(r, maxBytes)
+	}
+	n, copyErr := io.Copy(io.MultiWriter(out, h), limited)
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmp)
+		return "", 0, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return "", 0, closeErr
+	}
+	if err := os.Rename(tmp, dstPath); err != nil {
+		_ = os.Remove(tmp)
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func copyFileAtomicAndHash(srcPath, dstPath string) (string, int64, error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer in.Close()
+	return streamReaderToFileAtomic(in, 0, dstPath)
+}
+
+func inspectImageDimsFile(path string) (int, int) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
+}
+
+func inspectFileSHA256AndDims(path string) (string, int64, int, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, 0, 0, err
+	}
+	defer f.Close()
+	w, h := 0, 0
+	if cfg, _, dErr := image.DecodeConfig(f); dErr == nil {
+		w, h = cfg.Width, cfg.Height
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", 0, 0, 0, err
+	}
+	hasher := sha256.New()
+	n, err := io.Copy(hasher, f)
+	if err != nil {
+		return "", 0, 0, 0, err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), n, w, h, nil
 }
 
 func inspectImageDims(raw []byte) (int, int) {
@@ -1055,11 +1186,20 @@ func (c *HTTPSchedulerLeaseClient) Heartbeat(ctx context.Context, cur SchedulerL
 }
 
 func (c *HTTPSchedulerLeaseClient) ReleaseDetailed(ctx context.Context, cur SchedulerLeaseDetail, settled bool, mode string, proof map[string]any) error {
+	_, err := c.ReleaseDetailedWithResult(ctx, cur, settled, mode, proof, "")
+	return err
+}
+
+func (c *HTTPSchedulerLeaseClient) ReleaseDetailedWithResult(ctx context.Context, cur SchedulerLeaseDetail, settled bool, mode string, proof map[string]any, idemSuffix string) (SchedulerLeaseDetail, error) {
 	if cur.LeaseID == "" {
-		return nil
+		return SchedulerLeaseDetail{}, nil
+	}
+	idem := fmt.Sprintf("rel:%s:%d", cur.LeaseID, cur.FencingToken)
+	if idemSuffix != "" {
+		idem += ":" + idemSuffix
 	}
 	body := map[string]any{
-		"idempotency_key": fmt.Sprintf("rel:%s:%d", cur.LeaseID, cur.FencingToken),
+		"idempotency_key": idem,
 		"fencing_token":   max(int64(1), cur.FencingToken),
 		"worker_settled":  settled,
 	}
@@ -1084,8 +1224,22 @@ func (c *HTTPSchedulerLeaseClient) ReleaseDetailed(ctx context.Context, cur Sche
 			body["supervisor_starttime_ticks"] = uint64(ticks)
 		}
 	}
-	_, _, err := c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+url.PathEscape(cur.LeaseID)+"/release", body)
-	return err
+	det, _, err := c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+url.PathEscape(cur.LeaseID)+"/release", body)
+	return det, err
+}
+
+func isLeaseReclaimingOrHoldingVRAM(det SchedulerLeaseDetail, err error) bool {
+	if strings.EqualFold(strings.TrimSpace(det.State), "reclaiming") ||
+		strings.EqualFold(strings.TrimSpace(det.BlockingReason), "WORKER_STILL_HOLDING_VRAM") {
+		return true
+	}
+	if err != nil {
+		_, code := ErrorCodeOf(err)
+		if code == "WORKER_STILL_HOLDING_VRAM" || strings.Contains(err.Error(), "WORKER_STILL_HOLDING_VRAM") {
+			return true
+		}
+	}
+	return false
 }
 
 type srHealthResponse struct {
@@ -1190,7 +1344,7 @@ func (e *ImageSRExecutor) reclaimWorkerGuard(ctx context.Context, lease Schedule
 
 // WarmManual acquires a :5056 lease (if not already held) and scales deploy/image-sr to 1 via Runtime.
 func (e *ImageSRExecutor) WarmManual(ctx context.Context) (int, []byte, error) {
-	if e.StopGate != nil && e.StopGate.IsStopped(ctx) {
+	if e.StopGate != nil && e.StopGate.IsStoppedFresh(ctx) {
 		b, _ := json.Marshal(map[string]any{"code": "APP_STOPPED", "error_code": "APP_STOPPED", "message": "application is stopped"})
 		return http.StatusConflict, b, nil
 	}
@@ -1240,7 +1394,7 @@ func (e *ImageSRExecutor) WarmManual(ctx context.Context) (int, []byte, error) {
 	return status, resp, nil
 }
 
-// ReclaimManual evicts worker VRAM, scales deploy/image-sr to 0 via Runtime, and releases any manual :5056 lease.
+// ReclaimManual evicts worker VRAM, releases any manual :5056 lease, and scales deploy/image-sr to 0 via Runtime.
 func (e *ImageSRExecutor) ReclaimManual(ctx context.Context) (int, []byte, error) {
 	e.manualMu.Lock()
 	cur := e.manualLease
@@ -1251,9 +1405,14 @@ func (e *ImageSRExecutor) ReclaimManual(ctx context.Context) (int, []byte, error
 	if cur != nil && cur.LeaseID != "" {
 		proof = e.reclaimWorkerGuard(ctx, *cur)
 	}
-	status, resp, err := e.Runtime.Forward(ctx, http.MethodPost, "reclaim", []byte(`{}`))
+	var reclaiming bool
 	if cur != nil && cur.LeaseID != "" && e.Leases != nil {
-		_ = e.Leases.ReleaseDetailed(ctx, *cur, true, "warm_idle_settled", proof)
+		det, relErr := e.Leases.ReleaseDetailedWithResult(ctx, *cur, true, "warm_idle_settled", proof, "")
+		reclaiming = isLeaseReclaimingOrHoldingVRAM(det, relErr)
+	}
+	status, resp, err := e.Runtime.Forward(ctx, http.MethodPost, "reclaim", []byte(`{}`))
+	if reclaiming && cur != nil && cur.LeaseID != "" && e.Leases != nil {
+		_, _ = e.Leases.ReleaseDetailedWithResult(ctx, *cur, true, "warm_idle_settled", proof, "manual-reclaim")
 	}
 	return status, resp, err
 }
@@ -1286,7 +1445,8 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 		}
 		task = latest
 	}
-	if srv.isStoppedNow(ctx) {
+	if srv.isStoppedFresh(ctx) {
+		srv.FailQueuedTasks(ctx, "APP_STOPPED", "application is stopped")
 		return srv.markTaskFailed(ctx, task, "APP_STOPPED", "application is stopped"), ErrAppStopped
 	}
 
@@ -1386,19 +1546,46 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 			leaseMu.Lock()
 			cur := lease
 			leaseMu.Unlock()
-			if reclaimProof == nil {
-				reclaimProof = e.reclaimWorkerGuard(execCtx, cur)
-				if reclaimProof != nil {
-					if ws, ok := reclaimProof["worker_settled"].(bool); ok && ws {
+
+			stoppedNow := srv.isStoppedFresh(execCtx)
+			if stoppedNow {
+				srv.FailQueuedTasks(execCtx, "APP_STOPPED", "application is stopped")
+			}
+			// When app is stopping (or no proof was collected yet), actively evict worker VRAM via
+			// /internal/v1/gpu-guard/reclaim before releasing the :5056 lease.
+			if stoppedNow || reclaimProof == nil {
+				if p := e.reclaimWorkerGuard(execCtx, cur); p != nil {
+					reclaimProof = p
+					if ws, ok := p["worker_settled"].(bool); ok && ws {
 						settled = true
 					}
 				}
 			}
-			// If app was stopped while we were draining in-flight, also ask Runtime to scale inference to 0.
-			if srv.isStoppedNow(execCtx) && e.Runtime != nil {
-				_, _, _ = e.Runtime.Forward(execCtx, http.MethodPost, "reclaim", []byte(`{}`))
+			relMode := "warm_idle_settled"
+			if cur.PodUID == "" && !settled {
+				relMode = "abort_unstarted"
 			}
-			_ = e.Leases.ReleaseDetailed(execCtx, cur, settled, "warm_idle_settled", reclaimProof)
+			relDet, relErr := e.Leases.ReleaseDetailedWithResult(execCtx, cur, settled, relMode, reclaimProof, "")
+			reclaiming := isLeaseReclaimingOrHoldingVRAM(relDet, relErr)
+			if !stoppedNow && reclaiming {
+				stoppedNow = srv.isStoppedFresh(execCtx)
+			}
+			// D-S7-6: After lease transitions out of running (or enters reclaiming due to resident
+			// model VRAM) while app is APP_STOPPED, ask Runtime to scale worker to 0 and settle release.
+			if stoppedNow {
+				if reclaiming {
+					if p := e.reclaimWorkerGuard(execCtx, cur); p != nil {
+						reclaimProof = p
+						settled = true
+					}
+				}
+				if e.Runtime != nil {
+					_, _, _ = e.Runtime.Forward(execCtx, http.MethodPost, "reclaim", []byte(`{}`))
+				}
+				if reclaiming {
+					_, _ = e.Leases.ReleaseDetailedWithResult(execCtx, cur, true, "warm_idle_settled", reclaimProof, "stop-reclaim")
+				}
+			}
 		}
 	}()
 
@@ -1475,11 +1662,17 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 	sourcePathForEngine := resolved.LocalPath
 	cropW, cropH := 0, 0
 	var cleanupCanvas string
-	if repeatPasses > 1 && len(resolved.RawBytes) > 0 {
-		if canvasPath, cw, ch, cErr := buildHighResMosaicInput(resolved.LocalPath, resolved.RawBytes, scale, repeatPasses); cErr == nil && canvasPath != "" {
-			sourcePathForEngine = canvasPath
-			cleanupCanvas = canvasPath
-			cropW, cropH = cw, ch
+	if repeatPasses > 1 {
+		srcBytes := resolved.RawBytes
+		if len(srcBytes) == 0 && resolved.LocalPath != "" {
+			srcBytes, _ = os.ReadFile(resolved.LocalPath)
+		}
+		if len(srcBytes) > 0 {
+			if canvasPath, cw, ch, cErr := buildHighResMosaicInput(resolved.LocalPath, srcBytes, scale, repeatPasses); cErr == nil && canvasPath != "" {
+				sourcePathForEngine = canvasPath
+				cleanupCanvas = canvasPath
+				cropW, cropH = cw, ch
+			}
 		}
 	}
 	if cleanupCanvas != "" {
@@ -1551,17 +1744,22 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 	var srResult map[string]any
 	_ = json.Unmarshal(upBytes, &srResult)
 
-	outPNG, err := os.ReadFile(engineOutPath)
-	if err != nil {
-		return srv.markTaskFailed(execCtx, task, "OUTPUT_READ_FAILED", err.Error()), err
+	if st, statErr := os.Stat(engineOutPath); statErr != nil || st.IsDir() {
+		errMsg := "output file missing"
+		if statErr != nil {
+			errMsg = statErr.Error()
+		}
+		return srv.markTaskFailed(execCtx, task, "OUTPUT_READ_FAILED", errMsg), fmt.Errorf("stat output: %s", errMsg)
 	}
+	artifactSourcePath := engineOutPath
 	if cropW > 0 && cropH > 0 {
-		if cropped, cErr := cropTopLeftPNG(outPNG, cropW, cropH); cErr == nil && len(cropped) > 0 {
-			outPNG = cropped
+		if croppedPath, cErr := cropTopLeftPNGFile(engineOutPath, cropW, cropH); cErr == nil && croppedPath != "" {
+			artifactSourcePath = croppedPath
+			defer func() { _ = os.Remove(croppedPath) }()
 		}
 	}
 
-	saved, err := e.Projects.SaveOutputArtifact(execCtx, task.UserID, task.OrganizationID, task.ProjectID, resolved.RevisionID, task.TaskID, outPNG, map[string]any{
+	saved, err := e.Projects.SaveOutputArtifactFromFile(execCtx, task.UserID, task.OrganizationID, task.ProjectID, resolved.RevisionID, task.TaskID, artifactSourcePath, map[string]any{
 		"engine":             "image-sr",
 		"model":              "kandinsky-imagesr-2.0",
 		"action":             "upscale",
@@ -1643,6 +1841,45 @@ func buildHighResMosaicInput(basePath string, srcBytes []byte, scale, repeatPass
 		}
 	}
 	return canvasPath, w * effScale, h * effScale, nil
+}
+
+func cropTopLeftPNGFile(srcPath string, targetW, targetH int) (string, error) {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	img, _, err := image.Decode(f)
+	_ = f.Close()
+	if err != nil {
+		return "", err
+	}
+	b := img.Bounds()
+	if b.Dx() <= targetW && b.Dy() <= targetH {
+		return "", nil
+	}
+	cw := min(targetW, b.Dx())
+	ch := min(targetH, b.Dy())
+	dst := image.NewRGBA(image.Rect(0, 0, cw, ch))
+	draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Src)
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(srcPath), ".sr-crop-*.png")
+	if err != nil {
+		tmpFile, err = os.CreateTemp(os.TempDir(), ".sr-crop-*.png")
+		if err != nil {
+			return "", err
+		}
+	}
+	tmpPath := tmpFile.Name()
+	if err := png.Encode(tmpFile, dst); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
 }
 
 func cropTopLeftPNG(pngBytes []byte, targetW, targetH int) ([]byte, error) {

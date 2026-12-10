@@ -118,17 +118,19 @@ type LeaseClient interface {
 }
 
 type Server struct {
-	Spec        OperatorSpec
-	AppVersion  string
-	StudioToken string
-	Store       TaskStore
-	Runtime     RuntimeForwarder
-	Leases      LeaseClient
-	IsStopped   func(ctx context.Context) bool
-	Execute     func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
-	Authorize   func(ctx context.Context, userID, orgID, projectID, sourceArtifactID string, requireWrite bool) (*ResolvedInput, error)
-	SRExecutor  *ImageSRExecutor
-	Projects    *AppProjectClient
+	Spec           OperatorSpec
+	AppVersion     string
+	StudioToken    string
+	Store          TaskStore
+	Runtime        RuntimeForwarder
+	Leases         LeaseClient
+	StopGate       *RuntimeStopGate
+	IsStopped      func(ctx context.Context) bool
+	IsStoppedFresh func(ctx context.Context) bool
+	Execute        func(ctx context.Context, task TaskRecord, lease *LeaseGrant) (map[string]any, error)
+	Authorize      func(ctx context.Context, userID, orgID, projectID, sourceArtifactID string, requireWrite bool) (*ResolvedInput, error)
+	SRExecutor     *ImageSRExecutor
+	Projects       *AppProjectClient
 
 	mu    sync.Mutex
 	seq   int
@@ -138,7 +140,7 @@ type Server struct {
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.2",
+		AppVersion:  "0.2.3",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -332,7 +334,7 @@ func (s *Server) handleEngine(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "PERMISSION_DENIED", "app:manage required")
 			return
 		}
-		if sub != "reclaim" && !strings.HasPrefix(sub, "jobs/") && s.IsStopped != nil && s.IsStopped(r.Context()) {
+		if sub != "reclaim" && !strings.HasPrefix(sub, "jobs/") && s.isStoppedFresh(r.Context()) {
 			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
@@ -441,7 +443,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
-		if s.isStoppedNow(r.Context()) {
+		if s.isStoppedFresh(r.Context()) {
 			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
 			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
@@ -561,7 +563,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeMCPToolError(w, http.StatusForbidden, rpc.ID, "PERMISSION_DENIED", "verified caller identity required")
 			return
 		}
-		if s.isStoppedNow(r.Context()) {
+		if s.isStoppedFresh(r.Context()) {
 			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
 			writeMCPToolError(w, http.StatusConflict, rpc.ID, "APP_STOPPED", "application is stopped")
 			return
@@ -680,6 +682,12 @@ func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgI
 		if authErr != nil {
 			return TaskRecord{}, false, authErr
 		}
+		// Re-verify fresh stop gate right after external ACL round-trip so stop transitions
+		// racing with project authorization never insert a new row into tasks.
+		if s.isStoppedFresh(ctx) {
+			s.FailQueuedTasks(ctx, "APP_STOPPED", "application is stopped")
+			return TaskRecord{}, false, ErrAppStopped
+		}
 	}
 
 	digest := computeDigest(params)
@@ -795,7 +803,38 @@ func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgI
 }
 
 func (s *Server) isStoppedNow(ctx context.Context) bool {
-	return s != nil && s.IsStopped != nil && s.IsStopped(ctx)
+	if s == nil {
+		return false
+	}
+	if s.IsStopped != nil {
+		return s.IsStopped(ctx)
+	}
+	if s.StopGate != nil {
+		return s.StopGate.IsStopped(ctx)
+	}
+	if s.SRExecutor != nil && s.SRExecutor.StopGate != nil {
+		return s.SRExecutor.StopGate.IsStopped(ctx)
+	}
+	return false
+}
+
+func (s *Server) isStoppedFresh(ctx context.Context) bool {
+	if s == nil {
+		return false
+	}
+	if s.IsStoppedFresh != nil {
+		return s.IsStoppedFresh(ctx)
+	}
+	if s.StopGate != nil && s.IsStopped == nil {
+		return s.StopGate.IsStoppedFresh(ctx)
+	}
+	if s.IsStopped != nil {
+		return s.IsStopped(ctx)
+	}
+	if s.SRExecutor != nil && s.SRExecutor.StopGate != nil {
+		return s.SRExecutor.StopGate.IsStoppedFresh(ctx)
+	}
+	return false
 }
 
 func (s *Server) saveTask(ctx context.Context, rec TaskRecord) {

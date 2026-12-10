@@ -295,7 +295,7 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 		Runtime: rt, Leases: leases, Projects: projects, StopGate: gate,
 	}
 	srv.Runtime = rt
-	srv.IsStopped = gate.IsStopped
+	srv.StopGate = gate
 	srv.Leases = leases
 	srv.Projects = projects
 	srv.Authorize = projects.AuthorizeAndResolveInput
@@ -428,6 +428,267 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 	_ = json.Unmarshal(wDetail.Body.Bytes(), &detailRec)
 	if !strings.HasPrefix(detailRec.InputPreviewURL, "data:image/png;base64,") || !strings.HasPrefix(detailRec.OutputPreviewURL, "data:image/png;base64,") {
 		t.Fatalf("expected real data:image/png previews on task detail, got in=%q out=%q", detailRec.InputPreviewURL, detailRec.OutputPreviewURL)
+	}
+	if workerWarm.Load() {
+		t.Fatalf("expected worker scaled to zero via Runtime reclaim after stop drain")
+	}
+}
+
+func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
+	tmpDir := t.TempDir()
+	tokPath := filepath.Join(tmpDir, "sa-token")
+	_ = os.WriteFile(tokPath, []byte("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJpbWFnZS1zciJ9.sig"), 0o600)
+
+	artRoot := filepath.Join(tmpDir, "projects", "image")
+	projDir := filepath.Join(artRoot, "prj-s7")
+	_ = os.MkdirAll(projDir, 0o755)
+	srcBytes := makeTestPNG(20, 16, color.RGBA{R: 60, G: 120, B: 180, A: 255})
+	srcSHA := sha256.Sum256(srcBytes)
+	_ = os.WriteFile(filepath.Join(projDir, "art-0000000000000077-in.png"), srcBytes, 0o644)
+	_ = os.WriteFile(filepath.Join(projDir, "art-0000000000000077.json"), []byte(`{"artifact_id":"art-0000000000000077","project_id":"prj-s7","filename":"in.png","sha256":"`+hex.EncodeToString(srcSHA[:])+`"}`), 0o644)
+
+	var appStopped atomic.Bool
+	var workerWarm atomic.Bool
+	var guardEvicted atomic.Bool
+	var reclaimCalls atomic.Int32
+	var releaseCalls atomic.Int32
+	var settledReleases atomic.Int32
+	var v2UploadedBytes atomic.Int64
+	blockUpscale := make(chan struct{})
+	upscaleStarted := make(chan struct{}, 2)
+
+	runtimeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/gpu-scheduler/leases/acquire":
+			if appStopped.Load() {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error_code":"APP_STOPPED","message":"application is stopped"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"lease_id":"lease-s7-1","fencing_token":11,"version":1,"state":"leased","holder_app_id":"image-sr","gpu_uuids":["GPU-11111111-2222-3333-4444-555555555555"],"expires_at":"2099-01-01T00:00:00Z"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/bind-target"):
+			_, _ = w.Write([]byte(`{"lease_id":"lease-s7-1","fencing_token":11,"version":2,"state":"running","holder_app_id":"image-sr","pod_uid":"pod-s7-1","container_id":"ctr-s7-1","boot_id":"boot-s7","gpu_uuids":["GPU-11111111-2222-3333-4444-555555555555"],"expires_at":"2099-01-01T00:00:00Z"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			_, _ = w.Write([]byte(`{"lease_id":"lease-s7-1","fencing_token":11,"version":3,"state":"running","expires_at":"2099-01-01T00:00:00Z"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/release"):
+			n := releaseCalls.Add(1)
+			// Simulate D-S7-6: first release sees resident worker Pod still holding VRAM until Runtime reclaim scales to 0.
+			if n == 1 || workerWarm.Load() {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"lease_id":"lease-s7-1","state":"reclaiming","error_code":"WORKER_STILL_HOLDING_VRAM","message":"worker pod still holding GPU VRAM"}`))
+				return
+			}
+			settledReleases.Add(1)
+			_, _ = w.Write([]byte(`{"lease_id":"lease-s7-1","state":"released"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/operator-engine/image-sr/warm":
+			if appStopped.Load() {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error_code":"APP_STOPPED","message":"application is stopped"}`))
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			var req struct {
+				LeaseID string `json:"leaseId"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			if strings.TrimSpace(req.LeaseID) == "" {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error_code":"LEASE_REQUIRED","message":"valid leaseId required"}`))
+				return
+			}
+			workerWarm.Store(true)
+			_, _ = w.Write([]byte(`{"status":"warming","deployment":"image-sr"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/operator-engine/image-sr/reclaim":
+			reclaimCalls.Add(1)
+			workerWarm.Store(false)
+			_, _ = w.Write([]byte(`{"appId":"image-sr","workerSettled":true,"scaledToZero":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer runtimeSrv.Close()
+
+	var flipStopDuringAuth atomic.Bool
+	projectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/internal/v1/project/open":
+			if flipStopDuringAuth.Load() {
+				appStopped.Store(true)
+			}
+			_, _ = w.Write([]byte(`{"project_id":"prj-s7","revision_id":"rev-10","manifest":{"files":[]}}`))
+		case r.URL.Path == "/internal/v1/project/commit":
+			_, _ = w.Write([]byte(`{"revision_id":"rev-11"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads":
+			_, _ = w.Write([]byte(`{"upload_id":"up-s7-1"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/v2/artifacts/uploads/up-s7-1/content":
+			b, _ := io.ReadAll(r.Body)
+			if r.ContentLength != int64(len(b)) || len(b) == 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			v2UploadedBytes.Store(int64(len(b)))
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads/up-s7-1/commit":
+			_, _ = w.Write([]byte(`{"store_id":"st-1","artifact_id":"v2-art-1","version_id":"v2-ver-1"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer projectSrv.Close()
+
+	engineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			if !workerWarm.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"healthy","models_loaded":true,"device":"cuda","receipt_store_id":"store-s7","runtime_identity":{"pod_uid":"pod-s7-1","container_id":"ctr-s7-1","boot_id":"boot-s7","supervisor_pid":202,"supervisor_starttime_ticks":1234,"visible_gpu_uuids":["GPU-11111111-2222-3333-4444-555555555555"]}}`))
+		case "/v1/upscale":
+			var req struct {
+				OutputPath string `json:"output_path"`
+				Scale      int    `json:"scale"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			upscaleStarted <- struct{}{}
+			<-blockUpscale
+			outBytes := makeTestPNG(20*req.Scale, 16*req.Scale, color.RGBA{R: 80, G: 210, B: 140, A: 255})
+			_ = os.MkdirAll(filepath.Dir(req.OutputPath), 0o755)
+			_ = os.WriteFile(req.OutputPath, outBytes, 0o644)
+			sum := sha256.Sum256(outBytes)
+			// Worker returns seal header while keeping resident model loaded in VRAM.
+			w.Header().Set("X-VF-Reclaim-Proof", `{"reclaimed":true,"token_sealed":true,"supervisor_pid":202,"supervisor_starttime_ticks":1234}`)
+			_, _ = w.Write([]byte(`{"status":"completed","output_sha256":"` + hex.EncodeToString(sum[:]) + `"}`))
+		case "/internal/v1/gpu-guard/reclaim":
+			guardEvicted.Store(true)
+			_, _ = w.Write([]byte(`{"reclaimed":true,"worker_settled":true,"supervisor_pid":202,"supervisor_starttime_ticks":1234}`))
+		}
+	}))
+	defer engineSrv.Close()
+
+	// Use production 2-second TTL on RuntimeStopGate!
+	rt := &operatorcontrol.HTTPRuntimeForwarder{BaseURL: runtimeSrv.URL, AppID: "image-sr", TokenPath: tokPath}
+	gate := &operatorcontrol.RuntimeStopGate{Runtime: rt, TTL: 2 * time.Second}
+	leases := &operatorcontrol.HTTPSchedulerLeaseClient{
+		BaseURL: runtimeSrv.URL, HolderAppID: "image-sr", ConsumerKind: "image-sr",
+		TokenPath: tokPath, TTLSeconds: 90, PollInterval: 20 * time.Millisecond, IsStopped: gate.IsStopped,
+	}
+	projects := &operatorcontrol.AppProjectClient{
+		ProjectURL: projectSrv.URL, ProjectToken: "proj-tok",
+		ArtifactURL: projectSrv.URL, ArtifactToken: "art-tok",
+		ArtifactRoot: artRoot,
+	}
+	srExec := &operatorcontrol.ImageSRExecutor{
+		EngineBaseURL: engineSrv.URL, RuntimeToken: "rt-tok",
+		StartupWait: 5 * time.Second, HeartbeatTick: 40 * time.Millisecond, PollTick: 20 * time.Millisecond,
+		Runtime: rt, Leases: leases, Projects: projects, StopGate: gate,
+	}
+	srv := operatorcontrol.NewServer(operatorcontrol.ImageSRSpec())
+	srv.Runtime = rt
+	srv.StopGate = gate
+	srv.Leases = leases
+	srv.Projects = projects
+	srv.Authorize = projects.AuthorizeAndResolveInput
+	srv.SRExecutor = srExec
+
+	// Verify D-S7-5 streaming input resolution does not retain RawBytes in memory.
+	resIn, err := projects.AuthorizeAndResolveInput(context.Background(), "u1", "org-1", "prj-s7", "art-0000000000000077", true)
+	if err != nil || len(resIn.RawBytes) != 0 || resIn.Width != 20 || resIn.Height != 16 || resIn.SHA256 != hex.EncodeToString(srcSHA[:]) {
+		t.Fatalf("expected streaming input resolution with empty RawBytes, got %+v err=%v", resIn, err)
+	}
+
+	// 1. D-S7-7: Prime stopped=false cache with 2s TTL, immediately flip appStopped=true (<10ms),
+	// and verify POST /api/v1/tasks immediately returns 409 APP_STOPPED with 0 ledger rows!
+	if gate.IsStopped(context.Background()) {
+		t.Fatalf("expected running before stop")
+	}
+	appStopped.Store(true) // <10ms after positive cache fill (2s TTL still active!)
+	if !gate.IsStopped(context.Background()) {
+		// Cached read still sees false before write admission refreshes it
+	}
+	reqUI := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"projectId":"prj-s7","sourceArtifactId":"art-0000000000000077","scale":4,"idempotencyKey":"s7-ui-after-stop"}`))
+	reqUI.Header.Set("X-User-Id", "u1")
+	reqUI.Header.Set("X-Organization-Id", "org-1")
+	wUI := httptest.NewRecorder()
+	srv.ServeHTTP(wUI, reqUI)
+	if wUI.Code != http.StatusConflict || !strings.Contains(wUI.Body.String(), "APP_STOPPED") {
+		t.Fatalf("D-S7-7 regression: expected 409 APP_STOPPED within 2s cache window on POST /api/v1/tasks, got %d %s", wUI.Code, wUI.Body.String())
+	}
+
+	// Re-prime stopped=false cache and immediately flip appStopped=true (<10ms) before MCP tools/call
+	appStopped.Store(false)
+	if gate.IsStoppedFresh(context.Background()) {
+		t.Fatalf("expected fresh running state")
+	}
+	appStopped.Store(true)
+	mcpBody := `{"jsonrpc":"2.0","id":"s7-mcp","method":"tools/call","params":{"name":"imagesr.upscale","arguments":{"project_id":"prj-s7","source_artifact_id":"art-0000000000000077","scale":4,"request_id":"s7-mcp-after-stop"}}}`
+	reqMCP := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(mcpBody))
+	reqMCP.Header.Set("X-User-Id", "u1")
+	reqMCP.Header.Set("X-Organization-Id", "org-1")
+	wMCP := httptest.NewRecorder()
+	srv.ServeHTTP(wMCP, reqMCP)
+	if wMCP.Code != http.StatusConflict || !strings.Contains(wMCP.Body.String(), "APP_STOPPED") {
+		t.Fatalf("D-S7-7 regression: expected 409 APP_STOPPED within 2s cache window on MCP tools/call, got %d %s", wMCP.Code, wMCP.Body.String())
+	}
+
+	// Also verify stop flipping mid-Authorize still rejects with 409 APP_STOPPED and 0 ledger rows!
+	appStopped.Store(false)
+	_ = gate.IsStoppedFresh(context.Background())
+	flipStopDuringAuth.Store(true)
+	reqRace := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"projectId":"prj-s7","sourceArtifactId":"art-0000000000000077","scale":2,"idempotencyKey":"s7-auth-race"}`))
+	reqRace.Header.Set("X-User-Id", "u1")
+	reqRace.Header.Set("X-Organization-Id", "org-1")
+	wRace := httptest.NewRecorder()
+	srv.ServeHTTP(wRace, reqRace)
+	flipStopDuringAuth.Store(false)
+	if wRace.Code != http.StatusConflict || !strings.Contains(wRace.Body.String(), "APP_STOPPED") {
+		t.Fatalf("expected 409 APP_STOPPED when stop flips during Authorize, got %d %s", wRace.Code, wRace.Body.String())
+	}
+
+	// Verify ZERO tasks were inserted into ledger across all 3 stopped submissions!
+	wList := httptest.NewRecorder()
+	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+	reqList.Header.Set("X-User-Id", "u1")
+	reqList.Header.Set("X-Organization-Id", "org-1")
+	srv.ServeHTTP(wList, reqList)
+	if !strings.Contains(wList.Body.String(), `"items":[]`) {
+		t.Fatalf("D-S7-7 regression: stopped requests leaked rows into task ledger: %s", wList.Body.String())
+	}
+
+	// 2. D-S7-6 + D-S7-5: Start in-flight scale=4 task, prime 2s positive cache right before stop,
+	// flip appStopped=true, unblock inference, and verify WORKER_STILL_HOLDING_VRAM never fails Task 1,
+	// triggers guard eviction + Runtime reclaim (scale to 0) + release settlement, and streams Artifact v2 PUT!
+	appStopped.Store(false)
+	_ = gate.IsStoppedFresh(context.Background())
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	var wInflight *httptest.ResponseRecorder
+	go func() {
+		defer wg.Done()
+		b := `{"jsonrpc":"2.0","id":"s7-inflight","method":"tools/call","params":{"name":"imagesr.upscale","arguments":{"project_id":"prj-s7","source_artifact_id":"art-0000000000000077","scale":4,"request_id":"s7-inflight-1"}}}`
+		r := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(b))
+		r.Header.Set("X-User-Id", "u1")
+		r.Header.Set("X-Organization-Id", "org-1")
+		wInflight = httptest.NewRecorder()
+		srv.ServeHTTP(wInflight, r)
+	}()
+
+	<-upscaleStarted
+	_ = gate.IsStoppedFresh(context.Background()) // refresh stopped=false cache (2s TTL)
+	appStopped.Store(true)                        // stop immediately (<10ms later)
+	close(blockUpscale)
+	wg.Wait()
+
+	if wInflight.Code != http.StatusOK || !strings.Contains(wInflight.Body.String(), `"status":"succeeded"`) {
+		t.Fatalf("D-S7-6 regression: in-flight task failed on WORKER_STILL_HOLDING_VRAM: %d %s", wInflight.Code, wInflight.Body.String())
+	}
+	if !guardEvicted.Load() || reclaimCalls.Load() < 1 || workerWarm.Load() || settledReleases.Load() < 1 {
+		t.Fatalf("D-S7-6 regression: expected guard eviction, Runtime reclaim to 0, and settled release; got guardEvicted=%v reclaimCalls=%d workerWarm=%v settledReleases=%d",
+			guardEvicted.Load(), reclaimCalls.Load(), workerWarm.Load(), settledReleases.Load())
+	}
+	if v2UploadedBytes.Load() <= 0 || !strings.Contains(wInflight.Body.String(), `"new_revision_id":"rev-11"`) {
+		t.Fatalf("D-S7-5 streaming Artifact v2 upload failed: bytes=%d body=%s", v2UploadedBytes.Load(), wInflight.Body.String())
 	}
 }
 
