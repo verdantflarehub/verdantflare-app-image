@@ -216,9 +216,8 @@ IMAGE_TOOLS_SCHEMA = [
                 "cref": {"type": "string", "description": "Midjourney --cref HTTPS URL (apimart, non-Niji 8)"},
                 "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] (apimart, non-Niji 8)"},
                 "personalize": {"type": "string", "description": "Midjourney moodboard/personalization code(s) (apimart)"},
-                "hd": {"type": "boolean", "description": "Midjourney native HD edit for v9 / v8.2 / Niji 8 (apimart)"},
-                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v9 / v8.2 / Niji 8 (apimart)"},
-                "thinking": {"type": "boolean", "description": "Midjourney V9 --thinking reasoning mode (apimart, midjourney-v9 only)"},
+                "hd": {"type": "boolean", "description": "Midjourney native HD edit for v8.2 / Niji 8 (apimart)"},
+                "raw": {"type": "boolean", "description": "Midjourney --raw mode for v8.2 / Niji 8 (apimart)"},
                 "upscale": {"type": "string", "description": "Optional upscale mode (2k/4k for google-flow; true/2k for apimart)"},
                 "upscale_index": {"type": "integer", "description": "Midjourney upscale quadrant 1-4 (apimart, default 1)"},
                 "project_id": {"type": "string"},
@@ -1333,7 +1332,7 @@ async def image_edit(
         raise ValueError("INVALID_ARGUMENT: moss_mode requires moss-image")
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v9", "midjourney": "midjourney-v9", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params = {
         "action": "edit",

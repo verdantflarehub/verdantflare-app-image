@@ -122,7 +122,7 @@ class ApimartProviderTests(unittest.TestCase):
 
     def test_v9_thinking_and_guardrails(self):
         norm_v9 = normalize_apimart_params({
-            "action": "edit",
+            "action": "generate",
             "model": "midjourney-v9",
             "prompt": "integrate hero into wet neon alley",
             "aspect_ratio": "16:9",
@@ -132,6 +132,21 @@ class ApimartProviderTests(unittest.TestCase):
         })
         self.assertEqual(norm_v9["model"], "midjourney-v9")
         self.assertTrue(norm_v9["thinking"])
+
+        # Omitted model on edit defaults to midjourney-v8.2; explicit midjourney-v9 on edit is rejected
+        norm_default_edit = normalize_apimart_params({
+            "action": "edit",
+            "prompt": "change jacket to crimson",
+        })
+        self.assertEqual(norm_default_edit["model"], "midjourney-v8.2")
+
+        with self.assertRaises(ValueError) as ctx_v9_edit:
+            normalize_apimart_params({
+                "action": "edit",
+                "model": "midjourney-v9",
+                "prompt": "edit with v9",
+            })
+        self.assertEqual(str(ctx_v9_edit.exception), "capability_not_supported")
 
         with self.assertRaises(ValueError) as ctx_v9_raw:
             normalize_apimart_params({

@@ -19,7 +19,7 @@ APIMART_MODEL_CATALOG = (
         "display_name": "Midjourney v9",
         "card_title": "Midjourney v9",
         "card_group": "midjourney-v9",
-        "operations": ["image.generate", "image.edit"],
+        "operations": ["image.generate"],
         "execution_state": "enabled",
     },
     {
@@ -45,8 +45,11 @@ def normalize_apimart_params(params: dict) -> dict:
     p = dict(params)
     if p.get("action") == "inpaint" or p.get("mask_artifact_id") is not None or p.get("mask") is not None:
         raise ValueError("unsupported_parameter")
-    model = p.get("model") or DEFAULT_APIMART_MODEL
+    default_model = "midjourney-v8.2" if p.get("action") == "edit" else DEFAULT_APIMART_MODEL
+    model = p.get("model") or default_model
     if model not in SUPPORTED_APIMART_MODELS:
+        raise ValueError("capability_not_supported")
+    if p.get("action") == "edit" and model == "midjourney-v9":
         raise ValueError("capability_not_supported")
     p["model"] = model
     prompt = p.get("prompt")
