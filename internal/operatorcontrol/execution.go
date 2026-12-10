@@ -1162,6 +1162,17 @@ func (c *HTTPSchedulerLeaseClient) BindTarget(ctx context.Context, cur Scheduler
 	updated.AttemptID = firstNonEmpty(updated.AttemptID, cur.AttemptID)
 	updated.StageID = firstNonEmpty(updated.StageID, cur.StageID)
 	updated.HolderTaskID = firstNonEmpty(updated.HolderTaskID, cur.HolderTaskID)
+	updated.PodUID = firstNonEmpty(updated.PodUID, ident.PodUID, cur.PodUID)
+	updated.ContainerID = firstNonEmpty(updated.ContainerID, ident.ContainerID, cur.ContainerID)
+	updated.BootID = firstNonEmpty(updated.BootID, ident.BootID, cur.BootID)
+	updated.GPUUUID = firstNonEmpty(updated.GPUUUID, cur.GPUUUID)
+	if len(updated.GPUUUIDs) == 0 {
+		if len(ident.VisibleGPUUUIDs) > 0 {
+			updated.GPUUUIDs = ident.VisibleGPUUUIDs
+		} else {
+			updated.GPUUUIDs = cur.GPUUUIDs
+		}
+	}
 	return updated, nil
 }
 
@@ -1182,7 +1193,22 @@ func (c *HTTPSchedulerLeaseClient) Heartbeat(ctx context.Context, cur SchedulerL
 	updated.AttemptID = firstNonEmpty(updated.AttemptID, cur.AttemptID)
 	updated.StageID = firstNonEmpty(updated.StageID, cur.StageID)
 	updated.HolderTaskID = firstNonEmpty(updated.HolderTaskID, cur.HolderTaskID)
+	updated.PodUID = firstNonEmpty(updated.PodUID, cur.PodUID)
+	updated.ContainerID = firstNonEmpty(updated.ContainerID, cur.ContainerID)
+	updated.BootID = firstNonEmpty(updated.BootID, cur.BootID)
+	updated.GPUUUID = firstNonEmpty(updated.GPUUUID, cur.GPUUUID)
+	if len(updated.GPUUUIDs) == 0 {
+		updated.GPUUUIDs = cur.GPUUUIDs
+	}
 	return updated, nil
+}
+
+func (c *HTTPSchedulerLeaseClient) GetDetailed(ctx context.Context, leaseID string) (SchedulerLeaseDetail, error) {
+	if strings.TrimSpace(leaseID) == "" {
+		return SchedulerLeaseDetail{}, nil
+	}
+	det, _, err := c.do(ctx, http.MethodGet, "/internal/v1/gpu-scheduler/leases/"+url.PathEscape(leaseID), nil)
+	return det, err
 }
 
 func (c *HTTPSchedulerLeaseClient) ReleaseDetailed(ctx context.Context, cur SchedulerLeaseDetail, settled bool, mode string, proof map[string]any) error {
@@ -1226,6 +1252,17 @@ func (c *HTTPSchedulerLeaseClient) ReleaseDetailedWithResult(ctx context.Context
 	}
 	det, _, err := c.do(ctx, http.MethodPost, "/internal/v1/gpu-scheduler/leases/"+url.PathEscape(cur.LeaseID)+"/release", body)
 	return det, err
+}
+
+func isLeaseTerminalReleased(det SchedulerLeaseDetail, err error) bool {
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(det.State)) {
+	case "released", "expired":
+		return true
+	}
+	return false
 }
 
 func isLeaseReclaimingOrHoldingVRAM(det SchedulerLeaseDetail, err error) bool {
@@ -1394,6 +1431,63 @@ func (e *ImageSRExecutor) WarmManual(ctx context.Context) (int, []byte, error) {
 	return status, resp, nil
 }
 
+func (e *ImageSRExecutor) reclaimRuntimeToZero(ctx context.Context) bool {
+	if e == nil || e.Runtime == nil {
+		return false
+	}
+	poll := e.PollTick
+	if poll <= 0 {
+		poll = 500 * time.Millisecond
+	}
+	wait := 45 * time.Second
+	if e.StartupWait > 0 && e.StartupWait < wait {
+		wait = e.StartupWait
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		st, resp, err := e.Runtime.Forward(ctx, http.MethodPost, "reclaim", []byte(`{}`))
+		if err == nil && st >= 200 && st < 300 {
+			var doc struct {
+				WorkerSettled      bool `json:"workerSettled"`
+				WorkerSettledSnake bool `json:"worker_settled"`
+				ScaledToZero       bool `json:"scaledToZero"`
+				ScaledToZeroSnake  bool `json:"scaled_to_zero"`
+			}
+			if json.Unmarshal(resp, &doc) != nil ||
+				doc.WorkerSettled || doc.WorkerSettledSnake || doc.ScaledToZero || doc.ScaledToZeroSnake ||
+				len(bytes.TrimSpace(resp)) <= 2 {
+				return true
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(poll, time.Second)):
+		}
+	}
+}
+
+func (e *ImageSRExecutor) settleLeaseAfterRuntimeReclaim(ctx context.Context, cur SchedulerLeaseDetail, runtimeSettled bool, proof map[string]any) {
+	if e == nil || e.Leases == nil || cur.LeaseID == "" {
+		return
+	}
+	if fresh, gErr := e.Leases.GetDetailed(ctx, cur.LeaseID); gErr == nil && fresh.LeaseID == cur.LeaseID {
+		if isLeaseTerminalReleased(fresh, nil) {
+			return
+		}
+		if fresh.FencingToken == cur.FencingToken {
+			cur.Version = fresh.Version
+		}
+	}
+	det, relErr := e.Leases.ReleaseDetailedWithResult(ctx, cur, runtimeSettled || proof != nil, "container_exited", nil, "container-exited")
+	if !isLeaseTerminalReleased(det, relErr) {
+		_, _ = e.Leases.ReleaseDetailedWithResult(ctx, cur, true, "warm_idle_settled", proof, "reclaim-settled")
+	}
+}
+
 // ReclaimManual evicts worker VRAM, releases any manual :5056 lease, and scales deploy/image-sr to 0 via Runtime.
 func (e *ImageSRExecutor) ReclaimManual(ctx context.Context) (int, []byte, error) {
 	e.manualMu.Lock()
@@ -1405,14 +1499,18 @@ func (e *ImageSRExecutor) ReclaimManual(ctx context.Context) (int, []byte, error
 	if cur != nil && cur.LeaseID != "" {
 		proof = e.reclaimWorkerGuard(ctx, *cur)
 	}
-	var reclaiming bool
+	released := true
 	if cur != nil && cur.LeaseID != "" && e.Leases != nil {
 		det, relErr := e.Leases.ReleaseDetailedWithResult(ctx, *cur, true, "warm_idle_settled", proof, "")
-		reclaiming = isLeaseReclaimingOrHoldingVRAM(det, relErr)
+		released = isLeaseTerminalReleased(det, relErr)
 	}
 	status, resp, err := e.Runtime.Forward(ctx, http.MethodPost, "reclaim", []byte(`{}`))
-	if reclaiming && cur != nil && cur.LeaseID != "" && e.Leases != nil {
-		_, _ = e.Leases.ReleaseDetailedWithResult(ctx, *cur, true, "warm_idle_settled", proof, "manual-reclaim")
+	if !released && cur != nil && cur.LeaseID != "" && e.Leases != nil {
+		runtimeSettled := err == nil && status >= 200 && status < 300
+		if !runtimeSettled {
+			runtimeSettled = e.reclaimRuntimeToZero(ctx)
+		}
+		e.settleLeaseAfterRuntimeReclaim(ctx, *cur, runtimeSettled, proof)
 	}
 	return status, resp, err
 }
@@ -1551,14 +1649,14 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 			if stoppedNow {
 				srv.FailQueuedTasks(execCtx, "APP_STOPPED", "application is stopped")
 			}
-			// When app is stopping (or no proof was collected yet), actively evict worker VRAM via
-			// /internal/v1/gpu-guard/reclaim before releasing the :5056 lease.
-			if stoppedNow || reclaimProof == nil {
-				if p := e.reclaimWorkerGuard(execCtx, cur); p != nil {
-					reclaimProof = p
-					if ws, ok := p["worker_settled"].(bool); ok && ws {
-						settled = true
-					}
+			// D-S7-9 / D-S7-6: Regardless of stoppedNow, /v1/upscale's X-VF-Reclaim-Proof does not
+			// unload the resident CUDA child process. Always evict worker VRAM via /internal/v1/gpu-guard/reclaim
+			// before releasing the :5056 lease, retire the idle worker via Runtime reclaim, and if
+			// the first release entered reclaiming (or returned an error), settle to "released".
+			if p := e.reclaimWorkerGuard(execCtx, cur); p != nil {
+				reclaimProof = p
+				if ws, ok := p["worker_settled"].(bool); ok && ws {
+					settled = true
 				}
 			}
 			relMode := "warm_idle_settled"
@@ -1566,25 +1664,13 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 				relMode = "abort_unstarted"
 			}
 			relDet, relErr := e.Leases.ReleaseDetailedWithResult(execCtx, cur, settled, relMode, reclaimProof, "")
-			reclaiming := isLeaseReclaimingOrHoldingVRAM(relDet, relErr)
-			if !stoppedNow && reclaiming {
-				stoppedNow = srv.isStoppedFresh(execCtx)
+			released := isLeaseTerminalReleased(relDet, relErr)
+			runtimeSettled := false
+			if cur.PodUID != "" || stoppedNow || !released || reclaimProof != nil {
+				runtimeSettled = e.reclaimRuntimeToZero(execCtx)
 			}
-			// D-S7-6: After lease transitions out of running (or enters reclaiming due to resident
-			// model VRAM) while app is APP_STOPPED, ask Runtime to scale worker to 0 and settle release.
-			if stoppedNow {
-				if reclaiming {
-					if p := e.reclaimWorkerGuard(execCtx, cur); p != nil {
-						reclaimProof = p
-						settled = true
-					}
-				}
-				if e.Runtime != nil {
-					_, _, _ = e.Runtime.Forward(execCtx, http.MethodPost, "reclaim", []byte(`{}`))
-				}
-				if reclaiming {
-					_, _ = e.Leases.ReleaseDetailedWithResult(execCtx, cur, true, "warm_idle_settled", reclaimProof, "stop-reclaim")
-				}
+			if !released {
+				e.settleLeaseAfterRuntimeReclaim(execCtx, cur, runtimeSettled, reclaimProof)
 			}
 		}
 	}()

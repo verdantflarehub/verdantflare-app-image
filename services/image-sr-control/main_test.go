@@ -692,6 +692,157 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 	}
 }
 
+func TestImageSRRunningNonStoppedTaskConvergesReclaimingLeaseToReleased(t *testing.T) {
+	for _, firstRespMode := range []string{"http200_reclaiming", "http409_holding_vram"} {
+		t.Run(firstRespMode, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			tokPath := filepath.Join(tmpDir, "sa-token")
+			_ = os.WriteFile(tokPath, []byte("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJpbWFnZS1zciJ9.sig"), 0o600)
+
+			artRoot := filepath.Join(tmpDir, "projects", "image")
+			projDir := filepath.Join(artRoot, "prj-s79")
+			_ = os.MkdirAll(projDir, 0o755)
+			srcBytes := makeTestPNG(16, 16, color.RGBA{R: 50, G: 100, B: 150, A: 255})
+			srcSHA := sha256.Sum256(srcBytes)
+			_ = os.WriteFile(filepath.Join(projDir, "art-0000000000000099-in.png"), srcBytes, 0o644)
+			_ = os.WriteFile(filepath.Join(projDir, "art-0000000000000099.json"), []byte(`{"artifact_id":"art-0000000000000099","project_id":"prj-s79","filename":"in.png","sha256":"`+hex.EncodeToString(srcSHA[:])+`"}`), 0o644)
+
+			var workerWarm atomic.Bool
+			var guardEvicted atomic.Bool
+			var reclaimPolls atomic.Int32
+			var releaseCalls atomic.Int32
+			var leaseState atomic.Value
+			leaseState.Store("none")
+
+			// App stays RUNNING (stoppedNow == false) for the entire test!
+			runtimeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/gpu-scheduler/leases/acquire":
+					leaseState.Store("leased")
+					_, _ = w.Write([]byte(`{"lease_id":"lease-s79-1","fencing_token":21,"version":1,"state":"leased","holder_app_id":"image-sr","gpu_uuids":["GPU-11111111-2222-3333-4444-555555555555"],"expires_at":"2099-01-01T00:00:00Z"}`))
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/bind-target"):
+					leaseState.Store("running")
+					_, _ = w.Write([]byte(`{"lease_id":"lease-s79-1","fencing_token":21,"version":2,"state":"running","holder_app_id":"image-sr","pod_uid":"pod-s79-1","container_id":"ctr-s79-1","boot_id":"boot-s79","gpu_uuids":["GPU-11111111-2222-3333-4444-555555555555"],"expires_at":"2099-01-01T00:00:00Z"}`))
+				case r.Method == http.MethodGet && r.URL.Path == "/internal/v1/gpu-scheduler/leases/lease-s79-1":
+					st, _ := leaseState.Load().(string)
+					_, _ = w.Write([]byte(`{"lease_id":"lease-s79-1","fencing_token":21,"version":3,"state":"` + st + `"}`))
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/release"):
+					n := releaseCalls.Add(1)
+					if n == 1 || workerWarm.Load() {
+						leaseState.Store("reclaiming")
+						if firstRespMode == "http200_reclaiming" {
+							w.WriteHeader(http.StatusOK)
+							_, _ = w.Write([]byte(`{"lease_id":"lease-s79-1","fencing_token":21,"version":3,"state":"reclaiming","blocking_reason":"WORKER_STILL_HOLDING_VRAM"}`))
+						} else {
+							w.WriteHeader(http.StatusConflict)
+							_, _ = w.Write([]byte(`{"lease_id":"lease-s79-1","state":"reclaiming","error_code":"WORKER_STILL_HOLDING_VRAM","message":"worker pod still holding GPU VRAM"}`))
+						}
+						return
+					}
+					leaseState.Store("released")
+					_, _ = w.Write([]byte(`{"lease_id":"lease-s79-1","fencing_token":21,"version":4,"state":"released"}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/operator-engine/image-sr/warm":
+					raw, _ := io.ReadAll(r.Body)
+					var req struct {
+						LeaseID string `json:"leaseId"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					if strings.TrimSpace(req.LeaseID) == "" {
+						// Empty-lease probe -> app is NOT stopped (LEASE_REQUIRED)!
+						w.WriteHeader(http.StatusConflict)
+						_, _ = w.Write([]byte(`{"error_code":"LEASE_REQUIRED","message":"valid leaseId required"}`))
+						return
+					}
+					workerWarm.Store(true)
+					_, _ = w.Write([]byte(`{"status":"warming","deployment":"image-sr"}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/internal/v1/operator-engine/image-sr/reclaim":
+					p := reclaimPolls.Add(1)
+					if p < 2 {
+						// Simulate Pod still Terminating on first poll, settling on second poll.
+						_, _ = w.Write([]byte(`{"appId":"image-sr","workerSettled":false,"scaledToZero":false}`))
+						return
+					}
+					workerWarm.Store(false)
+					_, _ = w.Write([]byte(`{"appId":"image-sr","workerSettled":true,"scaledToZero":true}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer runtimeSrv.Close()
+
+			engineSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/health":
+					if !workerWarm.Load() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					_, _ = w.Write([]byte(`{"status":"healthy","models_loaded":true,"device":"cuda","receipt_store_id":"store-s79","runtime_identity":{"pod_uid":"pod-s79-1","container_id":"ctr-s79-1","boot_id":"boot-s79","supervisor_pid":303,"supervisor_starttime_ticks":5678,"visible_gpu_uuids":["GPU-11111111-2222-3333-4444-555555555555"]}}`))
+				case "/v1/upscale":
+					var req struct {
+						OutputPath string `json:"output_path"`
+						Scale      int    `json:"scale"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					outBytes := makeTestPNG(16*req.Scale, 16*req.Scale, color.RGBA{R: 90, G: 190, B: 130, A: 255})
+					_ = os.MkdirAll(filepath.Dir(req.OutputPath), 0o755)
+					_ = os.WriteFile(req.OutputPath, outBytes, 0o644)
+					sum := sha256.Sum256(outBytes)
+					// Returns non-nil X-VF-Reclaim-Proof while resident model still holds VRAM.
+					w.Header().Set("X-VF-Reclaim-Proof", `{"reclaimed":true,"token_sealed":true,"supervisor_pid":303,"supervisor_starttime_ticks":5678}`)
+					_, _ = w.Write([]byte(`{"status":"completed","output_sha256":"` + hex.EncodeToString(sum[:]) + `"}`))
+				case "/internal/v1/gpu-guard/reclaim":
+					guardEvicted.Store(true)
+					_, _ = w.Write([]byte(`{"reclaimed":true,"worker_settled":true,"supervisor_pid":303,"supervisor_starttime_ticks":5678}`))
+				}
+			}))
+			defer engineSrv.Close()
+
+			rt := &operatorcontrol.HTTPRuntimeForwarder{BaseURL: runtimeSrv.URL, AppID: "image-sr", TokenPath: tokPath}
+			gate := &operatorcontrol.RuntimeStopGate{Runtime: rt, TTL: 2 * time.Second}
+			leases := &operatorcontrol.HTTPSchedulerLeaseClient{
+				BaseURL: runtimeSrv.URL, HolderAppID: "image-sr", ConsumerKind: "image-sr",
+				TokenPath: tokPath, TTLSeconds: 90, PollInterval: 15 * time.Millisecond, IsStopped: gate.IsStopped,
+			}
+			projects := &operatorcontrol.AppProjectClient{ArtifactRoot: artRoot}
+			srExec := &operatorcontrol.ImageSRExecutor{
+				EngineBaseURL: engineSrv.URL, RuntimeToken: "rt-tok",
+				StartupWait: 5 * time.Second, HeartbeatTick: 40 * time.Millisecond, PollTick: 15 * time.Millisecond,
+				Runtime: rt, Leases: leases, Projects: projects, StopGate: gate,
+			}
+			srv := operatorcontrol.NewServer(operatorcontrol.ImageSRSpec())
+			srv.Runtime = rt
+			srv.StopGate = gate
+			srv.Leases = leases
+			srv.Projects = projects
+			srv.Authorize = projects.AuthorizeAndResolveInput
+			srv.SRExecutor = srExec
+
+			mcpBody := `{"jsonrpc":"2.0","id":"s79-1","method":"tools/call","params":{"name":"imagesr.upscale","arguments":{"project_id":"prj-s79","source_artifact_id":"art-0000000000000099","scale":2,"request_id":"s79-run-1"}}}`
+			req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(mcpBody))
+			req.Header.Set("X-User-Id", "u1")
+			req.Header.Set("X-Organization-Id", "org-1")
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"succeeded"`) {
+				t.Fatalf("expected succeeded task in running state, got %d %s", w.Code, w.Body.String())
+			}
+			if gate.IsStoppedFresh(context.Background()) {
+				t.Fatalf("expected app to remain running (stoppedNow == false)")
+			}
+			if !guardEvicted.Load() || reclaimPolls.Load() < 2 || workerWarm.Load() {
+				t.Fatalf("D-S7-9 regression: expected guard eviction + Runtime reclaim settlement to 0 in running state, got guardEvicted=%v reclaimPolls=%d workerWarm=%v",
+					guardEvicted.Load(), reclaimPolls.Load(), workerWarm.Load())
+			}
+			finalState, _ := leaseState.Load().(string)
+			if finalState != "released" {
+				t.Fatalf("D-S7-9 regression: lease remained in %q instead of converging to \"released\" (releaseCalls=%d)", finalState, releaseCalls.Load())
+			}
+		})
+	}
+}
+
 func jsonNumber(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
