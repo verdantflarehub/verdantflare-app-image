@@ -664,7 +664,7 @@ async def api_create_task(request: Request) -> Response:
         resolved_model = model or request.app.state.queue_manager.grok_provider.model
     if engine in ("apimart", "midjourney"):
         is_edit_req = bool(str(body.get("source_artifact_id", "")).strip() or str(body.get("action", "generate")).strip().lower() == "edit")
-        resolved_model = model or ("midjourney-v8.2" if is_edit_req else "midjourney-v9")
+        resolved_model = model or ("midjourney-v8.2" if (engine == "apimart" or is_edit_req) else "midjourney-v9")
         quality = body.get("quality")
 
     source_artifact_id = str(body.get("source_artifact_id", "")).strip()

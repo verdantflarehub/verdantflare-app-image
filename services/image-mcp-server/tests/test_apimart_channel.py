@@ -12,7 +12,7 @@ from src.providers.apimart import (
 class ApimartProviderTests(unittest.TestCase):
     def test_defaults_and_niji_normalization(self):
         norm = normalize_apimart_params({"action": "generate", "prompt": "a quiet mountain temple"})
-        self.assertEqual(norm["model"], "midjourney-v9")
+        self.assertEqual(norm["model"], "midjourney-v8.2")
         self.assertEqual(norm["model"], DEFAULT_APIMART_MODEL)
         self.assertEqual(norm["speed"], "fast")
 

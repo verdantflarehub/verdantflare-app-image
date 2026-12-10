@@ -14,6 +14,7 @@ from .google_flow import image_info
 from .apimart import normalize_apimart_params, SUPPORTED_APIMART_MODELS
 
 RUNTIME = "midjourney-channel-v1"
+DEFAULT_MIDJOURNEY_MODEL = "midjourney-v9"
 CAPABILITY_PREFIX_BY_MODEL = {
     "midjourney-v9": "mj.v9.",
     "midjourney-v8.2": "mj.v8_2.",
@@ -64,6 +65,8 @@ def normalize(params):
         raise ValueError("unsupported_parameter")
     p = {k: v for k, v in p.items() if k in allowed and v is not None}
     p.setdefault("speed", "relax")
+    if not p.get("model"):
+        p["model"] = DEFAULT_MIDJOURNEY_MODEL
     p = normalize_apimart_params(p)
     account = p.get("channel_account_id")
     if account is not None and (not isinstance(account, str) or not re.fullmatch(r"default|acct_[0-9a-f]{8}", account)):

@@ -639,7 +639,7 @@ class TaskQueueManager:
                 mj_catalog.append(dict(model_id=mid, display_name=mid, card_title=mid, card_group=mid,
                     operations=[c["operation"] for c in enabled], execution_state="enabled" if enabled else "adapter_connected_unverified"))
         engines.append(dict(engine="midjourney", channel="midjourney", channel_name="Midjourney",
-                            model=DEFAULT_APIMART_MODEL, supported_models=list(SUPPORTED_APIMART_MODELS),
+                            model=midjourney.DEFAULT_MIDJOURNEY_MODEL, supported_models=list(SUPPORTED_APIMART_MODELS),
                             model_catalog=mj_catalog, adapter_version=midjourney.RUNTIME,
                             enabled=any(c["execution_state"] == "enabled" for c in mj_catalog),
                             configured=self.midjourney_channel is not None,

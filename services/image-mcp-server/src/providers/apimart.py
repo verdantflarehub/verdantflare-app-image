@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-DEFAULT_APIMART_MODEL = "midjourney-v9"
+DEFAULT_APIMART_MODEL = "midjourney-v8.2"
 SUPPORTED_APIMART_MODELS = ("midjourney-v9", "midjourney-v8.2", "midjourney-niji-8")
 APIMART_ASPECT_RATIOS = ("1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3")
 APIMART_SPEEDS = ("fast", "relax", "turbo")
