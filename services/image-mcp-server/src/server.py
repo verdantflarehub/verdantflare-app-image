@@ -57,6 +57,12 @@ from .sr_dashboard import (
 )
 from .faceswap import handle_faceswap, recover_face_request
 from .imports import LIMITS as IMPORT_LIMITS, ImportStore
+from .outputs import (
+    OutputResolutionError,
+    build_task_outputs,
+    collect_ordered_output_specs,
+    find_owning_task_for_artifact,
+)
 from .result_read import read_result
 from .providers.codex import CodexProvider, CodexProviderError, DEFAULT_IMAGE_MODEL
 from .providers.gemini import DEFAULT_GEMINI_MODEL, GeminiProvider, GeminiProviderError
@@ -1722,20 +1728,33 @@ def _resolve_rating_target(version_id: str, project_id: str | None = None) -> tu
     vid = (version_id or "").strip()
     if not vid:
         raise TaskNotFound("NOT_FOUND: version_id is required")
-    matched_task = tasks.find_by_artifact_or_task(vid)
+    matched_task, art = find_owning_task_for_artifact(
+        tasks, artifacts, vid, project_id_hint=project_id
+    )
     if matched_task is not None:
         if project_id and matched_task.project_id != project_id:
             raise TaskNotFound(f"NOT_FOUND: {vid}")
+        _authorize_task_operation(matched_task, require_write=True)
         return matched_task.project_id, matched_task.task_id
-    try:
-        art = artifacts.get(vid, project_id)
+    if art is not None:
+        if project_id and art.project_id != project_id:
+            raise TaskNotFound(f"NOT_FOUND: {vid}")
         return art.project_id, None
-    except ArtifactNotFound as exc:
-        raise TaskNotFound(f"NOT_FOUND: {vid}") from exc
+    raise TaskNotFound(f"NOT_FOUND: {vid}")
 
 
-def _is_task_nsfw(task_id: str, artifact_id: str | None) -> bool:
-    return _active_ratings().is_nsfw(artifact_id, task_id=task_id)
+def _is_task_nsfw(task_id: str, artifact_id: str | None, *, task: Any = None) -> bool:
+    store = _active_ratings()
+    if task is not None:
+        try:
+            specs, _, _ = collect_ordered_output_specs(task, artifacts, tasks, strict_primary=False)
+        except Exception:
+            specs = []
+        if len(specs) > 1:
+            return all(store.is_nsfw(s["artifact_id"], allow_task_fallback=False) for s in specs)
+    return store.is_nsfw(artifact_id, allow_task_fallback=False) or store.is_nsfw(
+        task_id, allow_task_fallback=False
+    )
 
 
 @mcp.tool(name="image.rate_content")
@@ -1764,7 +1783,9 @@ def image_rate_content(
         rated_by=actor_id,
         task_id=resolved_task_id,
     )
-    if resolved_task_id:
+    # Only mirror task-level legacy call (version_id == task_id) to primary artifact;
+    # never copy an individual artifact's rating onto primary or sibling outputs.
+    if resolved_task_id and version_id == resolved_task_id:
         matched_task = tasks.find_by_artifact_or_task(version_id)
         if matched_task and matched_task.artifact_id and matched_task.artifact_id != version_id:
             store.rate_content(
@@ -1790,32 +1811,109 @@ def _authorize_task_operation(task, *, require_write: bool) -> None:
     if getattr(task, "engine", None) == "comfyui":
         queue_manager.authorize_task_caller(task, require_write=require_write)
         return
-    if not require_write:
-        return
     caller = CALLER.get()
     has_caller_identity = isinstance(caller, dict) and bool(
         str(caller.get("organization_id") or "").strip()
         or str(caller.get("user_id") or "").strip()
     )
     project_auth_url = os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
+    project_auth_token = os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
     req_params = getattr(task, "request_params", None) or {}
     saved_org = str((req_params.get("channel_authority") or {}).get("organization_id") or "").strip()
-    if project_auth_url:
+    if project_auth_url and project_auth_token:
+        verified = authorize(authority_client, task.project_id, None, require_write=require_write)
+        if saved_org and str(verified.get("organization_id") or "").strip() != saved_org:
+            raise ValueError("project_access_denied")
+    elif project_auth_url and require_write:
         verified = authorize(authority_client, task.project_id, None, require_write=True)
         if saved_org and str(verified.get("organization_id") or "").strip() != saved_org:
             raise ValueError("project_access_denied")
     elif has_caller_identity:
         caller_org = str(caller.get("organization_id") or "").strip()
-        if not caller_org or not str(caller.get("user_id") or "").strip():
-            raise ValueError("verified_studio_identity_required")
-        if saved_org and caller_org != saved_org:
+        if saved_org and caller_org and caller_org != saved_org:
             raise ValueError("project_access_denied")
+        if saved_org and not caller_org and require_write and not str(caller.get("user_id") or "").strip():
+            raise ValueError("verified_studio_identity_required")
 
 
 IMAGE_WAIT_DEFAULT_TIMEOUT_SECONDS = 90.0
 IMAGE_WAIT_MAX_TIMEOUT_SECONDS = 120.0
 _TERMINAL_TASK_STATUSES = {"completed", "failed", "canceled"}
 _ATTENTION_TASK_PHASES = {"submission_unknown", "collect_retry", "canceling"}
+
+
+def _is_partial_persistence_task(task) -> bool:
+    req_params = getattr(task, "request_params", None) or {}
+    return task.status == "failed" and (
+        task.error == "partial_persistence" or req_params.get("error_code") == "partial_persistence"
+    )
+
+
+def _build_result_payload(task, *, include_nsfw: bool = False) -> dict[str, Any]:
+    if _is_partial_persistence_task(task):
+        visible_outputs, _, _, merged_meta = build_task_outputs(
+            task,
+            artifacts,
+            tasks,
+            _active_ratings(),
+            include_nsfw=include_nsfw,
+            strict=False,
+        )
+        res_payload: dict[str, Any] = {
+            "task_id": task.task_id,
+            "status": task.status,
+            "error": {"code": "partial_persistence", "message": "partial_persistence"},
+            "error_code": "partial_persistence",
+            "available_count": len(visible_outputs),
+            "received_count": len(visible_outputs),
+            "outputs": visible_outputs,
+        }
+        for k in ("channel_call_id", "upstream_request_count", "provider_response_id"):
+            if k in merged_meta and merged_meta[k] is not None:
+                res_payload[k] = merged_meta[k]
+        return res_payload
+
+    if task.status != "completed" or not task.artifact_id:
+        return {
+            "task_id": task.task_id,
+            "status": task.status,
+            "error": task.error or "任务尚未完成",
+        }
+
+    visible_outputs, total_count, primary_art, merged_meta = build_task_outputs(
+        task,
+        artifacts,
+        tasks,
+        _active_ratings(),
+        include_nsfw=include_nsfw,
+        strict=True,
+    )
+    if total_count > 0 and not visible_outputs:
+        raise TaskNotFound(f"NOT_FOUND: {task.task_id}")
+
+    lead_out = visible_outputs[0]
+    if primary_art is not None and lead_out["artifact_id"] == primary_art.artifact_id:
+        lead_art = primary_art
+    else:
+        lead_art = artifacts.get(lead_out["artifact_id"], task.project_id)
+
+    res_payload = {
+        "task_id": task.task_id,
+        "artifact_id": lead_art.artifact_id,
+        "project_id": lead_art.project_id,
+        "filename": lead_art.filename,
+        "sha256": lead_art.sha256,
+        "size_bytes": lead_art.size_bytes,
+        "metadata": merged_meta,
+        "duration_seconds": task.duration_seconds,
+        "download_path": artifacts.download_path(lead_art.artifact_id),
+        "received_count": len(visible_outputs),
+        "outputs": visible_outputs,
+    }
+    for k in ("channel_call_id", "upstream_request_count", "provider_response_id"):
+        if k in merged_meta and merged_meta[k] is not None:
+            res_payload[k] = merged_meta[k]
+    return res_payload
 
 
 def _build_status_payload(task, *, include_result: bool = False) -> dict[str, Any]:
@@ -1830,19 +1928,37 @@ def _build_status_payload(task, *, include_result: bool = False) -> dict[str, An
         "phase": task.phase,
         "needs_attention": task.phase in _ATTENTION_TASK_PHASES,
     }
-    if include_result and task.status == "completed" and task.artifact_id:
-        artifact = artifacts.get(task.artifact_id, task.project_id)
-        payload["result"] = {
-            "task_id": task.task_id,
-            "artifact_id": artifact.artifact_id,
-            "project_id": artifact.project_id,
-            "filename": artifact.filename,
-            "sha256": artifact.sha256,
-            "size_bytes": artifact.size_bytes,
-            "metadata": artifact.metadata | (task.request_params.get("metadata", {}) if task.engine == "midjourney" else {}),
-            "duration_seconds": task.duration_seconds,
-            "download_path": artifacts.download_path(artifact.artifact_id),
-        }
+    if task.status == "completed" and task.artifact_id:
+        if include_result:
+            result_obj = _build_result_payload(task, include_nsfw=False)
+            payload["result"] = result_obj
+            payload["received_count"] = result_obj["received_count"]
+            payload["artifact_id"] = result_obj["artifact_id"]
+        else:
+            specs, _, merged_meta = collect_ordered_output_specs(task, artifacts, tasks, strict_primary=False)
+            store = _active_ratings()
+            single_out = len(specs) <= 1
+            visible_ids = [
+                s["artifact_id"]
+                for s in specs
+                if not (
+                    store.is_nsfw(s["artifact_id"], allow_task_fallback=False)
+                    or (single_out and store.is_nsfw(task.task_id, allow_task_fallback=False))
+                )
+            ]
+            payload["received_count"] = len(visible_ids)
+            if visible_ids and visible_ids[0] != task.artifact_id:
+                payload["artifact_id"] = visible_ids[0]
+            for k in ("channel_call_id", "upstream_request_count", "provider_response_id"):
+                if k in merged_meta and merged_meta[k] is not None:
+                    payload[k] = merged_meta[k]
+    elif _is_partial_persistence_task(task):
+        result_obj = _build_result_payload(task, include_nsfw=False)
+        payload["error_code"] = "partial_persistence"
+        payload["available_count"] = result_obj["available_count"]
+        payload["received_count"] = result_obj["received_count"]
+        if include_result:
+            payload["result"] = result_obj
     return payload
 
 
@@ -1869,13 +1985,13 @@ async def _wait_for_task(
     def _initial_check():
         rec = tasks.get(task_id)
         _authorize_task_operation(rec, require_write=False)
-        if _is_task_nsfw(rec.task_id, rec.artifact_id):
+        if _is_task_nsfw(rec.task_id, rec.artifact_id, task=rec):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         return rec
 
     def _poll_once():
         rec = _refresh_attention_task(tasks.get(task_id))
-        if _is_task_nsfw(rec.task_id, rec.artifact_id):
+        if _is_task_nsfw(rec.task_id, rec.artifact_id, task=rec):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         return rec
 
@@ -1910,7 +2026,7 @@ async def _wait_for_task(
 def image_status(task_id: str) -> types.CallToolResult:
     task = tasks.get(task_id)
     _authorize_task_operation(task, require_write=False)
-    if _is_task_nsfw(task.task_id, task.artifact_id):
+    if _is_task_nsfw(task.task_id, task.artifact_id, task=task):
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
     task = _refresh_attention_task(task)
     return _result(_build_status_payload(task, include_result=False))
@@ -1997,35 +2113,13 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
 def image_result(task_id: str, execution_proof_only: bool = False) -> types.CallToolResult:
     task = tasks.get(task_id)
     _authorize_task_operation(task, require_write=False)
-    if _is_task_nsfw(task.task_id, task.artifact_id):
+    if _is_task_nsfw(task.task_id, task.artifact_id, task=task):
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
     if execution_proof_only:
         from .execution_proof import proof
         authorize(authority_client, task.project_id, require_write=False)
-        return _result({'execution_proof': proof(task, artifacts)})
-    if task.status != "completed" or not task.artifact_id:
-        return _result(
-            {
-                "task_id": task.task_id,
-                "status": task.status,
-                "error": task.error or "任务尚未完成",
-            }
-        )
-
-    artifact = artifacts.get(task.artifact_id, task.project_id)
-    return _result(
-        {
-            "task_id": task.task_id,
-            "artifact_id": artifact.artifact_id,
-            "project_id": artifact.project_id,
-            "filename": artifact.filename,
-            "sha256": artifact.sha256,
-            "size_bytes": artifact.size_bytes,
-            "metadata": artifact.metadata | (task.request_params.get("metadata", {}) if task.engine == "midjourney" else {}),
-            "duration_seconds": task.duration_seconds,
-            "download_path": artifacts.download_path(artifact.artifact_id),
-        }
-    )
+        return _result({'execution_proof': proof(task, artifacts, tasks_store=tasks)})
+    return _result(_build_result_payload(task, include_nsfw=False))
 
 
 @mcp.tool(name="image.list")
@@ -2080,6 +2174,7 @@ async def artifact_content(request: Request) -> Response:
     request.app.state.tasks = tasks
     request.app.state.artifacts = artifacts
     request.app.state.ratings = _active_ratings()
+    request.app.state.authority_client = authority_client
     return await api_artifact_content(request)
 
 
@@ -2087,6 +2182,7 @@ async def artifact_thumbnail(request: Request) -> Response:
     request.app.state.tasks = tasks
     request.app.state.artifacts = artifacts
     request.app.state.ratings = _active_ratings()
+    request.app.state.authority_client = authority_client
     return await api_artifact_thumbnail(request)
 
 
@@ -2229,6 +2325,7 @@ async def lifespan(app: Starlette):
     app.state.artifacts = artifacts
     app.state.ratings = ratings
     app.state.queue_manager = queue_manager
+    app.state.authority_client = authority_client
     if midjourney_channel is not None:
         try:
             await asyncio.to_thread(midjourney_channel.capabilities)

@@ -136,6 +136,25 @@ class TaskRecord:
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS task_outputs (
+    task_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    output_index INTEGER NOT NULL CHECK(output_index >= 0),
+    artifact_id TEXT NOT NULL,
+    channel_call_id TEXT,
+    sha256 TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT '',
+    width INTEGER,
+    height INTEGER,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT 'committed' CHECK(state IN ('pending', 'committed')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(task_id, output_index),
+    UNIQUE(artifact_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_outputs_artifact ON task_outputs(artifact_id);
+CREATE INDEX IF NOT EXISTS idx_task_outputs_project ON task_outputs(project_id);
 CREATE TABLE IF NOT EXISTS channel_output_receipts (
     task_id TEXT NOT NULL,
     candidate_index INTEGER NOT NULL CHECK(candidate_index BETWEEN 0 AND 3),
@@ -710,6 +729,334 @@ class TaskStore:
             conn.execute("UPDATE tasks SET artifact_id=?,status='completed',phase='completed',error='',request_params=?,updated_at=? WHERE task_id=? AND status='running'", (rows[0]["artifact_id"], json.dumps(params), datetime.now(timezone.utc).isoformat(), task_id))
         self.notify_task_updated(task_id)
 
+    def record_task_output(
+        self,
+        *,
+        task_id: str,
+        project_id: str,
+        output_index: int,
+        artifact_id: str,
+        channel_call_id: str | None = None,
+        sha256: str = "",
+        media_type: str = "",
+        width: int | None = None,
+        height: int | None = None,
+        size_bytes: int = 0,
+        state: str = "committed",
+    ) -> bool:
+        """Persist one stably indexed output for a running task.
+
+        Returns False without modifying state if the task was deleted or already terminal-frozen.
+        """
+        if type(output_index) is not int or output_index < 0:
+            raise ValueError("invalid_output_index")
+        self.ensure_ready()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            task_row = conn.execute(
+                "SELECT status, project_id FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if not task_row:
+                return False
+            if task_row["status"] in ("completed", "failed", "canceled"):
+                return False
+            if task_row["project_id"] != project_id:
+                raise ValueError("output_project_mismatch")
+            conn.execute(
+                """
+                INSERT INTO task_outputs (
+                    task_id, project_id, output_index, artifact_id, channel_call_id,
+                    sha256, media_type, width, height, size_bytes, state, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, output_index) DO UPDATE SET
+                    artifact_id = excluded.artifact_id,
+                    channel_call_id = COALESCE(excluded.channel_call_id, task_outputs.channel_call_id),
+                    sha256 = excluded.sha256,
+                    media_type = excluded.media_type,
+                    width = excluded.width,
+                    height = excluded.height,
+                    size_bytes = excluded.size_bytes,
+                    state = excluded.state,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    task_id,
+                    project_id,
+                    output_index,
+                    artifact_id,
+                    channel_call_id,
+                    sha256,
+                    media_type,
+                    width,
+                    height,
+                    int(size_bytes or 0),
+                    state,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+        return True
+
+    def list_task_outputs(self, task_id: str) -> list[dict[str, Any]]:
+        self.ensure_ready()
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_outputs WHERE task_id = ? ORDER BY output_index ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def record_channel_call_meta(self, task_id: str, channel_meta: dict[str, Any]) -> bool:
+        """Persist channel call correlation metadata while task is still non-terminal."""
+        self.ensure_ready()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status, request_params FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row or row["status"] in ("completed", "failed", "canceled"):
+                return False
+            try:
+                params = json.loads(row["request_params"] or "{}")
+            except Exception:
+                params = {}
+            existing = params.get("channel_result_meta") if isinstance(params.get("channel_result_meta"), dict) else {}
+            merged = dict(existing)
+            for k, v in channel_meta.items():
+                if v is not None:
+                    merged[k] = v
+            params["channel_result_meta"] = merged
+            conn.execute(
+                "UPDATE tasks SET request_params = ?, updated_at = ? WHERE task_id = ? AND status NOT IN ('completed', 'failed', 'canceled')",
+                (json.dumps(params, ensure_ascii=False), now, task_id),
+            )
+            conn.commit()
+        return True
+
+    def record_late_diagnostic(self, task_id: str, event: dict[str, Any]) -> bool:
+        """Record a bounded diagnostic on an already terminal-frozen task without altering its result."""
+        self.ensure_ready()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT status, request_params FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row or row["status"] not in ("completed", "failed", "canceled"):
+                return False
+            try:
+                params = json.loads(row["request_params"] or "{}")
+            except Exception:
+                params = {}
+            diags = params.get("late_diagnostics") if isinstance(params.get("late_diagnostics"), list) else []
+            diags.append({**event, "recorded_at": now})
+            params["late_diagnostics"] = diags[-20:]
+            conn.execute(
+                "UPDATE tasks SET request_params = ? WHERE task_id = ?",
+                (json.dumps(params, ensure_ascii=False), task_id),
+            )
+            conn.commit()
+        return True
+
+    def complete_channel_task(
+        self,
+        *,
+        task_id: str,
+        primary_artifact_id: str,
+        extra_artifact_ids: list[str],
+        channel_meta: dict[str, Any] | None = None,
+    ) -> tuple[str, TaskRecord | None]:
+        """Atomically publish a completed multi/single-output channel task.
+
+        Protects against concurrent task deletion and terminal-state mutation:
+        - Returns `('deleted', None)` if the task was deleted concurrently.
+        - Returns `('frozen', TaskRecord)` after logging a late diagnostic if already terminal.
+        - Returns `('completed', TaskRecord)` when transitioned cleanly from running.
+        """
+        self.ensure_ready()
+        now = datetime.now(timezone.utc).isoformat()
+        meta_in = channel_meta if isinstance(channel_meta, dict) else {}
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                return "deleted", None
+            if row["status"] in ("completed", "failed", "canceled"):
+                try:
+                    params = json.loads(row["request_params"] or "{}")
+                except Exception:
+                    params = {}
+                diags = params.get("late_diagnostics") if isinstance(params.get("late_diagnostics"), list) else []
+                diags.append(
+                    {
+                        "event": "late_completion_ignored",
+                        "channel_call_id": meta_in.get("channel_call_id"),
+                        "attempted_primary_artifact_id": primary_artifact_id,
+                        "recorded_at": now,
+                    }
+                )
+                params["late_diagnostics"] = diags[-20:]
+                conn.execute(
+                    "UPDATE tasks SET request_params = ? WHERE task_id = ?",
+                    (json.dumps(params, ensure_ascii=False), task_id),
+                )
+                conn.commit()
+                frozen_row = conn.execute(
+                    "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                return "frozen", TaskRecord.from_row(frozen_row)
+
+            try:
+                params = json.loads(row["request_params"] or "{}")
+            except Exception:
+                params = {}
+            existing_ch = params.get("channel_result_meta") if isinstance(params.get("channel_result_meta"), dict) else {}
+            merged_ch = dict(existing_ch)
+            for k, v in meta_in.items():
+                if v is not None:
+                    merged_ch[k] = v
+            if merged_ch:
+                params["channel_result_meta"] = merged_ch
+            req_meta = params.get("metadata") if isinstance(params.get("metadata"), dict) else {}
+            req_meta = dict(req_meta)
+            if extra_artifact_ids:
+                req_meta["extra_artifact_ids"] = list(extra_artifact_ids)
+            if req_meta:
+                params["metadata"] = req_meta
+            params.pop("error_code", None)
+
+            current_dur = float(row["duration_seconds"] or 0.0)
+            if not current_dur:
+                try:
+                    started = datetime.fromisoformat(row["execution_started_at"])
+                    ended = datetime.fromisoformat(now)
+                    if started.utcoffset() is not None and ended >= started:
+                        current_dur = (ended - started).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'completed', phase = 'completed', artifact_id = ?, error = '',
+                    duration_seconds = ?, request_params = ?, updated_at = ?
+                WHERE task_id = ? AND status = 'running'
+                """,
+                (
+                    primary_artifact_id,
+                    current_dur,
+                    json.dumps(params, ensure_ascii=False),
+                    now,
+                    task_id,
+                ),
+            )
+            conn.commit()
+            updated_row = conn.execute(
+                "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            updated = TaskRecord.from_row(updated_row) if updated_row else None
+        if updated is not None:
+            self.notify_task_updated(task_id)
+        return "completed", updated
+
+    def fail_partial_persistence(
+        self,
+        *,
+        task_id: str,
+        channel_meta: dict[str, Any] | None = None,
+        detail: str = "",
+    ) -> tuple[str, TaskRecord | None]:
+        """Mark a running task failed with `error.code=partial_persistence`, keeping committed outputs readable."""
+        self.ensure_ready()
+        now = datetime.now(timezone.utc).isoformat()
+        meta_in = channel_meta if isinstance(channel_meta, dict) else {}
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                return "deleted", None
+            if row["status"] in ("completed", "failed", "canceled"):
+                try:
+                    params = json.loads(row["request_params"] or "{}")
+                except Exception:
+                    params = {}
+                diags = params.get("late_diagnostics") if isinstance(params.get("late_diagnostics"), list) else []
+                diags.append(
+                    {
+                        "event": "late_partial_failure_ignored",
+                        "channel_call_id": meta_in.get("channel_call_id"),
+                        "detail": detail[:200],
+                        "recorded_at": now,
+                    }
+                )
+                params["late_diagnostics"] = diags[-20:]
+                conn.execute(
+                    "UPDATE tasks SET request_params = ? WHERE task_id = ?",
+                    (json.dumps(params, ensure_ascii=False), task_id),
+                )
+                conn.commit()
+                frozen_row = conn.execute(
+                    "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+                return "frozen", TaskRecord.from_row(frozen_row)
+
+            try:
+                params = json.loads(row["request_params"] or "{}")
+            except Exception:
+                params = {}
+            existing_ch = params.get("channel_result_meta") if isinstance(params.get("channel_result_meta"), dict) else {}
+            merged_ch = dict(existing_ch)
+            for k, v in meta_in.items():
+                if v is not None:
+                    merged_ch[k] = v
+            if merged_ch:
+                params["channel_result_meta"] = merged_ch
+            params["error_code"] = "partial_persistence"
+            if detail:
+                params["partial_persistence_detail"] = detail[:500]
+
+            first_out = conn.execute(
+                "SELECT artifact_id FROM task_outputs WHERE task_id = ? AND state = 'committed' ORDER BY output_index ASC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            keep_artifact = row["artifact_id"] or (first_out["artifact_id"] if first_out else None)
+
+            current_dur = float(row["duration_seconds"] or 0.0)
+            if not current_dur:
+                try:
+                    started = datetime.fromisoformat(row["execution_started_at"])
+                    ended = datetime.fromisoformat(now)
+                    if started.utcoffset() is not None and ended >= started:
+                        current_dur = (ended - started).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed', phase = 'failed', artifact_id = ?, error = 'partial_persistence',
+                    duration_seconds = ?, request_params = ?, updated_at = ?
+                WHERE task_id = ? AND status = 'running'
+                """,
+                (
+                    keep_artifact,
+                    current_dur,
+                    json.dumps(params, ensure_ascii=False),
+                    now,
+                    task_id,
+                ),
+            )
+            conn.commit()
+            updated_row = conn.execute(
+                "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            updated = TaskRecord.from_row(updated_row) if updated_row else None
+        if updated is not None:
+            self.notify_task_updated(task_id)
+        return "failed", updated
+
     def flow_call(self, task_id, call_id):
         with self._get_conn() as conn:
             conn.execute("INSERT OR IGNORE INTO flow_results(task_id,call_id) VALUES (?,?)",
@@ -751,6 +1098,8 @@ class TaskStore:
 
     def find_by_artifact_or_task(self, version_id: str) -> TaskRecord | None:
         self.ensure_ready()
+        if not version_id:
+            return None
         with self._get_conn() as conn:
             cur = conn.execute(
                 "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks "
@@ -758,7 +1107,46 @@ class TaskStore:
                 (version_id, version_id),
             )
             row = cur.fetchone()
-            return TaskRecord.from_row(row) if row else None
+            if row:
+                return TaskRecord.from_row(row)
+            cur = conn.execute(
+                "SELECT t.rowid AS _rowid, t.* FROM task_outputs to2 "
+                "JOIN tasks t ON t.task_id = to2.task_id "
+                "WHERE to2.artifact_id = ? ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1",
+                (version_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                return TaskRecord.from_row(row)
+            cur = conn.execute(
+                "SELECT t.rowid AS _rowid, t.* FROM channel_output_receipts cor "
+                "JOIN tasks t ON t.task_id = cor.task_id "
+                "WHERE cor.artifact_id = ? ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1",
+                (version_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                return TaskRecord.from_row(row)
+            # Legacy tasks whose extra_artifact_ids or candidates live only in request_params.metadata
+            cur = conn.execute(
+                "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks "
+                "WHERE instr(request_params, ?) > 0 ORDER BY tasks.created_at DESC, tasks.rowid DESC LIMIT 20",
+                (version_id,),
+            )
+            for cand_row in cur.fetchall():
+                rec = TaskRecord.from_row(cand_row)
+                meta = (rec.request_params or {}).get("metadata")
+                if not isinstance(meta, dict):
+                    continue
+                extra_ids = meta.get("extra_artifact_ids")
+                if isinstance(extra_ids, list) and version_id in extra_ids:
+                    return rec
+                cands = meta.get("candidates")
+                if isinstance(cands, list) and any(
+                    isinstance(c, dict) and c.get("artifact_id") == version_id for c in cands
+                ):
+                    return rec
+            return None
 
     def update_status(
         self,
@@ -855,9 +1243,16 @@ class TaskStore:
             params.extend([q.strip()] * len(text_fields))
         if not include_nsfw:
             conditions.append(
-                "NOT EXISTS (SELECT 1 FROM content_ratings cr "
-                "WHERE (cr.version_id = tasks.artifact_id OR cr.task_id = tasks.task_id OR cr.version_id = tasks.task_id) "
-                "AND cr.rating = 'nsfw')"
+                "("
+                "  (EXISTS (SELECT 1 FROM task_outputs to2 WHERE to2.task_id = tasks.task_id AND to2.state = 'committed') "
+                "   AND EXISTS (SELECT 1 FROM task_outputs to3 WHERE to3.task_id = tasks.task_id AND to3.state = 'committed' "
+                "               AND NOT EXISTS (SELECT 1 FROM content_ratings cr WHERE cr.version_id = to3.artifact_id AND cr.rating = 'nsfw')))"
+                "  OR "
+                "  (NOT EXISTS (SELECT 1 FROM task_outputs to4 WHERE to4.task_id = tasks.task_id AND to4.state = 'committed') "
+                "   AND NOT EXISTS (SELECT 1 FROM content_ratings cr "
+                "                   WHERE (cr.version_id = tasks.artifact_id OR cr.version_id = tasks.task_id) "
+                "                   AND cr.rating = 'nsfw'))"
+                ")"
             )
 
         where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
@@ -896,9 +1291,16 @@ class TaskStore:
             ""
             if include_nsfw
             else (
-                "WHERE NOT EXISTS (SELECT 1 FROM content_ratings cr "
-                "WHERE (cr.version_id = tasks.artifact_id OR cr.task_id = tasks.task_id OR cr.version_id = tasks.task_id) "
-                "AND cr.rating = 'nsfw')"
+                "WHERE ("
+                "  (EXISTS (SELECT 1 FROM task_outputs to2 WHERE to2.task_id = tasks.task_id AND to2.state = 'committed') "
+                "   AND EXISTS (SELECT 1 FROM task_outputs to3 WHERE to3.task_id = tasks.task_id AND to3.state = 'committed' "
+                "               AND NOT EXISTS (SELECT 1 FROM content_ratings cr WHERE cr.version_id = to3.artifact_id AND cr.rating = 'nsfw')))"
+                "  OR "
+                "  (NOT EXISTS (SELECT 1 FROM task_outputs to4 WHERE to4.task_id = tasks.task_id AND to4.state = 'committed') "
+                "   AND NOT EXISTS (SELECT 1 FROM content_ratings cr "
+                "                   WHERE (cr.version_id = tasks.artifact_id OR cr.version_id = tasks.task_id) "
+                "                   AND cr.rating = 'nsfw'))"
+                ")"
             )
         )
         with self._get_conn() as conn:
@@ -962,9 +1364,16 @@ class TaskStore:
             params.extend([q.strip()] * len(text_fields))
         if not include_nsfw:
             conditions.append(
-                "NOT EXISTS (SELECT 1 FROM content_ratings cr "
-                "WHERE (cr.version_id = tasks.artifact_id OR cr.task_id = tasks.task_id OR cr.version_id = tasks.task_id) "
-                "AND cr.rating = 'nsfw')"
+                "("
+                "  (EXISTS (SELECT 1 FROM task_outputs to2 WHERE to2.task_id = tasks.task_id AND to2.state = 'committed') "
+                "   AND EXISTS (SELECT 1 FROM task_outputs to3 WHERE to3.task_id = tasks.task_id AND to3.state = 'committed' "
+                "               AND NOT EXISTS (SELECT 1 FROM content_ratings cr WHERE cr.version_id = to3.artifact_id AND cr.rating = 'nsfw')))"
+                "  OR "
+                "  (NOT EXISTS (SELECT 1 FROM task_outputs to4 WHERE to4.task_id = tasks.task_id AND to4.state = 'committed') "
+                "   AND NOT EXISTS (SELECT 1 FROM content_ratings cr "
+                "                   WHERE (cr.version_id = tasks.artifact_id OR cr.version_id = tasks.task_id) "
+                "                   AND cr.rating = 'nsfw'))"
+                ")"
             )
         where_clause = "WHERE " + " AND ".join(conditions)
         proj_conditions = ["engine = ?"]
@@ -1074,11 +1483,17 @@ class TaskStore:
             conn.commit()
         return self.get(task_id)
 
-    def delete_task(self, task_id: str, *, confirmed_terminal: bool = False) -> None:
+    def delete_task(
+        self,
+        task_id: str,
+        *,
+        confirmed_terminal: bool = False,
+        extra_artifact_ids: list[str] | None = None,
+    ) -> None:
         self.ensure_ready()
         with self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute("SELECT status, artifact_id FROM tasks WHERE task_id = ?", (task_id,))
+            cur = conn.execute("SELECT status, artifact_id, request_params FROM tasks WHERE task_id = ?", (task_id,))
             row = cur.fetchone()
             if not row:
                 raise TaskNotFound(f"任务未找到: {task_id}")
@@ -1086,17 +1501,37 @@ class TaskStore:
                 "SELECT 1 FROM image_execution_activity WHERE task_id = ?", (task_id,)
             ).fetchone():
                 raise TaskStillExecuting()
-            artifact_id = row["artifact_id"]
+            version_ids: set[str] = {task_id}
+            if row["artifact_id"]:
+                version_ids.add(row["artifact_id"])
+            for r in conn.execute("SELECT artifact_id FROM task_outputs WHERE task_id = ?", (task_id,)).fetchall():
+                if r["artifact_id"]:
+                    version_ids.add(r["artifact_id"])
+            for r in conn.execute("SELECT artifact_id FROM channel_output_receipts WHERE task_id = ?", (task_id,)).fetchall():
+                if r["artifact_id"]:
+                    version_ids.add(r["artifact_id"])
+            try:
+                req_params = json.loads(row["request_params"] or "{}")
+            except Exception:
+                req_params = {}
+            req_meta = req_params.get("metadata") if isinstance(req_params.get("metadata"), dict) else {}
+            for eid in req_meta.get("extra_artifact_ids") or []:
+                if isinstance(eid, str) and eid.strip():
+                    version_ids.add(eid.strip())
+            for cand in req_meta.get("candidates") or []:
+                if isinstance(cand, dict) and isinstance(cand.get("artifact_id"), str) and cand["artifact_id"].strip():
+                    version_ids.add(cand["artifact_id"].strip())
+            for eid in extra_artifact_ids or []:
+                if isinstance(eid, str) and eid.strip():
+                    version_ids.add(eid.strip())
+
+            conn.execute("DELETE FROM task_outputs WHERE task_id = ?", (task_id,))
             conn.execute("DELETE FROM channel_output_receipts WHERE task_id=?", (task_id,))
             conn.execute("DELETE FROM tasks WHERE task_id = ?", (task_id,))
-            if artifact_id:
-                conn.execute(
-                    "DELETE FROM content_ratings WHERE task_id = ? OR version_id IN (?, ?)",
-                    (task_id, task_id, artifact_id),
-                )
-            else:
-                conn.execute(
-                    "DELETE FROM content_ratings WHERE task_id = ? OR version_id = ?",
-                    (task_id, task_id),
-                )
+            placeholders = ",".join("?" for _ in version_ids)
+            conn.execute(
+                f"DELETE FROM content_ratings WHERE task_id = ? OR version_id IN ({placeholders})",
+                (task_id, *sorted(version_ids)),
+            )
             conn.commit()
+        self.notify_task_updated(task_id)

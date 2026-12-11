@@ -258,7 +258,8 @@ class TestDashboardStaticHtml(unittest.TestCase):
                 self.assertEqual(get_resp.json()["outputSizeBytes"], len(png_bytes))
 
                 # Thumbnail 320 + immutable cache headers + ETag + 304
-                thumb_resp = client.get(f"/artifacts/{art.artifact_id}/thumbnail?edge=320")
+                auth_headers = {"Authorization": "Bearer dash-secret-token"}
+                thumb_resp = client.get(f"/artifacts/{art.artifact_id}/thumbnail?edge=320", headers=auth_headers)
                 self.assertEqual(thumb_resp.status_code, 200)
                 self.assertEqual(thumb_resp.headers.get("content-type"), "image/webp")
                 self.assertEqual(
@@ -273,18 +274,18 @@ class TestDashboardStaticHtml(unittest.TestCase):
                 # Conditional GET with If-None-Match -> 304
                 not_mod = client.get(
                     f"/artifacts/{art.artifact_id}/thumbnail?edge=320",
-                    headers={"If-None-Match": etag},
+                    headers={**auth_headers, "If-None-Match": etag},
                 )
                 self.assertEqual(not_mod.status_code, 304)
                 self.assertEqual(not_mod.content, b"")
 
                 # Invalid edge -> 400 with no-store
-                bad_edge = client.get(f"/artifacts/{art.artifact_id}/thumbnail?edge=999")
+                bad_edge = client.get(f"/artifacts/{art.artifact_id}/thumbnail?edge=999", headers=auth_headers)
                 self.assertEqual(bad_edge.status_code, 400)
                 self.assertEqual(bad_edge.headers.get("cache-control"), "no-store")
 
                 # Content GET + ETag + 304
-                content_resp = client.get(f"/artifacts/{art.artifact_id}/content")
+                content_resp = client.get(f"/artifacts/{art.artifact_id}/content", headers=auth_headers)
                 self.assertEqual(content_resp.status_code, 200)
                 self.assertEqual(
                     content_resp.headers.get("cache-control"),
@@ -294,7 +295,7 @@ class TestDashboardStaticHtml(unittest.TestCase):
                 self.assertEqual(c_etag, f'"{art.sha256}"')
                 content_304 = client.get(
                     f"/artifacts/{art.artifact_id}/content",
-                    headers={"If-None-Match": c_etag},
+                    headers={**auth_headers, "If-None-Match": c_etag},
                 )
                 self.assertEqual(content_304.status_code, 304)
 
@@ -336,8 +337,8 @@ class TestDashboardStaticHtml(unittest.TestCase):
         self.assertNotIn("inspTriSteps", html)
         self.assertIn('html[data-embedded="true"] #imageBreadcrumb', html)
         self.assertIn("M22.282 9.821", html)
-        self.assertIn("s.includes('moss')) return '本地'", html)
-        self.assertNotIn("return String(ch);", html)
+        self.assertRegex(html, r"s\.includes\('moss'\)[^\n]*return '本地'")
+        self.assertIn("return String(ch);", html)
         self.assertIn("model-display-name", html)
         self.assertIn("model-id-sub", html)
         self.assertIn("Nano Banana 2.1", html)

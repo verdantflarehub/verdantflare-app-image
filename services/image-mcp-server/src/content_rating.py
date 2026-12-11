@@ -182,7 +182,13 @@ class ContentRatingStore:
             "clear_note": row["clear_note"],
         }
 
-    def get(self, version_id: str | None = None, *, task_id: str | None = None) -> dict[str, Any]:
+    def get(
+        self,
+        version_id: str | None = None,
+        *,
+        task_id: str | None = None,
+        allow_task_fallback: bool = True,
+    ) -> dict[str, Any]:
         self.ensure_ready()
         with self._get_conn() as conn:
             row = None
@@ -190,15 +196,21 @@ class ContentRatingStore:
                 row = conn.execute(
                     "SELECT * FROM content_ratings WHERE version_id = ?", (version_id,)
                 ).fetchone()
-            if row is None and task_id:
+            if row is None and task_id and allow_task_fallback:
                 row = conn.execute(
                     "SELECT * FROM content_ratings WHERE task_id = ? ORDER BY rated_at DESC LIMIT 1",
                     (task_id,),
                 ).fetchone()
             return self._row_to_dict(row)
 
-    def is_nsfw(self, version_id: str | None = None, *, task_id: str | None = None) -> bool:
-        rec = self.get(version_id, task_id=task_id)
+    def is_nsfw(
+        self,
+        version_id: str | None = None,
+        *,
+        task_id: str | None = None,
+        allow_task_fallback: bool = True,
+    ) -> bool:
+        rec = self.get(version_id, task_id=task_id, allow_task_fallback=allow_task_fallback)
         return rec.get("rating") == "nsfw"
 
     def load_all_ratings(self) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -249,8 +261,9 @@ class ContentRatingStore:
         *,
         task_id: str | None = None,
         can_write: bool = True,
+        allow_task_fallback: bool = True,
     ) -> dict[str, Any]:
-        rec = self.get(version_id, task_id=task_id)
+        rec = self.get(version_id, task_id=task_id, allow_task_fallback=allow_task_fallback)
         return self.format_ui_fields(rec, can_write=can_write)
 
     def rate_content(

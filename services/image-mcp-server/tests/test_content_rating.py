@@ -255,8 +255,11 @@ class TestImageMcpAndHttpContentRating(unittest.TestCase):
         self.assertEqual(resp_default.status_code, 200)
         self.assertEqual(resp_default.json()["total"], 1)
 
-        # HTTP /artifacts/{id}/content without X-VF-Include-NSFW returns 404
-        resp_art_hidden = client.get(f"/artifacts/{self.art_moss.artifact_id}/content")
+        # HTTP /artifacts/{id}/content without auth returns 401
+        self.assertEqual(client.get(f"/artifacts/{self.art_moss.artifact_id}/content").status_code, 401)
+
+        # HTTP /artifacts/{id}/content with auth and without X-VF-Include-NSFW returns 404
+        resp_art_hidden = client.get(f"/artifacts/{self.art_moss.artifact_id}/content", headers=headers)
         self.assertEqual(resp_art_hidden.status_code, 404)
 
         # HTTP /api/tasks with X-VF-Include-NSFW: 1 includes the nsfw task with UI fields
@@ -275,7 +278,7 @@ class TestImageMcpAndHttpContentRating(unittest.TestCase):
         # HTTP /artifacts/{id}/content with X-VF-Include-NSFW: 1 returns 200
         resp_art_shown = client.get(
             f"/artifacts/{self.art_moss.artifact_id}/content",
-            headers={"X-VF-Include-NSFW": "1"},
+            headers={**headers, "X-VF-Include-NSFW": "1"},
         )
         self.assertEqual(resp_art_shown.status_code, 200)
 

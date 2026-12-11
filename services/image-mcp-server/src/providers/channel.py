@@ -18,6 +18,11 @@ class ChannelUnavailable(Exception):
     pass
 
 
+class ChannelEmptyResult(ChannelUnavailable):
+    """Raised when the upstream channel completed without returning any image."""
+    pass
+
+
 class ImageChannel:
     def __init__(self, endpoint: str, token: str, client: httpx.Client):
         parsed = urlsplit(endpoint)
@@ -106,16 +111,31 @@ class ImageChannel:
             raise ChannelUnavailable('result_not_available')
         try:
             raw_list = value.get('images')
-            if isinstance(raw_list, list) and raw_list:
-                decoded_images = [self._decode_image_entry(item) for item in raw_list]
-            else:
+            if isinstance(raw_list, list):
+                if not raw_list:
+                    if value.get('image'):
+                        decoded_images = [self._decode_image_entry(value['image'])]
+                    else:
+                        raise ChannelEmptyResult('missing_final_image')
+                else:
+                    decoded_images = [self._decode_image_entry(item) for item in raw_list]
+            elif value.get('image'):
                 decoded_images = [self._decode_image_entry(value['image'])]
+            else:
+                raise ChannelEmptyResult('missing_final_image')
             meta = {}
+            attempts = value.get('upstream_request_count')
+            if type(attempts) is int and attempts > 0:
+                meta['upstream_request_count'] = attempts
             if isinstance(value.get('session_id'), str) and value['session_id']:
                 meta['session_id'] = value['session_id']
             if isinstance(value.get('provider_response_id'), str) and value['provider_response_id']:
                 meta['provider_response_id'] = value['provider_response_id']
+            if isinstance(value.get('provider_request_id'), str) and value['provider_request_id']:
+                meta['provider_request_id'] = value['provider_request_id']
             return decoded_images, meta
+        except ChannelEmptyResult:
+            raise
         except (KeyError, TypeError, ValueError, OSError, Image.DecompressionBombError):
             raise ChannelUnavailable('invalid_channel_image') from None
 

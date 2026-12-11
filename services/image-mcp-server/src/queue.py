@@ -31,7 +31,7 @@ from .providers.moss import DEFAULT_MOSS_MODEL, MossProvider
 from .providers.comfyui import ComfyUICancelResult, ComfyUIProviderError, ComfyUIWorkflowProvider
 from .tasks import TaskRecord, TaskStore
 from .providers.grok import GrokImageProvider, GrokError
-from .providers.channel import ChannelUnavailable as ChannelTransportUnavailable, ImageChannel
+from .providers.channel import ChannelEmptyResult, ChannelUnavailable as ChannelTransportUnavailable, ImageChannel
 from .providers.google_channel import ChannelUnavailable
 
 
@@ -1157,11 +1157,19 @@ class TaskQueueManager:
                 or self._is_channel_terminal_diagnostic(result)
             ):
                 err = self._format_channel_failure(result)
-                self.tasks.update_status(job.task_id, 'failed',
-                    error=err, phase='failed')
+                existing_outputs = self.tasks.list_task_outputs(job.task_id)
+                if existing_outputs:
+                    self.tasks.fail_partial_persistence(
+                        task_id=job.task_id,
+                        channel_meta=self._extract_channel_meta(result.get('call_id'), result),
+                        detail=err,
+                    )
+                else:
+                    self.tasks.update_status(job.task_id, 'failed',
+                        error=err, phase='failed')
             elif result.get('state') == 'completed' and result['accepted'] is True:
                 self.tasks.update_status(job.task_id, 'running', phase='collecting')
-                artifact = self._store_channel_outputs(
+                self._collect_and_publish_channel_outputs(
                     channel=channel,
                     channel_name=channel_name,
                     organization=organization,
@@ -1171,8 +1179,6 @@ class TaskQueueManager:
                     call_id=result['call_id'],
                     submit_result=result,
                 )
-                self.tasks.update_status(job.task_id, 'completed', artifact_id=artifact.artifact_id,
-                                         error='', phase='completed')
             else:
                 self.tasks.update_status(job.task_id, 'running',
                     error='submission_unknown' if result['accepted'] is None else '',
@@ -1295,6 +1301,12 @@ class TaskQueueManager:
             org = actor.get("organization_id")
         if not org:
             return
+        if rec.status in ("completed", "failed", "canceled"):
+            self.tasks.record_late_diagnostic(
+                rec.task_id,
+                {"event": "late_recovery_skipped", "status": rec.status, "phase": rec.phase},
+            )
+            return
         result = channel.recover(org, rec.task_id, rec.task_id)
         if (
             result.get("accepted") is False
@@ -1302,11 +1314,19 @@ class TaskQueueManager:
             or self._is_channel_terminal_diagnostic(result)
         ):
             err = self._format_channel_failure(result)
-            self.tasks.update_status(rec.task_id, "failed", error=err, phase="failed")
+            existing_outputs = self.tasks.list_task_outputs(rec.task_id)
+            if existing_outputs:
+                self.tasks.fail_partial_persistence(
+                    task_id=rec.task_id,
+                    channel_meta=self._extract_channel_meta(result.get("call_id"), result),
+                    detail=err,
+                )
+            else:
+                self.tasks.update_status(rec.task_id, "failed", error=err, phase="failed")
             return
         if result.get("state") == "completed" and result.get("accepted") is True:
             self.tasks.update_status(rec.task_id, "running", phase="collecting")
-            artifact = self._store_channel_outputs(
+            self._collect_and_publish_channel_outputs(
                 channel=channel,
                 channel_name=channel_name,
                 organization=org,
@@ -1316,13 +1336,70 @@ class TaskQueueManager:
                 call_id=result["call_id"],
                 submit_result=result,
             )
-            self.tasks.update_status(
-                rec.task_id,
-                "completed",
-                artifact_id=artifact.artifact_id,
-                error="",
-                phase="completed",
+
+    @staticmethod
+    def _extract_channel_meta(call_id: str | None, *sources: dict[str, Any] | None) -> dict[str, Any]:
+        meta: dict[str, Any] = {}
+        if call_id:
+            meta["channel_call_id"] = call_id
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            for key in ("session_id", "provider_response_id", "provider_request_id"):
+                val = src.get(key)
+                if isinstance(val, str) and val and key not in meta:
+                    meta[key] = val
+            raw_count = src.get("upstream_request_count")
+            if raw_count is None:
+                raw_count = src.get("generation_request_count")
+            if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0:
+                meta["upstream_request_count"] = raw_count
+        return meta
+
+    def _collect_and_publish_channel_outputs(
+        self,
+        *,
+        channel,
+        channel_name: str,
+        organization: str,
+        project_id: str,
+        task_id: str,
+        engine: str,
+        call_id: str,
+        submit_result: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            primary_art, extra_ids, channel_meta, outcome = self._store_channel_outputs(
+                channel=channel,
+                channel_name=channel_name,
+                organization=organization,
+                project_id=project_id,
+                task_id=task_id,
+                engine=engine,
+                call_id=call_id,
+                submit_result=submit_result,
             )
+        except ChannelEmptyResult:
+            existing_outputs = self.tasks.list_task_outputs(task_id)
+            if existing_outputs:
+                self.tasks.fail_partial_persistence(
+                    task_id=task_id,
+                    channel_meta=self._extract_channel_meta(call_id, submit_result),
+                    detail="missing_final_image",
+                )
+            else:
+                self.tasks.update_status(
+                    task_id, "failed", error="missing_final_image", phase="failed"
+                )
+            return
+        if outcome != "ready" or primary_art is None:
+            return
+        self.tasks.complete_channel_task(
+            task_id=task_id,
+            primary_artifact_id=primary_art.artifact_id,
+            extra_artifact_ids=extra_ids,
+            channel_meta=channel_meta,
+        )
 
     def _store_channel_outputs(
         self,
@@ -1337,54 +1414,130 @@ class TaskQueueManager:
         submit_result: dict[str, Any] | None = None,
     ):
         ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
-        channel_meta: dict[str, Any] = {}
-        if isinstance(channel, ImageChannel):
-            images_out, channel_meta = channel.results(organization, task_id, call_id)
+        fetched_meta: dict[str, Any] = {}
+        if isinstance(channel, ImageChannel) or getattr(channel, "supports_multi_results", False) is True:
+            images_out, fetched_meta = channel.results(organization, task_id, call_id)
         else:
             data, media_type = channel.result(organization, task_id, call_id)
             images_out = [(data, media_type)]
-        if isinstance(submit_result, dict):
-            if submit_result.get("session_id") and "session_id" not in channel_meta:
-                channel_meta["session_id"] = submit_result["session_id"]
-            if submit_result.get("provider_response_id") and "provider_response_id" not in channel_meta:
-                channel_meta["provider_response_id"] = submit_result["provider_response_id"]
-        extra_artifact_ids: list[str] = []
-        for idx, (extra_data, extra_mime) in enumerate(images_out[1:], start=2):
-            extra_ext = ext_map[extra_mime]
-            extra_art = self.artifacts.create_from_bytes(
-                project_id=project_id,
-                artifact_id="art-" + hashlib.sha256(f"{task_id}:{idx}".encode()).hexdigest()[:16],
-                filename=f"{task_id}_{idx}{extra_ext}",
-                data=extra_data,
-                media_type=extra_mime,
-                metadata={
-                    "engine": engine,
-                    "channel": channel_name,
+        if not images_out:
+            raise ChannelEmptyResult("missing_final_image")
+
+        channel_meta = self._extract_channel_meta(call_id, fetched_meta, submit_result)
+        channel_meta["expected_output_count"] = len(images_out)
+
+        # Persist call correlation metadata before writing artifacts.
+        if not self.tasks.record_channel_call_meta(task_id, channel_meta):
+            # Task was concurrently deleted or already terminal-frozen.
+            self.tasks.record_late_diagnostic(
+                task_id,
+                {
+                    "event": "late_output_collection_ignored",
                     "channel_call_id": call_id,
-                    "task_id": task_id,
-                    "image_index": idx,
-                    **channel_meta,
+                    "image_count": len(images_out),
                 },
             )
-            extra_artifact_ids.append(extra_art.artifact_id)
-        primary_data, primary_mime = images_out[0]
-        primary_meta = {
-            "engine": engine,
-            "channel": channel_name,
-            "channel_call_id": call_id,
-            "task_id": task_id,
-            **channel_meta,
+            return None, [], channel_meta, "aborted"
+
+        existing_rows = {
+            row["output_index"]: row
+            for row in self.tasks.list_task_outputs(task_id)
+            if row.get("state") == "committed"
         }
-        if extra_artifact_ids:
-            primary_meta["extra_artifact_ids"] = extra_artifact_ids
-        return self.artifacts.create_from_bytes(
-            project_id=project_id,
-            artifact_id="art-" + hashlib.sha256(task_id.encode()).hexdigest()[:16],
-            filename=task_id + ext_map[primary_mime],
-            data=primary_data,
-            media_type=primary_mime,
-            metadata=primary_meta,
-        )
+
+        persisted_records = []
+        primary_aid = "art-" + hashlib.sha256(task_id.encode()).hexdigest()[:16]
+        extra_artifact_ids = [
+            "art-" + hashlib.sha256(f"{task_id}:{idx + 1}".encode()).hexdigest()[:16]
+            for idx in range(1, len(images_out))
+        ]
+
+        try:
+            for idx, (img_data, img_mime) in enumerate(images_out):
+                img_ext = ext_map[img_mime]
+                art_id = primary_aid if idx == 0 else extra_artifact_ids[idx - 1]
+                filename = (task_id + img_ext) if idx == 0 else f"{task_id}_{idx + 1}{img_ext}"
+                img_sha = hashlib.sha256(img_data).hexdigest()
+
+                reused = None
+                prev_row = existing_rows.get(idx)
+                if prev_row and prev_row.get("artifact_id") == art_id and prev_row.get("sha256") == img_sha:
+                    try:
+                        candidate_art = self.artifacts.get(art_id, project_id)
+                        if candidate_art.sha256 == img_sha and self.artifacts.content_path(candidate_art).is_file():
+                            reused = candidate_art
+                    except Exception:
+                        reused = None
+
+                if reused is not None:
+                    art_rec = reused
+                else:
+                    art_meta = {
+                        "engine": engine,
+                        "channel": channel_name,
+                        "task_id": task_id,
+                        **channel_meta,
+                    }
+                    if idx == 0:
+                        if extra_artifact_ids:
+                            art_meta["extra_artifact_ids"] = list(extra_artifact_ids)
+                    else:
+                        art_meta["image_index"] = idx + 1
+                    art_rec = self.artifacts.create_from_bytes(
+                        project_id=project_id,
+                        artifact_id=art_id,
+                        filename=filename,
+                        data=img_data,
+                        media_type=img_mime,
+                        metadata=art_meta,
+                    )
+
+                art_w = art_rec.metadata.get("width") if isinstance(art_rec.metadata, dict) else None
+                art_h = art_rec.metadata.get("height") if isinstance(art_rec.metadata, dict) else None
+                recorded = self.tasks.record_task_output(
+                    task_id=task_id,
+                    project_id=project_id,
+                    output_index=idx,
+                    artifact_id=art_rec.artifact_id,
+                    channel_call_id=call_id,
+                    sha256=art_rec.sha256,
+                    media_type=art_rec.media_type,
+                    width=art_w if isinstance(art_w, int) else None,
+                    height=art_h if isinstance(art_h, int) else None,
+                    size_bytes=art_rec.size_bytes,
+                    state="committed",
+                )
+                if not recorded:
+                    self.tasks.record_late_diagnostic(
+                        task_id,
+                        {
+                            "event": "late_output_write_ignored",
+                            "channel_call_id": call_id,
+                            "output_index": idx,
+                        },
+                    )
+                    return None, [], channel_meta, "aborted"
+                persisted_records.append(art_rec)
+        except Exception:
+            # Partial persistence: keep committed outputs & channel_call_id, move to collect_retry
+            # so recovery retries on the original call without creating a new upstream generation.
+            try:
+                current = self.tasks.get(task_id)
+                if current.status == "running":
+                    keep_art = persisted_records[0].artifact_id if persisted_records else current.artifact_id
+                    self.tasks.update_status(
+                        task_id,
+                        "running",
+                        artifact_id=keep_art,
+                        error="partial_persistence",
+                        phase="collect_retry",
+                        expected_status="running",
+                    )
+            except Exception:
+                pass
+            raise
+
+        return persisted_records[0], extra_artifact_ids, channel_meta, "ready"
 
     def cleanup_single_flow_unknown(self, rec: TaskRecord) -> bool:
         if rec.engine != "google-flow" or self.flow_channel is None or not hasattr(self.flow_channel, "cleanup_unknown"):
