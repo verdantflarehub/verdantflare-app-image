@@ -1560,10 +1560,18 @@ class TaskQueueManager:
         clean_unknown: bool = True,
         clean_failed: bool = False,
         engine: str | None = None,
+        task_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         recovered_ids: list[str] = []
         cleaned_unknown_ids: list[str] = []
         cleaned_failed_ids: list[str] = []
+
+        def records_for(status):
+            records, _ = self.tasks.list_tasks(status=status, engine=engine,
+                                              limit=-1 if task_ids is not None else 10000, include_nsfw=True)
+            if task_ids is None:
+                return records
+            return [rec for rec in records if rec.task_id in task_ids]
 
         if clean_unknown:
             confirmed_terminal: set[str] = set()
@@ -1575,7 +1583,7 @@ class TaskQueueManager:
                 google_flow.RUNTIME,
             }
             now_epoch = time.time()
-            running_records, _ = self.tasks.list_tasks(status="running", engine=engine, limit=10000, include_nsfw=True)
+            running_records = records_for("running")
             # 先同步已超时滞留但尚未切换为 submission_unknown 的渠道任务，避免清理漏扫
             stale_running = [
                 rec for rec in running_records
@@ -1595,7 +1603,7 @@ class TaskQueueManager:
                     recovered_ids.append(rec.task_id)
 
             if stale_running:
-                running_records, _ = self.tasks.list_tasks(status="running", engine=engine, limit=10000, include_nsfw=True)
+                running_records = records_for("running")
 
             unknown_records = [
                 rec for rec in running_records
@@ -1726,7 +1734,7 @@ class TaskQueueManager:
                     pass
 
         if clean_failed:
-            failed_records, _ = self.tasks.list_tasks(status="failed", engine=engine, limit=10000, include_nsfw=True)
+            failed_records = records_for("failed")
             for rec in failed_records:
                 try:
                     self.tasks.delete_task(rec.task_id)

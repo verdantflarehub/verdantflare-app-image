@@ -448,8 +448,13 @@ class TestDashboardStaticHtml(unittest.TestCase):
                 google_authorize=lambda proj, auth: {"organization_id": "org-1"},
             )
 
+            newest = task_store.create(project_id="p1", idempotency_key="latest", engine="codex",
+                                       model="gpt-image-2.6-sunburst", request_params={})
+            task_store.update_status(newest.task_id, "completed")
+            from src.dashboard import api_list_tasks
             mini_app = Starlette(
                 routes=[
+                    Route("/api/tasks", api_list_tasks),
                     Route("/api/tasks/cleanup", api_cleanup_tasks, methods=["POST"]),
                     Route("/api/tasks/{task_id}/delete", api_delete_task, methods=["POST"]),
                 ]
@@ -459,10 +464,19 @@ class TestDashboardStaticHtml(unittest.TestCase):
             mini_app.state.queue_manager = qm
 
             with DirectTestClient(mini_app) as client:
+                headers = {"Authorization": "Bearer dash-secret-token"}
+                summary = client.get("/api/tasks?limit=1&cleanup_summary=1", headers=headers)
+                self.assertEqual(summary.status_code, 200, summary.text)
+                self.assertEqual([item["task_id"] for item in summary.json()["tasks"]], [newest.task_id])
+                self.assertEqual({item["task_id"] for item in summary.json()["cleanup_candidates"]},
+                                 {t_failed.task_id, t_zombie.task_id})
+                empty = client.post("/api/tasks/_cleanup/delete", headers=headers,
+                                    json={"clean_failed": True, "task_ids": []})
+                self.assertEqual(empty.json()["cleaned_failed_count"], 0)
                 resp = client.post(
                     "/api/tasks/_cleanup/delete",
                     headers={"Authorization": "Bearer dash-secret-token"},
-                    json={"clean_unknown": True, "clean_failed": True},
+                    json={"clean_unknown": True, "clean_failed": True, "task_ids": [t_zombie.task_id, t_failed.task_id]},
                 )
                 self.assertEqual(resp.status_code, 200, resp.text)
                 body = resp.json()
@@ -471,7 +485,8 @@ class TestDashboardStaticHtml(unittest.TestCase):
                 self.assertEqual(body["cleaned_failed_count"], 1)
                 self.assertEqual(dummy_chatgpt.cleaned, [("org-1", [t_zombie.task_id])])
                 remaining, total = task_store.list_tasks(include_nsfw=True)
-                self.assertEqual(total, 0)
+                self.assertEqual(total, 1)
+                self.assertEqual(remaining[0].task_id, newest.task_id)
 
 
 if __name__ == "__main__":

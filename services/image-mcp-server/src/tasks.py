@@ -1215,11 +1215,14 @@ class TaskStore:
         q: str | None = None,
         before_cursor: tuple[str, int] | None = None,
         scale: int | None = None,
+        cleanup_only: bool = False,
     ) -> tuple[list[TaskRecord], int]:
         self.ensure_ready()
         conditions: list[str] = []
         params: list[Any] = []
 
+        if cleanup_only:
+            conditions.append("(status = 'failed' OR (status = 'running' AND phase IN ('submission_unknown', 'collect_retry')))")
         if project_id:
             conditions.append("project_id = ?")
             params.append(project_id)

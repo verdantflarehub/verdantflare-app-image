@@ -71,6 +71,8 @@ function setup(extra = {}) {
     galleryTaskKeys: new Map(),
     lastTaskStructure: '',
     detailEpoch: 0,
+    dialogCandidates: [],
+    cleanupCandidates: [],
     taskSearchQuery: '',
     taskQueryEpoch: 0,
     allTasks: [],
@@ -268,7 +270,7 @@ test('legacy cursorless mocks deduplicate pages, preserve overlapping tail on re
   replies.push(page(49, 50, 123)); await c.loadMoreTasks();
   assert.equal(c.allTasks.length, 99);
   replies.push(page(0, 50, 123)); await c.syncBackendTasks();
-  assert.equal(calls[2], '/api/tasks?limit=50&offset=0');
+  assert.equal(calls[2], '/api/tasks?limit=50&offset=0&cleanup_summary=1');
   assert.equal(c.allTasks.length, 99, 'overlapping head poll must preserve loaded tail');
   replies.push(page(99, 24, 123)); await c.loadMoreTasks();
   assert.equal(c.allTasks.length, 123);
@@ -293,12 +295,12 @@ test('search is sent to backend; changed query discards stale response', async (
   assert.equal(c.allTasks.length, 0);
   c.requestApi = async url => { calls.push(url); return page(99, 1, 1); };
   await c.syncBackendTasks();
-  assert.equal(calls[1], '/api/tasks?limit=50&offset=0&q=imgtask-target');
+  assert.equal(calls[1], '/api/tasks?limit=50&offset=0&q=imgtask-target&cleanup_summary=1');
   assert.equal(c.allTasks.length, 1);
   await c.loadMoreTasks(); assert.equal(calls.length, 2);
   c.taskSearchQuery = ''; c.taskQueryEpoch++;
   await c.syncBackendTasks();
-  assert.equal(calls[2], '/api/tasks?limit=50&offset=0');
+  assert.equal(calls[2], '/api/tasks?limit=50&offset=0&cleanup_summary=1');
 });
 
 test('page failure retains tasks and cursor; manual retry succeeds; concurrent requests are blocked', async () => {
@@ -409,6 +411,8 @@ test('typing debounces, resets query pages, and empty search restores normal bro
   const listeners = {}, timers = new Map(); let next = 0; const calls = [];
   const c = vm.createContext({
     inputSearch: { value: '', addEventListener: (name, fn) => { listeners[name] = fn; } },
+    dialogCandidates: [],
+    cleanupCandidates: [],
     taskSearchQuery: '', taskQueryEpoch: 0, taskSearchTimer: null, allTasks: [{ id: 'old' }], taskNextOffset: 100, taskTotal: 100,
     taskPageExhausted: true, taskPageError: 'old', taskLoadState: 'ready', renderGallery() {},
     setTimeout: fn => { timers.set(++next, fn); return next; }, clearTimeout: id => timers.delete(id),
@@ -644,7 +648,7 @@ test('tombstones block stale list resurrection on delete/NSFW hide, and forced h
   await Promise.all([inFlightPoll, deleting, ratingPromise, queuedAppend]);
 
   assert.ok(!c.allTasks.some(t => t.id === 'task-80' || t.id === 'task-79'), 'tombstones must block stale poll from resurrecting deleted/NSFW tasks');
-  const forcedHeadIdx = order.findIndex(x => x === 'GET /api/tasks?limit=50&offset=0');
+  const forcedHeadIdx = order.findIndex(x => x === 'GET /api/tasks?limit=50&offset=0&cleanup_summary=1');
   const appendIdx = order.findIndex(x => x.includes('before_cursor='));
   assert.ok(forcedHeadIdx >= 0 && appendIdx > forcedHeadIdx, `forced head sync (${forcedHeadIdx}) must run before queued append (${appendIdx})`);
   assert.equal(c.allTasks.length, 78);

@@ -810,7 +810,27 @@ async def api_list_tasks(request: Request) -> Response:
             for record in records
         ]
         next_cursor = values[-1].get("sort_cursor") if (has_more and values) else None
+        cleanup = {}
+        if request.query_params.get("cleanup_summary") == "1":
+            candidates, _ = tasks_store.list_tasks(
+                project_id=project_id, engine=engine, q=q, include_nsfw=include_nsfw,
+                cleanup_only=True, limit=-1,
+            )
+            allowed = {}
+            items = []
+            for rec in candidates:
+                key = (rec.project_id, _saved_task_org(rec))
+                if key not in allowed:
+                    allowed[key] = _authorize_dashboard_project(
+                        request, key[0], saved_org=key[1], require_write=True
+                    ) is None
+                if allowed[key]:
+                    items.append({"task_id": rec.task_id, "project_id": rec.project_id,
+                                  "model": rec.model or rec.request_params.get("model"),
+                                  "engine": rec.engine, "status": rec.status, "phase": rec.phase})
+            cleanup["cleanup_candidates"] = items
         return {
+            **cleanup,
             "tasks": values,
             "capabilities": _get_list_capabilities(queue_manager),
             "total": total,
@@ -1313,13 +1333,31 @@ async def api_cleanup_tasks(request: Request) -> Response:
     engine = str(body.get("engine") or "").strip() or None
     if not clean_unknown and not clean_failed:
         return JSONResponse({"error": "empty_cleanup_selection"}, status_code=400)
+    selection = {}
+    if "task_ids" in body:
+        ids = body["task_ids"]
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
+            return JSONResponse({"error": "invalid_task_ids"}, status_code=400)
+        wanted = set(ids)
+        candidates, _ = await asyncio.to_thread(
+            request.app.state.tasks.list_tasks, engine=engine, cleanup_only=True, limit=-1,
+            include_nsfw=include_nsfw_from_headers(request.headers),
+        )
+        eligible = [rec for rec in candidates if rec.task_id in wanted]
+        for project_id, org in {(rec.project_id, _saved_task_org(rec)) for rec in eligible}:
+            denied = await asyncio.to_thread(
+                _authorize_dashboard_project, request, project_id, saved_org=org, require_write=True
+            )
+            if denied is not None:
+                return denied
+        selection["task_ids"] = {rec.task_id for rec in eligible}
     queue_mgr = getattr(request.app.state, "queue_manager", None)
     if queue_mgr is not None and hasattr(queue_mgr, "cleanup_tasks"):
         result = await asyncio.to_thread(
             queue_mgr.cleanup_tasks,
             clean_unknown=clean_unknown,
             clean_failed=clean_failed,
-            engine=engine,
+            engine=engine, **selection,
         )
         return JSONResponse(result)
     tasks_store: TaskStore = request.app.state.tasks
@@ -1328,6 +1366,8 @@ async def api_cleanup_tasks(request: Request) -> Response:
     if clean_failed:
         failed_records, _ = tasks_store.list_tasks(status="failed", engine=engine, limit=10000, include_nsfw=True)
         for rec in failed_records:
+            if selection and rec.task_id not in selection["task_ids"]:
+                continue
             tasks_store.delete_task(rec.task_id)
             cleaned_failed_ids.append(rec.task_id)
     return JSONResponse({

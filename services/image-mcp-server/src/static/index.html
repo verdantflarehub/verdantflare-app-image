@@ -2323,6 +2323,8 @@
 
     // Real Tasks Store (Driven purely by /api/tasks backend)
     let allTasks = [];
+    let cleanupCandidates = [];
+    let dialogCandidates = [];
     let taskSearchQuery = "", taskQueryEpoch = 0, taskSearchTimer;
     let currentFilter = "all";
     let activeTask = null;
@@ -2673,6 +2675,13 @@
     }
 
     // Render Gallery & Table (Task Cards: top-left 模型 × [Logo] 渠道, bottom-left 模式码 + 分辨率 + 画幅比 + 格式, bottom-right 查看)
+    function filteredCleanupCandidates() {
+      return cleanupCandidates.filter(t =>
+        (!filterModel.value || t.model === filterModel.value) &&
+        (!filterEngine.value || t.channelLabel === filterEngine.value || t.engine === filterEngine.value) &&
+        (!filterProject.value || t.project === filterProject.value));
+    }
+
     function renderGallery() {
       updateTaskPagination();
       const filtered = allTasks.filter(t => {
@@ -2705,8 +2714,9 @@
       document.getElementById('countFailed').textContent = failedCount;
       const btnCleanup = document.getElementById('btnCleanupZombies');
       if (btnCleanup) {
-        btnCleanup.disabled = (zombieCount === 0 && failedCount === 0);
-        btnCleanup.classList.toggle('amber-cleanup', zombieCount > 0);
+        const candidates = filteredCleanupCandidates();
+        btnCleanup.disabled = candidates.length === 0;
+        btnCleanup.classList.toggle('amber-cleanup', candidates.some(isZombieTask));
       }
       document.getElementById('taskSummary').textContent = `显示 ${filtered.length} / 已加载 ${allTasks.length} 项 · 共 ${taskTotal} 项`;
       const empty = filtered.length === 0;
@@ -2899,8 +2909,8 @@
     }
 
     function syncCleanupDialogState() {
-      const zombies = allTasks.filter(isZombieTask).length;
-      const failed = allTasks.filter(t => t.status === 'failed').length;
+      const zombies = dialogCandidates.filter(isZombieTask).length;
+      const failed = dialogCandidates.filter(t => t.status === 'failed').length;
       const chkUnknown = document.getElementById('chkCleanUnknown');
       const chkFailed = document.getElementById('chkCleanFailed');
       if (!chkUnknown || !chkFailed) return;
@@ -2923,8 +2933,9 @@
     function openCleanupModal() {
       const dialog = document.getElementById('zombieCleanupDialog');
       if (!dialog) return;
-      const zombies = allTasks.filter(isZombieTask).length;
-      const failed = allTasks.filter(t => t.status === 'failed').length;
+      dialogCandidates = filteredCleanupCandidates();
+      const zombies = dialogCandidates.filter(isZombieTask).length;
+      const failed = dialogCandidates.filter(t => t.status === 'failed').length;
       document.getElementById('chkCleanUnknown').checked = zombies > 0;
       document.getElementById('chkCleanFailed').checked = zombies === 0 && failed > 0;
       syncCleanupDialogState();
@@ -2948,7 +2959,8 @@
       try {
         const result = await requestApi('/api/tasks/_cleanup/delete', {
           method: 'POST',
-          body: { clean_unknown: chkUnknown, clean_failed: chkFailed }
+          body: { clean_unknown: chkUnknown, clean_failed: chkFailed,
+            task_ids: dialogCandidates.filter(t => t.status === "failed" ? chkFailed : chkUnknown).map(t => t.id) }
         });
         if (result?.ok !== true) throw new Error('未取得有效清理回执');
         closeCleanupModal();
@@ -3108,7 +3120,7 @@
     inputSearch.addEventListener("input", () => {
       const query = inputSearch.value.trim();
       if (query === taskSearchQuery) return;
-      taskSearchQuery = query; taskQueryEpoch++;
+      taskSearchQuery = query; taskQueryEpoch++; cleanupCandidates = [];
       clearTimeout(taskSearchTimer);
       allTasks = []; taskNextOffset = 0; taskTotal = 0; taskPageExhausted = false; taskPageError = '';
       if (typeof resetTaskQueryTransientState === 'function') resetTaskQueryTransientState();
@@ -4813,11 +4825,12 @@
           }, { skipAnchor: true });
         } else {
           const page1Seq = ++nextReconcileSeq;
-          const tasksRes = await requestApi(`/api/tasks?limit=${limit}&offset=0${qSuffix}`);
+          const tasksRes = await requestApi(`/api/tasks?limit=${limit}&offset=0${qSuffix}&cleanup_summary=1`);
           if (disposed || queryEpoch !== taskQueryEpoch) return;
           if (!Array.isArray(tasksRes?.tasks)) throw new Error('任务响应格式无效');
           const hasServerCursor = typeof tasksRes.has_more === 'boolean' &&
             (tasksRes.tasks.length === 0 || typeof tasksRes.tasks[0]?.sort_cursor === 'string');
+          cleanupCandidates = (tasksRes.cleanup_candidates || []).map(mapBackendTask);
           let latestTotal = tasksRes.total ?? tasksRes.tasks.length;
           let latestCaps = tasksRes.capabilities;
           const pageBatches = [{ raw: tasksRes.tasks, seq: page1Seq }];
