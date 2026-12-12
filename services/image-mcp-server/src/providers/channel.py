@@ -18,6 +18,36 @@ class ChannelUnavailable(Exception):
     pass
 
 
+class ChannelRejected(ChannelUnavailable):
+    """The authenticated channel answered with a structured refusal that is
+    raised before any provider request (verified for apimart, chatgpt, google,
+    grok channels): the call was never admitted and can be failed safely."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+# idempotency_conflict means another call already owns this operation id.
+_NON_ADMISSION_EXCLUDED = frozenset({'idempotency_conflict'})
+
+
+def _rejection_code(status, content):
+    try:
+        import json
+        value = json.loads(bytes(content))
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    error = value.get('error')
+    if status in (400, 409, 422) and isinstance(error, str) and error and error not in _NON_ADMISSION_EXCLUDED:
+        return error
+    if status == 503 and value.get('accepted') is False and value.get('state') == 'rejected':
+        return error if isinstance(error, str) and error else 'channel_unavailable'
+    return None
+
+
 class ChannelEmptyResult(ChannelUnavailable):
     """Raised when the upstream channel completed without returning any image."""
     pass
@@ -42,14 +72,17 @@ class ImageChannel:
                 'Authorization': 'Bearer ' + self.token,
                 'X-Organization-ID': organization, 'X-Caller-ID': 'image-mcp',
             }, json=payload, timeout=timeout, follow_redirects=False) as response:
-                # Do not trust arbitrary HTTP failures as proof of non-acceptance.
-                if response.status_code != 200:
-                    raise ChannelUnavailable('channel_response_unavailable')
                 content = bytearray()
                 for chunk in response.iter_bytes():
                     content.extend(chunk)
                     if len(content) > 48 * 1024 * 1024:
                         raise ChannelUnavailable('channel_response_too_large')
+                # Do not trust arbitrary HTTP failures as proof of non-acceptance.
+                if response.status_code != 200:
+                    code = _rejection_code(response.status_code, content) if method == 'POST' and path == '/v1/calls' else None
+                    if code:
+                        raise ChannelRejected(code)
+                    raise ChannelUnavailable('channel_response_unavailable')
             import json
             value = json.loads(content)
             if not isinstance(value, dict):
@@ -75,6 +108,9 @@ class ImageChannel:
                 'model_id': model_id, 'capability': 'image', 'payload': payload,
                 'account_id': account_id, 'budget_limit': budget_limit,
             }), task_id)
+        except ChannelRejected as exc:
+            return {'task_id': task_id, 'call_id': None, 'accepted': False,
+                    'state': 'rejected', 'reason_code': exc.code}
         except ChannelUnavailable:
             return {'task_id': task_id, 'call_id': None, 'accepted': None,
                     'state': 'acceptance_unknown'}
@@ -82,6 +118,27 @@ class ImageChannel:
     def recover(self, organization, task_id, operation_id):
         return self._status(self._request('GET', '/v1/calls/by-idempotency/' +
                            quote(operation_id, safe=''), organization), task_id)
+
+    def call_absent(self, organization, operation_id):
+        """Read-only probe: True only when the authenticated channel answers a
+        structured 404 ``call_not_found`` for this idempotency key, i.e. the
+        channel never persisted (and therefore never admitted) the call.
+        Transport errors and any other answer return False."""
+        if not organization or any(c in organization for c in '\r\n'):
+            raise ValueError('verified_organization_required')
+        response = self.client.get(
+            self.endpoint + '/v1/calls/by-idempotency/' + quote(operation_id, safe=''),
+            headers={'Authorization': 'Bearer ' + self.token,
+                     'X-Organization-ID': organization, 'X-Caller-ID': 'image-mcp'},
+            timeout=10.0, follow_redirects=False)
+        if response.status_code != 404:
+            return False
+        try:
+            error = response.json().get('error')
+        except ValueError:
+            return False
+        code = error.get('code') if isinstance(error, dict) else error
+        return isinstance(code, str) and code.lower() == 'call_not_found'
 
     def cleanup_unknown(self, organization, operation_ids=None):
         payload = {'operation_ids': list(operation_ids)} if operation_ids is not None else {}

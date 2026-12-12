@@ -1565,6 +1565,7 @@ class TaskQueueManager:
         recovered_ids: list[str] = []
         cleaned_unknown_ids: list[str] = []
         cleaned_failed_ids: list[str] = []
+        retained_unknown_ids: list[str] = []
 
         def records_for(status):
             records, _ = self.tasks.list_tasks(status=status, engine=engine,
@@ -1581,6 +1582,7 @@ class TaskQueueManager:
                 "chatgpt-channel-v1",
                 "apimart-channel-v1",
                 google_flow.RUNTIME,
+                midjourney.RUNTIME,
             }
             now_epoch = time.time()
             running_records = records_for("running")
@@ -1692,6 +1694,12 @@ class TaskQueueManager:
                     except Exception:
                         pass
 
+            # 渠道侧从未落库的调用（按幂等键查询为结构化 call_not_found）不会再被执行，
+            # cleanup-unknown 也无从确认；超过提交安全窗口后视为未受理的终态。
+            for rec in still_unknown:
+                if rec.task_id not in confirmed_terminal and self._channel_call_absent(rec, now_epoch):
+                    confirmed_terminal.add(rec.task_id)
+
             for rec in still_unknown:
                 if rec.engine == "comfyui":
                     outcome = ComfyUICancelResult(confirmed_terminal=False, reason="cancel_failed")
@@ -1715,6 +1723,7 @@ class TaskQueueManager:
                 try:
                     self.tasks.delete_task(rec.task_id, confirmed_terminal=rec.task_id in confirmed_terminal)
                 except Exception:
+                    retained_unknown_ids.append(rec.task_id)
                     continue
                 cleaned_unknown_ids.append(rec.task_id)
                 if rec.engine == "comfyui":
@@ -1750,7 +1759,39 @@ class TaskQueueManager:
             "recovered_task_ids": recovered_ids,
             "cleaned_unknown_task_ids": cleaned_unknown_ids,
             "cleaned_failed_task_ids": cleaned_failed_ids,
+            "retained_unknown_count": len(retained_unknown_ids),
+            "retained_unknown_task_ids": retained_unknown_ids,
         }
+
+    CLEANUP_ABSENT_GRACE_SECONDS = 900
+
+    def _channel_call_absent(self, rec: TaskRecord, now_epoch: float) -> bool:
+        """Only for explicit user cleanup: the channel has no record of the call
+        and the submit window (320s transport timeout) has long passed."""
+        channel = {
+            "google-channel-v1": self.google_channel,
+            "grok-channel-v1": self.grok_channel,
+            "chatgpt-channel-v1": self.chatgpt_channel,
+            "apimart-channel-v1": self.apimart_channel,
+            midjourney.RUNTIME: self.midjourney_channel,
+        }.get(rec.request_params.get("channel_runtime"))
+        if channel is None or not hasattr(channel, "call_absent"):
+            return False
+        org = (rec.request_params.get("channel_authority") or {}).get("organization_id")
+        if not org:
+            return False
+        try:
+            created = datetime.fromisoformat(str(rec.created_at).replace("Z", "+00:00"))
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return False
+        if now_epoch - created.timestamp() < self.CLEANUP_ABSENT_GRACE_SECONDS:
+            return False
+        try:
+            return channel.call_absent(org, rec.task_id) is True
+        except Exception:
+            return False
 
     def _grok_journal(self, task_id):
         root = self.tasks.db_path.parent / ".grok-results"

@@ -2982,7 +2982,12 @@
         if (chkFailed) {
           parts.push(`${Number(result.cleaned_failed_count || 0)} 项已失败任务`);
         }
-        showTaskActionStatus(`已统一清理：${parts.join(' + ')}`);
+        const retained = chkUnknown ? Number(result.retained_unknown_count || 0) : 0;
+        if (retained > 0) {
+          showTaskActionStatus(`已清理：${parts.join(' + ')}；另有 ${retained} 项渠道未确认终止，已保留，请稍后重试或联系管理员核对渠道。`, true);
+        } else {
+          showTaskActionStatus(`已统一清理：${parts.join(' + ')}`);
+        }
       } catch (err) {
         showTaskActionStatus(`清理失败：${err.message || err}`, true);
       } finally {
