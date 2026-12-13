@@ -561,8 +561,8 @@
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 12px;
-      margin-bottom: 12px;
-      padding: 10px 0 14px;
+      margin-bottom: 6px;
+      padding: 4px 0;
       border-bottom: 1px solid var(--line);
     }
 
@@ -1630,8 +1630,12 @@
       padding: 0 0 8px !important;
     }
 
-    .toolbar-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; min-width: 0; }
-    .toolbar-filter { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+    .market-toolbar + .filter-chips { margin-bottom: 10px; }
+    @media (max-width: 1160px) {
+      .toolbar-filters .search-box { width: 190px; }
+    }
+    .toolbar-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; min-width: 0; }
+    .toolbar-filter { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
     .toolbar-filter select { height: 34px; min-width: 120px; max-width: 220px; background: var(--panel); }
     .view-switch { display: inline-flex; height: 32px; padding: 2px; border: 0.5px solid var(--line-strong); border-radius: 16px; background: var(--subtle); }
     .view-switch button { padding: 0 12px; border-radius: 14px; font-size: 12px; color: var(--muted); }
