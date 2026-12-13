@@ -116,7 +116,7 @@ class SceneEditPublicContract(unittest.IsolatedAsyncioTestCase):
         with patch.object(server, 'queue_manager', q), patch.object(server.tasks, 'create', return_value=task):
             await server.image_edit(project_id='proj-scene', idempotency_key='a', source_artifact_id='art-1111111111111111', prompt='edit timber', engine='moss-image', moss_mode='edit')
             self.assertEqual(q.prepare.call_args.args[2]['moss_mode'], 'edit')
-            self.assertEqual(q.enqueue.call_args.kwargs['params']['moss_mode'], 'edit')
+            self.assertEqual(q.enqueue.call_args.args[4]['moss_mode'], 'edit')
             await server.image_edit(project_id='proj-scene', idempotency_key='b', source_artifact_id='art-1111111111111111', prompt='legacy', engine='moss-image')
             self.assertNotIn('moss_mode', q.prepare.call_args.args[2])
             with self.assertRaises(ValueError):

@@ -888,38 +888,6 @@ async def image_generate(
     - instructions: 传递给上游主控中介模型的系统指令 (默认注入逐字直传规范)
     """
     engine = _infer_engine_from_model(engine, model)
-    if engine.lower() == "moss-image":
-        moss_operator_url = os.environ.get("IMAGEMOSS_OPERATOR_MCP_URL", "").strip()
-        if moss_operator_url:
-            if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
-                await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=True)
-            moss_args: dict[str, Any] = {
-                "project_id": project_id,
-                "prompt": prompt,
-                "aspect_ratio": aspect_ratio,
-                "request_id": idempotency_key,
-            }
-            for k, v in (
-                ("negative_prompt", negative_prompt or None),
-                ("resolution", resolution),
-                ("width", width),
-                ("height", height),
-                ("steps", steps),
-                ("cfg_scale", cfg_scale),
-                ("seed", seed),
-                ("layout", layout),
-                ("reference_artifact_ids", reference_artifact_ids or reference_images),
-                ("face_reference_artifact_id", face_reference_artifact_id),
-            ):
-                if v is not None:
-                    moss_args[k] = v
-            return await _forward_to_operator_mcp(
-                moss_operator_url,
-                "imagemoss.generate",
-                moss_args,
-                project_id=project_id,
-                request_id=idempotency_key,
-            )
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
          "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v9", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")

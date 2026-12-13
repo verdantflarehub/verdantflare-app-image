@@ -276,7 +276,8 @@ class TaskQueueManager:
         if self.flow_channel:
             self._worker_tasks.append(asyncio.create_task(self._collect_flow()))
         self._worker_tasks.append(asyncio.create_task(self._collect_channels()))
-        self._worker_tasks.append(asyncio.create_task(self._idle_moss()))
+        if not os.getenv("IMAGEMOSS_OPERATOR_MCP_URL", "").strip():
+            self._worker_tasks.append(asyncio.create_task(self._idle_moss()))
 
         # 3. 恢复历史未消费的 queued 任务
         pending = self.tasks.get_queued_tasks()
@@ -366,6 +367,10 @@ class TaskQueueManager:
                             params.update(width=image.width, height=image.height)
                 normalized = self.moss_provider.normalize(params)
                 normalized["channel_authority"] = authority
+            elif os.getenv("IMAGEMOSS_OPERATOR_MCP_URL", "").strip():
+                if self.google_authorize is None:
+                    raise ValueError("project_authorization_not_configured")
+                normalized["channel_authority"] = self.google_authorize(project_id, None)
             return normalized
         if engine == 'comfyui':
             return self.comfyui_provider.normalize(
@@ -2035,7 +2040,43 @@ class TaskQueueManager:
             except Exception:
                 pass
 
+    def _execute_moss_operator(self, job: TaskJob, url: str) -> None:
+        authority = job.params.get("channel_authority")
+        if not isinstance(authority, dict) or self.google_authorize is None:
+            raise ValueError("verified_studio_identity_required")
+        actor = self.google_authorize(job.project_id, authority)
+        if any(not actor.get(k) or actor[k] != authority.get(k) for k in ("user_id", "organization_id")):
+            raise ValueError("channel_authority_mismatch")
+        keys = ("prompt", "negative_prompt", "width", "height", "steps", "cfg_scale",
+                "sampler", "scheduler", "shift", "skip_single_layers", "seed", "layout",
+                "source_artifact_id", "reference_artifact_ids", "face_reference_artifact_id",
+                "reference_images", "source_identity_artifact_id", "moss_mode")
+        args = {k: job.params[k] for k in keys if job.params.get(k) is not None}
+        args.update(project_id=job.project_id, request_id=job.task_id)
+        self.tasks.update_status(job.task_id, "running", phase="generating")
+        response = httpx.post(url, timeout=1200, headers={
+            "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
+            "X-Project-Id": job.project_id, "X-Request-Id": job.task_id,
+        }, json={"jsonrpc": "2.0", "id": job.task_id, "method": "tools/call",
+                 "params": {"name": "imagemoss.generate", "arguments": args}})
+        rpc = response.json()
+        result = rpc.get("result") or {}
+        data = result.get("structuredContent") or {}
+        if response.is_error or result.get("isError") or data.get("status") != "succeeded":
+            raise RuntimeError(data.get("error_code") or "MOSS_OPERATOR_FAILED")
+        if (rpc.get("id") != job.task_id or data.get("request_id") != job.task_id
+                or data.get("project_id") != job.project_id):
+            raise RuntimeError("MOSS_RECEIPT_MISMATCH")
+        record = self.artifacts.get(data["artifact_id"], job.project_id)
+        if hashlib.sha256(self.artifacts.content_path(record).read_bytes()).hexdigest() != data.get("sha256"):
+            raise RuntimeError("MOSS_OUTPUT_MISMATCH")
+        self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id, phase="completed")
+
     def _execute_moss(self, job: TaskJob) -> None:
+        url = os.getenv("IMAGEMOSS_OPERATOR_MCP_URL", "").strip()
+        if url:
+            return self._execute_moss_operator(job, url)
+
         from contextlib import nullcontext
 
         scene_edit = job.params.get("moss_mode") == "edit"

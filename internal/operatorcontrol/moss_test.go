@@ -1,0 +1,141 @@
+package operatorcontrol
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+type mossRuntime struct{ warm, reclaimed bool }
+
+func (r *mossRuntime) Forward(_ context.Context, _, path string, b []byte) (int, []byte, error) {
+	if path == "reclaim" {
+		r.reclaimed = true
+	} else if bytes.Contains(b, []byte("leaseId")) {
+		r.warm = true
+	}
+	return 200, []byte("{}"), nil
+}
+func TestMossExecution(t *testing.T) {
+	for _, scenario := range []string{"create", "edit", "mismatch", "stopped", "busy", "bind-failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			root := t.TempDir()
+			token := filepath.Join(root, "token")
+			if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var pic bytes.Buffer
+			png.Encode(&pic, image.NewRGBA(image.Rect(0, 0, 4, 4)))
+			rt := &mossRuntime{}
+			bound, released, generated := false, false, 0
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				lease := SchedulerLeaseDetail{LeaseID: "lease", FencingToken: 42, State: "leased", ExpiresAt: "2099-01-01T00:00:00Z"}
+				switch filepath.Base(r.URL.Path) {
+				case "health":
+					if !rt.warm {
+						w.WriteHeader(503)
+						return
+					}
+					fmt.Fprint(w, `{"status":"healthy","runtime_identity":{"pod_uid":"p","container_id":"c","boot_id":"b","visible_gpu_uuids":["gpu"]}}`)
+				case "acquire":
+					var req map[string]any
+					json.NewDecoder(r.Body).Decode(&req)
+					if req["consumer_kind"] != "moss-image" || req["stage_id"] != "generate" || req["k8s_slots_required"] != float64(1) {
+						t.Error("invalid lease request")
+					}
+					if scenario == "busy" {
+						lease.State = "rejected"
+					}
+					json.NewEncoder(w).Encode(lease)
+				case "bind-target":
+					if scenario == "bind-failed" {
+						w.WriteHeader(409)
+						return
+					}
+					bound = true
+					json.NewEncoder(w).Encode(lease)
+				case "release":
+					released = true
+					lease.State = "released"
+					json.NewEncoder(w).Encode(lease)
+				case "reclaim":
+					fmt.Fprint(w, `{"worker_settled":true}`)
+				case "generate":
+					generated++
+					if !bound || r.Header.Get("X-VF-GPU-Stage-ID") != "generate" {
+						t.Error("missing grant")
+					}
+					var payload map[string]any
+					json.NewDecoder(r.Body).Decode(&payload)
+					out := map[string]any{"image_base64": pic.Bytes()}
+					if scenario != "create" {
+						if payload["edit"] != true || payload["reference_images_base64"] == nil {
+							t.Error("missing reference")
+						}
+						hash := fmt.Sprintf("%x", sha256.Sum256(pic.Bytes()))
+						if scenario == "mismatch" {
+							hash = "wrong"
+						}
+						out["prompt_mode"] = "edit"
+						out["execution"] = map[string]any{"mode": "edit", "workflow_sha256": strings.Repeat("a", 64), "conditioning_mode": "moss_edit_reference_latents", "references": []any{map[string]any{"input_sha256": hash}}}
+					}
+					json.NewEncoder(w).Encode(out)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+			}))
+			defer worker.Close()
+			c := &AppProjectClient{ArtifactRoot: root, ProjectURL: worker.URL, ProjectToken: "test"}
+			leases := &HTTPSchedulerLeaseClient{BaseURL: worker.URL, TokenPath: token, HolderAppID: "image-moss", ConsumerKind: "moss-image"}
+			e := NewImageSRExecutorFromEnv(rt, leases, c, nil)
+			e.EngineBaseURL = worker.URL
+			e.PollTick = time.Millisecond
+			e.StartupWait = time.Second
+			srv := NewServer(ImageMossSpec())
+			srv.SRExecutor = e
+			srv.IsStoppedFresh = func(context.Context) bool { return scenario == "stopped" && bound }
+			src := filepath.Join(root, "src.png")
+			os.WriteFile(src, pic.Bytes(), 0600)
+			srv.Authorize = func(context.Context, string, string, string, string, bool) (*ResolvedInput, error) {
+				return &ResolvedInput{ArtifactID: "ref", LocalPath: src}, nil
+			}
+			params := map[string]any{"prompt": "fixture"}
+			if scenario == "edit" || scenario == "mismatch" {
+				params["moss_mode"] = "edit"
+				params["source_artifact_id"] = "ref"
+			}
+			submit := func() (TaskRecord, bool, error) {
+				return srv.submitTask(context.Background(), "mcp", "u", "org", "project", "idem", params)
+			}
+			rec, _, _ := submit()
+			if scenario == "create" || scenario == "edit" {
+				if rec.Status != "succeeded" {
+					t.Fatalf("%+v", rec)
+				}
+				if _, err := os.Stat(filepath.Join(root, "project", rec.Result["artifact_id"].(string)+".json")); err != nil {
+					t.Fatal(err)
+				}
+				next, replay, err := submit()
+				if err != nil || !replay || next.TaskID != rec.TaskID || generated != 1 {
+					t.Fatal("replay")
+				}
+			} else if rec.Status != "failed" || (scenario == "mismatch" && rec.ErrorCode != "EXECUTION_MODE_MISMATCH") || (scenario != "mismatch" && generated != 0) {
+				t.Fatalf("%+v", rec)
+			}
+			if scenario != "busy" && (!released || !rt.reclaimed) {
+				t.Error("lease or runtime not reclaimed")
+			}
+		})
+	}
+}

@@ -12,7 +12,19 @@ func newImageMossServer() *operatorcontrol.Server {
 		spec.AppID = envID
 	}
 	srv := operatorcontrol.NewServer(spec)
-	srv.Runtime = operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID)
+	rt := operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID)
+	srv.Runtime = rt
+	gate := &operatorcontrol.RuntimeStopGate{Runtime: rt}
+	srv.StopGate = gate
+	leases := operatorcontrol.NewDefaultSchedulerLeaseClient(spec.AppID)
+	leases.ConsumerKind = "moss-image"
+	leases.IsStopped = gate.IsStoppedFresh
+	projects := operatorcontrol.NewAppProjectClientFromEnv(os.Getenv)
+	exec := operatorcontrol.NewImageSRExecutorFromEnv(rt, leases, projects, gate)
+	exec.EngineBaseURL = os.Getenv("IMAGE_MOSS_BASE_URL")
+	srv.Projects = projects
+	srv.SRExecutor = exec
+	srv.Authorize = projects.AuthorizeAndResolveInput
 	return srv
 }
 

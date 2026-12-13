@@ -9,6 +9,7 @@ import (
 )
 
 func TestImageMossControlToolsListAndCall(t *testing.T) {
+	t.Setenv("IMAGE_MOSS_BASE_URL", "")
 	srv := newImageMossServer()
 	w := httptest.NewRecorder()
 	srv.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":"1","method":"tools/list"}`)))
@@ -21,7 +22,7 @@ func TestImageMossControlToolsListAndCall(t *testing.T) {
 	req.Header.Set("X-Organization-Id", "org-1")
 	wCall := httptest.NewRecorder()
 	srv.ServeHTTP(wCall, req)
-	if wCall.Code != http.StatusOK || !strings.Contains(wCall.Body.String(), `"task_id"`) {
+	if wCall.Code != http.StatusServiceUnavailable || !strings.Contains(wCall.Body.String(), "MOSS_NOT_CONFIGURED") {
 		t.Fatalf("imagemoss.generate failed: %d %s", wCall.Code, wCall.Body.String())
 	}
 }

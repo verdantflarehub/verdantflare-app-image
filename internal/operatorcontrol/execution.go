@@ -453,6 +453,9 @@ func (c *AppProjectClient) SaveOutputArtifactFromFile(ctx context.Context, userI
 	artSum := sha256.Sum256([]byte("sr:" + taskID))
 	artifactID := "art-" + hex.EncodeToString(artSum[:])[:16]
 	filename := "sr-" + taskID + ".png"
+	if meta["engine"] == "moss-image" {
+		filename = "moss-" + taskID + ".png"
+	}
 	w, h := inspectImageDimsFile(srcPNGPath)
 	now := time.Now().UTC().Format(time.RFC3339)
 
@@ -1054,18 +1057,22 @@ func (c *HTTPSchedulerLeaseClient) AcquireDetailed(ctx context.Context, taskID s
 		att = att[:32]
 	}
 	ck := firstNonEmpty(c.ConsumerKind, "image-sr")
+	stage, priority := "upscale", "shared_slice"
+	if ck == "moss-image" {
+		stage, priority = "generate", "exclusive_batch"
+	}
 	body := map[string]any{
-		"idempotency_key":      fmt.Sprintf("%s:%s:%s:%s:upscale:acquire", c.HolderAppID, ck, taskID, att),
+		"idempotency_key":      fmt.Sprintf("%s:%s:%s:%s:%s:acquire", c.HolderAppID, ck, taskID, att, stage),
 		"holder_app_id":        c.HolderAppID,
 		"consumer_kind":        ck,
 		"task_id":              taskID,
 		"attempt_id":           att,
-		"stage_id":             "upscale",
+		"stage_id":             stage,
 		"card_count":           1,
 		"k8s_slots_required":   k8sSlots,
 		"peak_budget_mib":      18432,
 		"startup_free_min_mib": 19456,
-		"priority_class":       "shared_slice",
+		"priority_class":       priority,
 		"ttl_seconds":          ttl,
 	}
 	if preIdent != nil {
@@ -1123,7 +1130,7 @@ func (c *HTTPSchedulerLeaseClient) AcquireDetailed(ctx context.Context, taskID s
 		det.AttemptID = att
 	}
 	if det.StageID == "" {
-		det.StageID = "upscale"
+		det.StageID = stage
 	}
 	if det.HolderTaskID == "" {
 		det.HolderTaskID = taskID
@@ -1677,6 +1684,9 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 
 	// Warm inference deployment if not already healthy.
 	if !workerReady {
+		if srv.Spec.Tool.Name == "imagemoss.generate" && srv.isStoppedFresh(execCtx) {
+			return srv.markTaskFailed(execCtx, task, "APP_STOPPED", "application stopped"), ErrAppStopped
+		}
 		if e.Runtime != nil && lease.LeaseID != "" {
 			warmBody, _ := json.Marshal(map[string]any{"leaseId": lease.LeaseID})
 			st, resp, wErr := e.Runtime.Forward(execCtx, http.MethodPost, "warm", warmBody)
@@ -1716,9 +1726,20 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 			leaseMu.Lock()
 			lease = bound
 			leaseMu.Unlock()
+		} else if srv.Spec.Tool.Name == "imagemoss.generate" {
+			return srv.markTaskFailed(execCtx, task, "LEASE_BIND_FAILED", "worker binding failed"), bErr
 		}
 	}
 
+	if srv.Spec.Tool.Name == "imagemoss.generate" {
+		leaseMu.Lock()
+		cur := lease
+		leaseMu.Unlock()
+		if !hasLease || hd == nil || cur.PodUID == "" || cur.PodUID != hd.RuntimeIdentity.PodUID || cur.ContainerID == "" || cur.BootID == "" {
+			return srv.markTaskFailed(execCtx, task, "LEASE_BIND_FAILED", "missing worker binding"), errors.New("missing binding")
+		}
+		return e.runMoss(execCtx, srv, task, resolved, cur)
+	}
 	// Resolve input image if not pre-resolved.
 	if resolved == nil || resolved.LocalPath == "" {
 		if e.Projects == nil {

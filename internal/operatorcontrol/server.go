@@ -89,17 +89,17 @@ type TaskRecord struct {
 	IdempotencyKey   string         `json:"idempotencyKey,omitempty"`
 	ParamsDigest     string         `json:"paramsDigest,omitempty"`
 	Status           string         `json:"status"`
-	SourceArtifactID   string         `json:"sourceArtifactId,omitempty"`
-	OutputArtifactID   string         `json:"outputArtifactId,omitempty"`
-	ErrorCode          string         `json:"errorCode,omitempty"`
-	Scale              int            `json:"scale,omitempty"`
-	Creativity         int            `json:"creativity,omitempty"`
-	Params             map[string]any `json:"params,omitempty"`
-	Result             map[string]any `json:"result,omitempty"`
-	InputPreviewURL    string         `json:"inputPreviewUrl,omitempty"`
-	OutputPreviewURL   string         `json:"outputPreviewUrl,omitempty"`
-	CreatedAt          string         `json:"createdAt"`
-	UpdatedAt          string         `json:"updatedAt"`
+	SourceArtifactID string         `json:"sourceArtifactId,omitempty"`
+	OutputArtifactID string         `json:"outputArtifactId,omitempty"`
+	ErrorCode        string         `json:"errorCode,omitempty"`
+	Scale            int            `json:"scale,omitempty"`
+	Creativity       int            `json:"creativity,omitempty"`
+	Params           map[string]any `json:"params,omitempty"`
+	Result           map[string]any `json:"result,omitempty"`
+	InputPreviewURL  string         `json:"inputPreviewUrl,omitempty"`
+	OutputPreviewURL string         `json:"outputPreviewUrl,omitempty"`
+	CreatedAt        string         `json:"createdAt"`
+	UpdatedAt        string         `json:"updatedAt"`
 }
 
 type RuntimeForwarder interface {
@@ -674,6 +674,12 @@ func (s *Server) submitTask(ctx context.Context, source, userID, orgID, projectI
 }
 
 func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgID, projectID, idemKey, srcArt string, params map[string]any, asyncMode bool) (TaskRecord, bool, error) {
+	if s.Spec.Tool.Name == "imagemoss.generate" && s.SRExecutor != nil {
+		e := s.SRExecutor
+		if !e.Configured() || !e.Leases.Configured() || e.Projects == nil || e.Projects.ProjectURL == "" || e.Projects.ProjectToken == "" || e.Projects.ArtifactRoot == "" || s.Authorize == nil {
+			return TaskRecord{}, false, &ControlError{Status: 503, Code: "MOSS_NOT_CONFIGURED", Message: "MOSS execution unavailable"}
+		}
+	}
 	// Pre-admission project & organization ACL check (S10 hard gate: 0 ledger rows inserted on 403/404).
 	var resolved *ResolvedInput
 	if s.Authorize != nil {

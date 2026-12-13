@@ -119,31 +119,53 @@ class TestImageOperatorForwardingT312(unittest.TestCase):
         finally:
             CALLER.reset(token)
 
-    def test_image_create_moss_route_forwards_to_imagemoss_generate(self) -> None:
-        token = CALLER.set({"user_id": "u-moss", "organization_id": "org-moss"})
-        try:
-            with patch.dict(os.environ, {"IMAGEMOSS_OPERATOR_MCP_URL": self.mcp_url, "IMAGE_PROJECT_SERVICE_URL": ""}):
-                res = asyncio.run(
-                    image_create(
-                        project_id="prj-moss-1",
-                        idempotency_key="idem-moss-1",
-                        prompt="中文海报：苍穹",
-                        model="moss-image",
-                        negative_prompt="模糊",
-                    )
-                )
-                self.assertFalse(res.is_error)
-                sc = res.structured_content
-                self.assertTrue(sc["deprecated_alias"])
-                self.assertEqual(sc["canonical_tool"], "imagemoss.generate")
-                self.assertEqual(sc["task_id"], "op-imagemoss.generate-1")
-                self.assertEqual(_MockOperatorHandler.calls[0]["payload"]["params"]["name"], "imagemoss.generate")
-                self.assertEqual(
-                    _MockOperatorHandler.calls[0]["payload"]["params"]["arguments"]["negative_prompt"],
-                    "模糊",
-                )
-        finally:
-            CALLER.reset(token)
+    def test_moss_create_keeps_image_task_id(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        actor = {"user_id": "u-moss", "organization_id": "org-moss"}
+        task = SimpleNamespace(task_id="imgtask-1", status="queued", created_at="now")
+        with (patch.dict(os.environ, {"IMAGEMOSS_OPERATOR_MCP_URL": self.mcp_url}),
+              patch.object(queue_manager, "google_authorize", return_value=actor),
+              patch("src.server._submit_task", new=AsyncMock(return_value=task)) as submit):
+            result = asyncio.run(image_create(project_id="prj-moss-1", idempotency_key="idem",
+                                              prompt="中文海报", model="moss-image", negative_prompt="模糊"))
+            self.assertEqual(result.structured_content["task_id"], task.task_id)
+            params = submit.call_args.args[5]
+            self.assertEqual(params["channel_authority"], actor)
+            self.assertEqual(params["negative_prompt"], "模糊")
+            self.assertFalse(_MockOperatorHandler.calls)
+
+    def test_moss_worker_only_calls_operator(self):
+        import hashlib
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        actor = {"user_id": "u", "organization_id": "org"}
+        job = SimpleNamespace(task_id="imgtask-1", project_id="prj", params={
+            "prompt": "edit", "moss_mode": "edit", "source_artifact_id": "art-1",
+            "channel_authority": actor})
+        data = {"status": "succeeded", "request_id": job.task_id, "project_id": "prj",
+                "artifact_id": "art-out", "sha256": hashlib.sha256(b"img").hexdigest()}
+        response = MagicMock(is_error=False)
+        response.json.return_value = {"id": job.task_id, "result": {"structuredContent": data}}
+        with (patch.dict(os.environ, {"IMAGEMOSS_OPERATOR_MCP_URL": self.mcp_url}),
+              patch.object(queue_manager, "google_authorize", return_value=actor),
+              patch.object(queue_manager, "artifacts") as artifacts,
+              patch.object(queue_manager, "tasks") as store,
+              patch.object(queue_manager, "moss_gpu") as gpu,
+              patch.object(queue_manager, "scheduler") as scheduler,
+              patch("src.queue.httpx.post", return_value=response) as post):
+            artifacts.get.return_value.artifact_id = "art-out"
+            artifacts.content_path.return_value.read_bytes.return_value = b"img"
+            queue_manager._execute_moss(job)
+            args = post.call_args.kwargs["json"]["params"]["arguments"]
+            self.assertEqual(args["request_id"], job.task_id)
+            self.assertEqual(args["source_artifact_id"], "art-1")
+            self.assertNotIn("channel_authority", args)
+            self.assertEqual(store.update_status.call_args.kwargs["artifact_id"], "art-out")
+            self.assertFalse(gpu.mock_calls or scheduler.mock_calls)
+            data["request_id"] = "wrong"
+            with self.assertRaisesRegex(RuntimeError, "MOSS_RECEIPT_MISMATCH"):
+                queue_manager._execute_moss(job)
 
     def test_capabilities_aggregates_configured_operators(self) -> None:
         with patch.dict(
