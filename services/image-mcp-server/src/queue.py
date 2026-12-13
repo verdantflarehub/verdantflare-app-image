@@ -2054,7 +2054,16 @@ class TaskQueueManager:
         args = {k: job.params[k] for k in keys if job.params.get(k) is not None}
         args.update(project_id=job.project_id, request_id=job.task_id)
         self.tasks.update_status(job.task_id, "running", phase="generating")
-        response = httpx.post(url, timeout=1200, headers={
+        # Only the new operator handoff directory belongs to the non-root control process.
+        from .project_paths import project_path
+        handoff = self.artifacts.root_dir / ".moss-output"
+        if not handoff.exists():
+            handoff.mkdir(mode=0o700)
+            if hasattr(os, "getuid") and os.getuid() == 0:
+                os.chown(handoff, 65532, 65532, follow_symlinks=False)
+        if handoff.is_symlink() or not handoff.is_dir():
+            raise RuntimeError("MOSS_OUTPUT_DIRECTORY_INVALID")
+        response = httpx.post(url, timeout=1800, headers={
             "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
             "X-Project-Id": job.project_id, "X-Request-Id": job.task_id,
         }, json={"jsonrpc": "2.0", "id": job.task_id, "method": "tools/call",
@@ -2067,9 +2076,21 @@ class TaskQueueManager:
         if (rpc.get("id") != job.task_id or data.get("request_id") != job.task_id
                 or data.get("project_id") != job.project_id):
             raise RuntimeError("MOSS_RECEIPT_MISMATCH")
-        record = self.artifacts.get(data["artifact_id"], job.project_id)
-        if hashlib.sha256(self.artifacts.content_path(record).read_bytes()).hexdigest() != data.get("sha256"):
+        import re
+        artifact_id, filename = data["artifact_id"], data["filename"]
+        if not re.fullmatch(r"art-[0-9a-f]{16}", artifact_id) or not re.fullmatch(r"moss-[a-zA-Z0-9_-]+[.]png", filename):
             raise RuntimeError("MOSS_OUTPUT_MISMATCH")
+        folder = project_path(handoff, job.project_id).parent
+        path = folder / f"{artifact_id}-{filename}"
+        if path.is_symlink() or not path.resolve().is_relative_to(handoff.resolve()):
+            raise RuntimeError("MOSS_OUTPUT_MISMATCH")
+        image = path.read_bytes()
+        if hashlib.sha256(image).hexdigest() != data.get("sha256"):
+            raise RuntimeError("MOSS_OUTPUT_MISMATCH")
+        record = self.artifacts.create_from_bytes(
+            project_id=job.project_id, artifact_id=artifact_id, filename=filename,
+            data=image, metadata=data["metadata"],
+        )
         self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id, phase="completed")
 
     def _execute_moss(self, job: TaskJob) -> None:

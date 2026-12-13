@@ -169,7 +169,7 @@ func ImageSRSpec() OperatorSpec {
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
-		AppVersion:  "0.2.7",
+		AppVersion:  "0.2.8",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,

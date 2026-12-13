@@ -190,12 +190,13 @@ type ResolvedInput struct {
 // AppProjectClient enforces project/org ACL against app-project (:8443) and bridges
 // shared PVC (/data/projects/image) + Station Artifact v2 (:8094).
 type AppProjectClient struct {
-	ProjectURL    string
-	ProjectToken  string
-	ArtifactURL   string
-	ArtifactToken string
-	ArtifactRoot  string
-	HTTPClient    *http.Client
+	ArtifactSubdir string
+	ProjectURL     string
+	ProjectToken   string
+	ArtifactURL    string
+	ArtifactToken  string
+	ArtifactRoot   string
+	HTTPClient     *http.Client
 }
 
 func NewAppProjectClientFromEnv(getenv func(string) string) *AppProjectClient {
@@ -347,7 +348,7 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 
 	// 1. Try shared PVC local ArtifactStore (/data/projects/image/<projectID>/<artID>.json)
 	if c != nil && c.ArtifactRoot != "" {
-		metaPath := filepath.Join(c.ArtifactRoot, projectID, sourceArtifactID+".json")
+		metaPath := filepath.Join(c.ArtifactRoot, projectID, c.ArtifactSubdir, sourceArtifactID+".json")
 		if metaBytes, err := os.ReadFile(metaPath); err == nil {
 			var meta struct {
 				ArtifactID string `json:"artifact_id"`
@@ -356,7 +357,7 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 				SHA256     string `json:"sha256"`
 			}
 			if json.Unmarshal(metaBytes, &meta) == nil && meta.ProjectID == projectID && meta.Filename != "" {
-				contentPath := filepath.Join(c.ArtifactRoot, projectID, sourceArtifactID+"-"+filepath.Base(meta.Filename))
+				contentPath := filepath.Join(c.ArtifactRoot, projectID, c.ArtifactSubdir, sourceArtifactID+"-"+filepath.Base(meta.Filename))
 				if shaHex, _, w, h, fErr := inspectFileSHA256AndDims(contentPath); fErr == nil {
 					return &ResolvedInput{
 						ProjectID:  projectID,

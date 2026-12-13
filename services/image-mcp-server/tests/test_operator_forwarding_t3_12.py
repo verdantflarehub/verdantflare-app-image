@@ -137,6 +137,8 @@ class TestImageOperatorForwardingT312(unittest.TestCase):
 
     def test_moss_worker_only_calls_operator(self):
         import hashlib
+        import tempfile
+        from pathlib import Path
         from types import SimpleNamespace
         from unittest.mock import MagicMock
         actor = {"user_id": "u", "organization_id": "org"}
@@ -144,7 +146,7 @@ class TestImageOperatorForwardingT312(unittest.TestCase):
             "prompt": "edit", "moss_mode": "edit", "source_artifact_id": "art-1",
             "channel_authority": actor})
         data = {"status": "succeeded", "request_id": job.task_id, "project_id": "prj",
-                "artifact_id": "art-out", "sha256": hashlib.sha256(b"img").hexdigest()}
+                "artifact_id": "art-0123456789abcdef", "filename": "moss-test.png", "metadata": {}, "sha256": hashlib.sha256(b"img").hexdigest()}
         response = MagicMock(is_error=False)
         response.json.return_value = {"id": job.task_id, "result": {"structuredContent": data}}
         with (patch.dict(os.environ, {"IMAGEMOSS_OPERATOR_MCP_URL": self.mcp_url}),
@@ -154,14 +156,19 @@ class TestImageOperatorForwardingT312(unittest.TestCase):
               patch.object(queue_manager, "moss_gpu") as gpu,
               patch.object(queue_manager, "scheduler") as scheduler,
               patch("src.queue.httpx.post", return_value=response) as post):
-            artifacts.get.return_value.artifact_id = "art-out"
-            artifacts.content_path.return_value.read_bytes.return_value = b"img"
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            artifacts.root_dir = Path(tmp.name)
+            folder = artifacts.root_dir / ".moss-output" / job.project_id
+            folder.mkdir(parents=True)
+            (folder / "art-0123456789abcdef-moss-test.png").write_bytes(b"img")
+            artifacts.create_from_bytes.return_value.artifact_id = data["artifact_id"]
             queue_manager._execute_moss(job)
             args = post.call_args.kwargs["json"]["params"]["arguments"]
             self.assertEqual(args["request_id"], job.task_id)
             self.assertEqual(args["source_artifact_id"], "art-1")
             self.assertNotIn("channel_authority", args)
-            self.assertEqual(store.update_status.call_args.kwargs["artifact_id"], "art-out")
+            self.assertEqual(store.update_status.call_args.kwargs["artifact_id"], data["artifact_id"])
             self.assertFalse(gpu.mock_calls or scheduler.mock_calls)
             data["request_id"] = "wrong"
             with self.assertRaisesRegex(RuntimeError, "MOSS_RECEIPT_MISMATCH"):

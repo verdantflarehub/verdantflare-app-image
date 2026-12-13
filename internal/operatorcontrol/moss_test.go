@@ -31,6 +31,7 @@ func TestMossExecution(t *testing.T) {
 	for _, scenario := range []string{"create", "edit", "mismatch", "stopped", "busy", "bind-failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
+			os.Mkdir(filepath.Join(root, ".moss-output"), 0700)
 			token := filepath.Join(root, "token")
 			if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
 				t.Fatal(err)
@@ -123,7 +124,7 @@ func TestMossExecution(t *testing.T) {
 				if rec.Status != "succeeded" {
 					t.Fatalf("%+v", rec)
 				}
-				if _, err := os.Stat(filepath.Join(root, "project", rec.Result["artifact_id"].(string)+".json")); err != nil {
+				if _, err := os.Stat(filepath.Join(root, ".moss-output", "project", rec.Result["artifact_id"].(string)+".json")); err != nil {
 					t.Fatal(err)
 				}
 				next, replay, err := submit()

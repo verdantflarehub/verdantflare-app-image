@@ -20,6 +20,7 @@ func newImageMossServer() *operatorcontrol.Server {
 	leases.ConsumerKind = "moss-image"
 	leases.IsStopped = gate.IsStoppedFresh
 	projects := operatorcontrol.NewAppProjectClientFromEnv(os.Getenv)
+	projects.ArtifactSubdir = "artifacts"
 	exec := operatorcontrol.NewImageSRExecutorFromEnv(rt, leases, projects, gate)
 	exec.EngineBaseURL = os.Getenv("IMAGE_MOSS_BASE_URL")
 	srv.Projects = projects
