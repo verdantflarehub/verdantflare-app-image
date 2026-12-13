@@ -1629,13 +1629,10 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 					return
 				case <-t.C:
 					leaseMu.Lock()
-					cur := lease
-					leaseMu.Unlock()
-					if upd, hErr := e.Leases.Heartbeat(execCtx, cur); hErr == nil && upd.LeaseID != "" {
-						leaseMu.Lock()
+					if upd, hErr := e.Leases.Heartbeat(execCtx, lease); hErr == nil && upd.LeaseID != "" {
 						lease = upd
-						leaseMu.Unlock()
 					}
+					leaseMu.Unlock()
 				}
 			}
 		}()
@@ -1674,7 +1671,7 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 			relDet, relErr := e.Leases.ReleaseDetailedWithResult(execCtx, cur, settled, relMode, reclaimProof, "")
 			released := isLeaseTerminalReleased(relDet, relErr)
 			runtimeSettled := false
-			if cur.PodUID != "" || stoppedNow || !released || reclaimProof != nil {
+			if cur.PodUID != "" || stoppedNow || !released || reclaimProof != nil || srv.Spec.Tool.Name == "imagemoss.generate" {
 				runtimeSettled = e.reclaimRuntimeToZero(execCtx)
 			}
 			if !released {
@@ -1721,14 +1718,22 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 	// Bind :5056 lease to concrete PodUID / ContainerID / BootID / VisibleGPUUUIDs for 6-tuple guard enforcement.
 	if hasLease && e.Leases != nil && hd != nil && hd.RuntimeIdentity.PodUID != "" {
 		leaseMu.Lock()
-		cur := lease
-		leaseMu.Unlock()
-		if bound, bErr := e.Leases.BindTarget(execCtx, cur, hd.RuntimeIdentity); bErr == nil {
-			leaseMu.Lock()
+		// Serialize heartbeat and bind. A warm transition can also advance the scheduler revision.
+		bound, bErr := e.Leases.BindTarget(execCtx, lease, hd.RuntimeIdentity)
+		if _, code := ErrorCodeOf(bErr); bErr != nil && code == "LEASE_VERSION_CONFLICT" && srv.Spec.Tool.Name == "imagemoss.generate" {
+			fresh, readErr := e.Leases.GetDetailed(execCtx, lease.LeaseID)
+			if readErr == nil && fresh.Granted() && fresh.LeaseID == lease.LeaseID && fresh.FencingToken == lease.FencingToken && fresh.Version > lease.Version {
+				lease.Version = fresh.Version
+				bound, bErr = e.Leases.BindTarget(execCtx, lease, hd.RuntimeIdentity)
+			}
+		}
+		if bErr == nil {
 			lease = bound
-			leaseMu.Unlock()
-		} else if srv.Spec.Tool.Name == "imagemoss.generate" {
-			return srv.markTaskFailed(execCtx, task, "LEASE_BIND_FAILED", "worker binding failed"), bErr
+		}
+		leaseMu.Unlock()
+		if bErr != nil && srv.Spec.Tool.Name == "imagemoss.generate" {
+			_, code := ErrorCodeOf(bErr)
+			return srv.markTaskFailed(execCtx, task, firstNonEmpty(code, "LEASE_BIND_FAILED"), "worker binding failed"), bErr
 		}
 	}
 
