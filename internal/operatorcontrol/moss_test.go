@@ -222,13 +222,24 @@ func TestMossOutputGalleryThumbnailsDetailPreviewAndPayloadCap(t *testing.T) {
 		t.Fatalf("expected AuthorizeAndResolveInput to resolve .moss-output artifact %s, err=%v", artID, err)
 	}
 
-	// 4. Dashboard HTML exposes 3 independent pages (我的作品 / 创建与编辑 / 引擎监控) and Higgsfield creation/edit modes
+	// 4. Dashboard HTML exposes 3 independent pages (我的作品 / 创建与编辑 / 引擎监控) and 1K/2K + custom resolution selector
 	wHTML := httptest.NewRecorder()
 	srv.ServeHTTP(wHTML, httptest.NewRequest(http.MethodGet, "/", nil))
 	htmlStr := wHTML.Body.String()
-	for _, want := range []string{"gallery-card", "我的作品", "创建与编辑", "创建图像", "编辑图像", "引擎监控", "已出图", "IS_MOSS = APP_ID === 'image-moss'"} {
+	for _, want := range []string{"gallery-card", "我的作品", "创建与编辑", "创建图像", "编辑图像", "引擎监控", "已出图", "1K 标准", "2K 高清", "resPopover", "IS_MOSS = APP_ID === 'image-moss'"} {
 		if !strings.Contains(htmlStr, want) {
 			t.Fatalf("moss dashboard html missing %q", want)
 		}
+	}
+
+	// 5. resolveMossWidthHeight maps 1K/2K presets and explicit custom width/height
+	if w, h, ok := resolveMossWidthHeight(map[string]any{"aspect_ratio": "16:9", "resolution": "2k"}); !ok || w != 1792 || h != 1024 {
+		t.Fatalf("expected 16:9 2k -> 1792x1024, got %dx%d ok=%v", w, h, ok)
+	}
+	if w, h, ok := resolveMossWidthHeight(map[string]any{"aspect_ratio": "3:4", "resolution": "1k"}); !ok || w != 864 || h != 1152 {
+		t.Fatalf("expected 3:4 1k -> 864x1152, got %dx%d ok=%v", w, h, ok)
+	}
+	if w, h, ok := resolveMossWidthHeight(map[string]any{"width": 1536, "height": 1024, "aspect_ratio": "1:1", "resolution": "1k"}); !ok || w != 1536 || h != 1024 {
+		t.Fatalf("expected explicit width/height override 1536x1024, got %dx%d ok=%v", w, h, ok)
 	}
 }

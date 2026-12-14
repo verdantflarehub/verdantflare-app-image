@@ -20,7 +20,7 @@ concurrency:
 
 env:
   SERVICE: image-moss-control
-  VERSION: 0.2.11
+  VERSION: 0.2.12
 
 jobs:
   build:

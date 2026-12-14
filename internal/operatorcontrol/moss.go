@@ -15,9 +15,59 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 var mossDigest = regexp.MustCompile("^[a-f0-9]{64}$")
+
+var mossAspectSizes1K = map[string][2]int{
+	"1:1":  {1024, 1024},
+	"16:9": {1344, 768},
+	"9:16": {768, 1344},
+	"4:3":  {1152, 864},
+	"3:4":  {864, 1152},
+	"3:2":  {1248, 832},
+	"2:3":  {832, 1248},
+}
+
+var mossAspectSizes2K = map[string][2]int{
+	"1:1":  {1408, 1408},
+	"16:9": {1792, 1024},
+	"9:16": {1024, 1792},
+	"4:3":  {1600, 1200},
+	"3:4":  {1200, 1600},
+	"3:2":  {1536, 1024},
+	"2:3":  {1024, 1536},
+}
+
+func resolveMossWidthHeight(params map[string]any) (int, int, bool) {
+	if params == nil {
+		return 0, 0, false
+	}
+	w := intParam(params, "width", 0)
+	h := intParam(params, "height", 0)
+	if w > 0 && h > 0 {
+		return w, h, true
+	}
+	ar, _ := params["aspect_ratio"].(string)
+	ar = strings.TrimSpace(ar)
+	res, _ := params["resolution"].(string)
+	res = strings.ToLower(strings.TrimSpace(res))
+	if ar == "" && res == "" {
+		return 0, 0, false
+	}
+	if ar == "" {
+		ar = "1:1"
+	}
+	table := mossAspectSizes1K
+	if res == "2k" {
+		table = mossAspectSizes2K
+	}
+	if pair, ok := table[ar]; ok {
+		return pair[0], pair[1], true
+	}
+	return 0, 0, false
+}
 
 func (e *ImageSRExecutor) runMoss(ctx context.Context, s *Server, t TaskRecord, input *ResolvedInput, lease SchedulerLeaseDetail) (TaskRecord, error) {
 	fail := func(code string) (TaskRecord, error) { return s.markTaskFailed(ctx, t, code, code), errors.New(code) }
@@ -28,6 +78,12 @@ func (e *ImageSRExecutor) runMoss(ctx context.Context, s *Server, t TaskRecord, 
 	for _, key := range []string{"prompt", "negative_prompt", "width", "height", "steps", "cfg_scale", "sampler", "scheduler", "shift", "skip_single_layers", "seed", "layout"} {
 		if v, ok := t.Params[key]; ok {
 			payload[key] = v
+		}
+	}
+	if intParam(payload, "width", 0) <= 0 || intParam(payload, "height", 0) <= 0 {
+		if rw, rh, ok := resolveMossWidthHeight(t.Params); ok {
+			payload["width"] = rw
+			payload["height"] = rh
 		}
 	}
 	edit := t.Params["moss_mode"] == "edit"
@@ -80,7 +136,7 @@ func (e *ImageSRExecutor) runMoss(ctx context.Context, s *Server, t TaskRecord, 
 	if edit {
 		payload["edit"] = true
 		payload["edit_lora_strength"] = 1.0
-		payload["reference_max_edge"] = max(intParam(t.Params, "width", 1024), intParam(t.Params, "height", 1024))
+		payload["reference_max_edge"] = max(intParam(payload, "width", 1024), intParam(payload, "height", 1024))
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {

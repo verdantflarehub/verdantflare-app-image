@@ -658,7 +658,25 @@
       gap: 4px;
     }
     .param-pill:hover, .param-pill.open { border-color: var(--accent); color: var(--accent); }
-    .ratio-popover { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; padding-top: 6px; border-top: 1px solid var(--line); }
+    .ratio-popover { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; padding-top: 6px; border-top: 1px solid var(--line); }
+    .res-popover { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 11.5px; }
+    .res-tier-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .res-tier-btn {
+      padding: 6px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: var(--panel-2);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1px;
+      text-align: left;
+    }
+    .res-tier-btn strong { font-size: 12px; }
+    .res-tier-btn span { font-size: 11px; color: var(--muted); }
+    .res-tier-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .res-tier-btn.active span { color: var(--accent); }
     .ratio-mini { height: 27px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel-2); font-size: 11.5px; font-weight: 600; cursor: pointer; }
     .ratio-mini.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
     .adv-popover { display: flex; flex-direction: column; gap: 7px; padding-top: 7px; border-top: 1px solid var(--line); font-size: 11.5px; }
@@ -989,25 +1007,46 @@
             <!-- Compact Capsule Parameter Bar -->
             <div class="param-card">
               <div class="param-pills-row">
-                <button type="button" class="param-pill" id="pillRatio" data-act="toggle-ratio-pop">▭ <span id="ratioText">16:9</span></button>
-                <button type="button" class="param-pill num" id="pillRes" data-act="toggle-ratio-pop">◈ <span id="resText">1344×768</span></button>
-                <button type="button" class="param-pill num" id="pillSteps" data-act="toggle-adv-pop">⚡ <span id="stepsText">28步</span></button>
-                <button type="button" class="param-pill" id="pillAdv" data-act="toggle-adv-pop">⚙ 更多</button>
+                <button type="button" class="param-pill" id="pillRatio" data-act="toggle-param-pop" data-val="ratio">▭ <span id="ratioText">16:9</span></button>
+                <button type="button" class="param-pill num" id="pillRes" data-act="toggle-param-pop" data-val="res">◈ <span id="resText">1K · 1344×768</span></button>
+                <button type="button" class="param-pill num" id="pillSteps" data-act="toggle-param-pop" data-val="adv">⚡ <span id="stepsText">28步</span></button>
+                <button type="button" class="param-pill" id="pillAdv" data-act="toggle-param-pop" data-val="adv">⚙ 更多</button>
               </div>
 
               <div class="ratio-popover" id="ratioPopover" hidden>
-                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="1:1" data-size="1024x1024">1:1</button>
-                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="2:3" data-size="1024x1536">2:3</button>
-                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="3:2" data-size="1536x1024">3:2</button>
-                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="9:16" data-size="768x1344">9:16</button>
-                <button type="button" class="ratio-mini active" data-act="pick-ratio" data-ratio="16:9" data-size="1344x768">16:9</button>
+                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="1:1">1:1</button>
+                <button type="button" class="ratio-mini active" data-act="pick-ratio" data-ratio="16:9">16:9</button>
+                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="9:16">9:16</button>
+                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="4:3">4:3</button>
+                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="3:4">3:4</button>
+                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="3:2">3:2</button>
+                <button type="button" class="ratio-mini" data-act="pick-ratio" data-ratio="2:3">2:3</button>
+              </div>
+
+              <div class="res-popover" id="resPopover" hidden>
+                <div class="res-tier-grid">
+                  <button type="button" class="res-tier-btn active" id="btnTier1K" data-act="pick-res-tier" data-val="1k">
+                    <strong>1K 标准</strong>
+                    <span class="num" id="tier1KDim">1344 × 768</span>
+                  </button>
+                  <button type="button" class="res-tier-btn" id="btnTier2K" data-act="pick-res-tier" data-val="2k">
+                    <strong>2K 高清</strong>
+                    <span class="num" id="tier2KDim">1792 × 1024</span>
+                  </button>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px">
+                  <span style="color:var(--muted);white-space:nowrap">自定义</span>
+                  <input id="customWInput" class="mini-input num" type="number" min="512" max="2048" step="16" value="1344" aria-label="自定义宽度">
+                  <span style="color:var(--muted)">×</span>
+                  <input id="customHInput" class="mini-input num" type="number" min="512" max="2048" step="16" value="768" aria-label="自定义高度">
+                </div>
               </div>
 
               <div class="adv-popover" id="advPopover" hidden>
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
                   <div>
-                    <div style="color:var(--muted);margin-bottom:3px">采样步数</div>
-                    <input id="stepsInput" class="mini-input num" type="number" min="8" max="60" value="28">
+                    <div style="color:var(--muted);margin-bottom:3px">采样步数 (1–50)</div>
+                    <input id="stepsInput" class="mini-input num" type="number" min="1" max="50" value="28">
                   </div>
                   <div>
                     <div style="color:var(--muted);margin-bottom:3px">随机种子 (Seed)</div>
@@ -1177,6 +1216,28 @@
     const IS_MOSS = APP_ID === 'image-moss';
     const IS_FACE = APP_ID === 'image-face-fusion';
 
+    const MOSS_SIZES = {
+      '1k': {
+        '1:1': [1024, 1024],
+        '16:9': [1344, 768],
+        '9:16': [768, 1344],
+        '4:3': [1152, 864],
+        '3:4': [864, 1152],
+        '3:2': [1248, 832],
+        '2:3': [832, 1248]
+      },
+      '2k': {
+        '1:1': [1408, 1408],
+        '16:9': [1792, 1024],
+        '9:16': [1024, 1792],
+        '4:3': [1600, 1200],
+        '3:4': [1200, 1600],
+        '3:2': [1536, 1024],
+        '2:3': [1024, 1536]
+      }
+    };
+    const MOSS_MAX_PIXELS = 2097152;
+
     let currentPage = 'works';        // 'works' | 'studio' | 'engine'
     let worksLayout = 'grid';         // 'grid' | 'stream'
     let statusFilter = 'all';
@@ -1184,6 +1245,7 @@
     let editSubMode = 'edit';         // 'edit' | 'reference'
     let studioRefs = [];              // [{ artifactId, url, projectId }]
     let selectedRatio = '16:9';
+    let selectedResTier = '1k';       // '1k' | '2k' | 'custom'
     let selectedSize = '1344x768';
 
     let allTasks = [], allEvents = [], eventPage = 1;
@@ -1270,6 +1332,7 @@
       if (IS_MOSS) {
         document.getElementById('railEngineTag').innerHTML = '<strong>MOSS INT8-ConvRot</strong>';
         document.getElementById('stageHeading').textContent = '输出结果';
+        syncDimensionControls();
         renderMossRail();
       } else if (IS_FACE) {
         document.getElementById('transformSrcLabel').textContent = '目标底图素材编号';
@@ -1714,24 +1777,78 @@
       }
     }
 
+    function syncDimensionControls() {
+      const p1 = (MOSS_SIZES['1k'] && MOSS_SIZES['1k'][selectedRatio]) || [1024, 1024];
+      const p2 = (MOSS_SIZES['2k'] && MOSS_SIZES['2k'][selectedRatio]) || [1408, 1408];
+      document.getElementById('tier1KDim').textContent = `${p1[0]} × ${p1[1]}`;
+      document.getElementById('tier2KDim').textContent = `${p2[0]} × ${p2[1]}`;
+      document.getElementById('btnTier1K').classList.toggle('active', selectedResTier === '1k');
+      document.getElementById('btnTier2K').classList.toggle('active', selectedResTier === '2k');
+      document.querySelectorAll('#ratioPopover .ratio-mini').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-ratio') === selectedRatio);
+      });
+      document.getElementById('ratioText').textContent = selectedRatio;
+
+      const [wStr, hStr] = String(selectedSize || '1344x768').split('x');
+      const w = parseInt(wStr, 10) || p1[0];
+      const h = parseInt(hStr, 10) || p1[1];
+      document.getElementById('customWInput').value = String(w);
+      document.getElementById('customHInput').value = String(h);
+      const tierLabel = selectedResTier === '2k' ? '2K · ' : (selectedResTier === '1k' ? '1K · ' : '');
+      document.getElementById('resText').textContent = `${tierLabel}${w}×${h}`;
+    }
+
+    function applyCustomDimensions() {
+      let w = Math.round((parseInt(document.getElementById('customWInput').value, 10) || 1024) / 16) * 16;
+      let h = Math.round((parseInt(document.getElementById('customHInput').value, 10) || 1024) / 16) * 16;
+      w = Math.max(512, Math.min(2048, w));
+      h = Math.max(512, Math.min(2048, h));
+      if (w * h > MOSS_MAX_PIXELS) {
+        const scale = Math.sqrt(MOSS_MAX_PIXELS / (w * h));
+        w = Math.max(512, Math.floor((w * scale) / 16) * 16);
+        h = Math.max(512, Math.floor((h * scale) / 16) * 16);
+      }
+      selectedSize = `${w}x${h}`;
+      const matched = inferRatioPreset(w, h);
+      selectedRatio = matched.ratio;
+      selectedResTier = matched.tier;
+      syncDimensionControls();
+    }
+
+    function toggleParamDrawer(which) {
+      const rp = document.getElementById('ratioPopover');
+      const sp = document.getElementById('resPopover');
+      const ap = document.getElementById('advPopover');
+      const nextRatio = which === 'ratio' ? rp.hidden : false;
+      const nextRes = which === 'res' ? sp.hidden : false;
+      const nextAdv = which === 'adv' ? ap.hidden : false;
+      rp.hidden = !nextRatio;
+      sp.hidden = !nextRes;
+      ap.hidden = !nextAdv;
+      document.getElementById('pillRatio').classList.toggle('open', nextRatio);
+      document.getElementById('pillRes').classList.toggle('open', nextRes);
+      document.getElementById('pillAdv').classList.toggle('open', nextAdv);
+    }
+
     function inferRatioPreset(w, h) {
       if (!w || !h) return null;
-      const key = `${w}x${h}`;
-      const known = {
-        '1024x1024': '1:1',
-        '768x768': '1:1',
-        '1024x1536': '2:3',
-        '1536x1024': '3:2',
-        '768x1344': '9:16',
-        '1344x768': '16:9'
-      };
-      if (known[key]) return { ratio: known[key], size: `${w}x${h}` };
+      for (const tier of ['1k', '2k']) {
+        const table = MOSS_SIZES[tier];
+        for (const ratio of Object.keys(table)) {
+          if (table[ratio][0] === w && table[ratio][1] === h) {
+            return { ratio, tier, size: `${w}x${h}` };
+          }
+        }
+      }
       const r = w / h;
-      if (Math.abs(r - 16 / 9) < 0.12) return { ratio: '16:9', size: '1344x768' };
-      if (Math.abs(r - 9 / 16) < 0.12) return { ratio: '9:16', size: '768x1344' };
-      if (Math.abs(r - 3 / 2) < 0.12) return { ratio: '3:2', size: '1536x1024' };
-      if (Math.abs(r - 2 / 3) < 0.12) return { ratio: '2:3', size: '1024x1536' };
-      return { ratio: '1:1', size: '1024x1024' };
+      let ratio = '1:1';
+      if (Math.abs(r - 16 / 9) < 0.10) ratio = '16:9';
+      else if (Math.abs(r - 9 / 16) < 0.10) ratio = '9:16';
+      else if (Math.abs(r - 4 / 3) < 0.08) ratio = '4:3';
+      else if (Math.abs(r - 3 / 4) < 0.08) ratio = '3:4';
+      else if (Math.abs(r - 3 / 2) < 0.10) ratio = '3:2';
+      else if (Math.abs(r - 2 / 3) < 0.10) ratio = '2:3';
+      return { ratio, tier: 'custom', size: `${w}x${h}` };
     }
 
     // Higgsfield-style auto-hydration: loading/selecting any task syncs its input base image(s), mode, prompt & params into the Left Rail
@@ -1788,12 +1905,9 @@
         const preset = inferRatioPreset(w, h);
         if (preset) {
           selectedRatio = preset.ratio;
+          selectedResTier = preset.tier;
           selectedSize = preset.size;
-          document.getElementById('ratioText').textContent = selectedRatio;
-          document.getElementById('resText').textContent = (w && h) ? `${w}×${h}` : selectedSize.replace('x', '×');
-          document.querySelectorAll('#ratioPopover .ratio-mini').forEach(b => {
-            b.classList.toggle('active', b.getAttribute('data-ratio') === selectedRatio);
-          });
+          syncDimensionControls();
         }
         renderMossRail();
       } else {
@@ -1884,8 +1998,19 @@
         const [wStr, hStr] = String(selectedSize || '1344x768').split('x');
         const width = parseInt(wStr, 10) || 1344;
         const height = parseInt(hStr, 10) || 768;
-        const steps = parseInt(document.getElementById('stepsInput').value, 10) || 28;
-        const params = { prompt, width, height, steps, project_id: proj };
+        const stepsRaw = parseInt(document.getElementById('stepsInput').value, 10) || 28;
+        const steps = Math.max(1, Math.min(50, stepsRaw));
+        const params = {
+          prompt,
+          width,
+          height,
+          steps,
+          aspect_ratio: selectedRatio,
+          project_id: proj
+        };
+        if (selectedResTier === '1k' || selectedResTier === '2k') {
+          params.resolution = selectedResTier;
+        }
         const neg = (document.getElementById('negInput').value || '').trim();
         if (neg) params.negative_prompt = neg;
         const seedVal = (document.getElementById('seedInput').value || '').trim();
@@ -2199,22 +2324,23 @@
           updatePromptCharCount();
           break;
         }
-        case 'toggle-ratio-pop': {
-          const p = document.getElementById('ratioPopover');
-          p.hidden = !p.hidden;
+        case 'toggle-param-pop':
+          toggleParamDrawer(val);
           break;
-        }
-        case 'toggle-adv-pop': {
-          const p = document.getElementById('advPopover');
-          p.hidden = !p.hidden;
-          break;
-        }
         case 'pick-ratio': {
           selectedRatio = el.getAttribute('data-ratio') || '16:9';
-          selectedSize = el.getAttribute('data-size') || '1344x768';
-          document.getElementById('ratioText').textContent = selectedRatio;
-          document.getElementById('resText').textContent = selectedSize.replace('x', '×');
-          document.querySelectorAll('#ratioPopover .ratio-mini').forEach(b => b.classList.toggle('active', b === el));
+          const tierKey = selectedResTier === '2k' ? '2k' : '1k';
+          selectedResTier = tierKey;
+          const pair = (MOSS_SIZES[tierKey] && MOSS_SIZES[tierKey][selectedRatio]) || [1344, 768];
+          selectedSize = `${pair[0]}x${pair[1]}`;
+          syncDimensionControls();
+          break;
+        }
+        case 'pick-res-tier': {
+          selectedResTier = val === '2k' ? '2k' : '1k';
+          const pair = (MOSS_SIZES[selectedResTier] && MOSS_SIZES[selectedResTier][selectedRatio]) || [1344, 768];
+          selectedSize = `${pair[0]}x${pair[1]}`;
+          syncDimensionControls();
           break;
         }
         case 'submit-new':
@@ -2269,8 +2395,11 @@
     document.getElementById('srcFilter').addEventListener('change', renderWorksItems);
     document.getElementById('mossPromptInput').addEventListener('input', updatePromptCharCount);
     document.getElementById('stepsInput').addEventListener('input', e => {
-      document.getElementById('stepsText').textContent = `${e.target.value || 28}步`;
+      const v = Math.max(1, Math.min(50, parseInt(e.target.value, 10) || 28));
+      document.getElementById('stepsText').textContent = `${v}步`;
     });
+    document.getElementById('customWInput').addEventListener('change', applyCustomDimensions);
+    document.getElementById('customHInput').addEventListener('change', applyCustomDimensions);
     document.getElementById('compareSlider').addEventListener('input', e => updateSplitPosition(e.target.value));
     document.getElementById('logContainer').addEventListener('change', loadLogs);
 
