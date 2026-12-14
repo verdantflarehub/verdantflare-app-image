@@ -140,3 +140,86 @@ func TestMossExecution(t *testing.T) {
 		})
 	}
 }
+
+func TestMossOutputGalleryThumbnailsDetailPreviewAndPayloadCap(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, ".moss-output", "proj-gallery")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var pic bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1024, 1024))
+	if err := png.Encode(&pic, img); err != nil {
+		t.Fatal(err)
+	}
+	artID := "art-f0515dc76334a84c"
+	fname := "moss-image-moss-20261213073758-0015.png"
+	if err := os.WriteFile(filepath.Join(projDir, artID+"-"+fname), pic.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, artID+".json"), []byte(`{"artifact_id":"`+artID+`","project_id":"proj-gallery","filename":"`+fname+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(ImageMossSpec())
+	srv.Projects = &AppProjectClient{ArtifactRoot: root, ArtifactSubdir: "artifacts"}
+	srv.tasks = append(srv.tasks, TaskRecord{
+		TaskID:         "image-moss-20261213073758-0015",
+		AppID:          "image-moss",
+		Source:         "mcp",
+		UserID:         "u1",
+		OrganizationID: "org-1",
+		ProjectID:      "proj-gallery",
+		Status:         "succeeded",
+		Params:         map[string]any{"prompt": "山海寻踪东方奇幻电影海报", "width": 1024, "height": 1024},
+		Result:         map[string]any{"artifact_id": artID, "output_artifact_id": artID, "width": 1024, "height": 1024},
+		CreatedAt:      "2026-12-13T07:37:58Z",
+		UpdatedAt:      "2026-12-13T07:38:20Z",
+	})
+
+	// 1. GET /api/v1/tasks populates compact JPEG thumbnail from .moss-output even without local_output_path
+	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+	reqList.Header.Set("X-User-Id", "u1")
+	reqList.Header.Set("X-Organization-Id", "org-1")
+	wList := httptest.NewRecorder()
+	srv.ServeHTTP(wList, reqList)
+	if wList.Code != http.StatusOK {
+		t.Fatalf("list tasks failed: %d %s", wList.Code, wList.Body.String())
+	}
+	var listResp struct {
+		Items []TaskRecord `json:"items"`
+	}
+	if err := json.Unmarshal(wList.Body.Bytes(), &listResp); err != nil || len(listResp.Items) != 1 {
+		t.Fatalf("decode list failed: %v items=%d", err, len(listResp.Items))
+	}
+	if !strings.HasPrefix(listResp.Items[0].OutputPreviewURL, "data:image/jpeg;base64,") {
+		t.Fatalf("expected compact JPEG thumbnail in list response, got %q", listResp.Items[0].OutputPreviewURL)
+	}
+
+	// 2. GET /api/v1/tasks/:taskId populates full preview from .moss-output
+	reqDetail := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/image-moss-20261213073758-0015", nil)
+	reqDetail.Header.Set("X-User-Id", "u1")
+	reqDetail.Header.Set("X-Organization-Id", "org-1")
+	wDetail := httptest.NewRecorder()
+	srv.ServeHTTP(wDetail, reqDetail)
+	if wDetail.Code != http.StatusOK {
+		t.Fatalf("get task detail failed: %d %s", wDetail.Code, wDetail.Body.String())
+	}
+	var detailRec TaskRecord
+	if err := json.Unmarshal(wDetail.Body.Bytes(), &detailRec); err != nil {
+		t.Fatalf("decode detail failed: %v", err)
+	}
+	if !strings.HasPrefix(detailRec.OutputPreviewURL, "data:image/") {
+		t.Fatalf("expected non-empty outputPreviewUrl in detail response, got %q", detailRec.OutputPreviewURL)
+	}
+
+	// 3. Dashboard HTML exposes gallery-card and MOSS showcase mode
+	wHTML := httptest.NewRecorder()
+	srv.ServeHTTP(wHTML, httptest.NewRequest(http.MethodGet, "/", nil))
+	htmlStr := wHTML.Body.String()
+	for _, want := range []string{"gallery-card", "生成成片与参数详情", "已出图", "IS_MOSS = APP_ID === 'image-moss'"} {
+		if !strings.Contains(htmlStr, want) {
+			t.Fatalf("moss dashboard html missing %q", want)
+		}
+	}
+}

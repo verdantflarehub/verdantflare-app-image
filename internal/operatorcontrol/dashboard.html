@@ -1,38 +1,108 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{TITLE}}</title>
+  <script>
+    (function () {
+      try {
+        var sdk = window.$wujie && window.$wujie.props && (window.$wujie.props.appSDK || window.$wujie.props.sdk);
+        var th = sdk && sdk.theme && typeof sdk.theme.get === 'function' ? sdk.theme.get() : '';
+        if (!th) th = new URLSearchParams(location.search).get('theme') || 'light';
+        document.documentElement.dataset.theme = th === 'dark' ? 'dark' : 'light';
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
-      --bg: #eef2ef; --panel: #ffffff; --subtle: #f4f7f4; --line: rgba(21,35,30,0.12);
-      --ink: #18241f; --muted: #647069; --accent: #087e60; --danger: #c95743;
+      --bg: #eef2ef; --panel: #ffffff; --panel-hover: #f7faf8; --subtle: #f4f7f4;
+      --line: rgba(21,35,30,0.12); --line-strong: rgba(21,35,30,0.22);
+      --ink: #18241f; --muted: #647069; --muted-2: #88948d;
+      --accent: #087e60; --accent-soft: rgba(8,126,96,0.11);
+      --danger: #c95743; --danger-soft: rgba(201,87,67,0.11);
+      --amber: #b58032; --amber-soft: rgba(181,128,50,0.13);
+      --thumb-bg: linear-gradient(135deg, #e3e9e4 0%, #d5ded8 100%);
+      --stage-bg: #121714;
+      --shadow-card: 0 1px 3px rgba(21,35,30,0.05), 0 8px 20px -10px rgba(21,35,30,0.08);
+      --shadow-hover: 0 4px 14px -2px rgba(21,35,30,0.10), 0 14px 28px -12px rgba(8,126,96,0.16);
+      --shimmer: linear-gradient(105deg, rgba(21,35,30,0.04) 20%, rgba(8,126,96,0.13) 48%, rgba(21,35,30,0.04) 76%);
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #111310; --panel: #1a1d19; --panel-hover: #212520; --subtle: #20241f;
+      --line: rgba(236,241,234,0.10); --line-strong: rgba(236,241,234,0.20);
+      --ink: #f1f3ee; --muted: #9aa099; --muted-2: #6d746c;
+      --accent: #75c7ab; --accent-soft: rgba(117,199,171,0.15);
+      --danger: #ff8068; --danger-soft: rgba(255,128,104,0.15);
+      --amber: #e6b268; --amber-soft: rgba(230,178,104,0.16);
+      --thumb-bg: linear-gradient(135deg, #19211b 0%, #101512 100%);
+      --stage-bg: #0c0f0d;
+      --shadow-card: 0 4px 12px rgba(0,0,0,0.28);
+      --shadow-hover: 0 8px 22px rgba(0,0,0,0.44);
+      --shimmer: linear-gradient(105deg, rgba(236,241,234,0.04) 20%, rgba(117,199,171,0.15) 48%, rgba(236,241,234,0.04) 76%);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { background: var(--bg); color: var(--ink); font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; padding: 20px; }
-    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-    .title { font-size: 18px; font-weight: 700; }
+    [hidden] { display: none !important; }
+    body {
+      background: var(--bg); color: var(--ink);
+      font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      padding: 20px 22px 28px; -webkit-font-smoothing: antialiased;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; gap: 12px; flex-wrap: wrap; }
+    .title { font-size: 18px; font-weight: 700; letter-spacing: -0.01em; }
     .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
     .tabs { display: inline-flex; gap: 4px; padding: 3px; background: var(--subtle); border: 1px solid var(--line); border-radius: 9px; }
-    .tab { border: 0; background: none; padding: 6px 14px; border-radius: 7px; font-weight: 600; cursor: pointer; }
+    .tab { border: 0; background: none; padding: 6px 14px; border-radius: 7px; font-weight: 600; cursor: pointer; color: var(--muted); transition: all 0.15s ease; }
     .tab.active { background: var(--accent); color: #fff; }
-    .banner { padding: 10px 14px; border-radius: 10px; background: rgba(181,118,36,0.14); border: 1px solid rgba(181,118,36,0.42); margin-bottom: 14px; display: none; }
-    .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
-    .input, .select, .btn { height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font: inherit; }
-    .btn { cursor: pointer; }
-    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    html[data-theme="dark"] .tab.active { color: #0d1410; }
+    .banner { padding: 10px 14px; border-radius: 10px; background: var(--amber-soft); border: 1px solid rgba(181,128,50,0.42); margin-bottom: 14px; display: none; }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+    .toolbar-spacer { flex: 1; min-width: 8px; }
+    .summary-stat { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .input, .select, .btn, .textarea {
+      height: 32px; padding: 0 11px; border-radius: 8px; border: 1px solid var(--line);
+      background: var(--panel); transition: border-color 0.15s ease;
+    }
+    .textarea { height: auto; min-height: 68px; padding: 8px 11px; resize: vertical; width: 100%; }
+    .input:focus, .select:focus, .textarea:focus { outline: none; border-color: var(--accent); }
+    .btn { cursor: pointer; font-weight: 500; display: inline-flex; align-items: center; gap: 5px; }
+    .btn:hover { background: var(--panel-hover); border-color: var(--line-strong); }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+    html[data-theme="dark"] .btn.primary { color: #0d1410; }
+    .chip-group { display: inline-flex; gap: 4px; padding: 2px; background: var(--subtle); border: 1px solid var(--line); border-radius: 8px; }
+    .chip { border: 0; background: none; height: 26px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; font-variant-numeric: tabular-nums; }
+    .chip.active { background: var(--panel); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
     .icon-btn { width: 30px; height: 30px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; display: inline-grid; place-items: center; }
     .icon-btn.danger { color: var(--danger); }
     .strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 14px; }
-    .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
-    .card.selectable { cursor: pointer; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
-    .card.selectable.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(8,126,96,0.18); }
+    .card, .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; box-shadow: var(--shadow-card); }
     .stack { display: flex; flex-direction: column; gap: 14px; }
     .panel-head { display: flex; justify-content: space-between; align-items: center; font-weight: 600; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
-    .compare-stage { margin-bottom: 14px; }
-    .split-wrap { position: relative; width: 100%; max-width: 760px; margin: 10px auto 0; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); background: #101613; user-select: none; }
-    .split-wrap img { display: block; width: 100%; max-height: 440px; object-fit: contain; background: #101613; }
+    .compare-stage { margin-bottom: 16px; }
+
+    /* Moss Artwork Showcase Stage */
+    .moss-showcase { display: grid; grid-template-columns: minmax(280px, 1.15fr) minmax(260px, 1fr); gap: 18px; align-items: start; }
+    @media (max-width: 860px) { .moss-showcase { grid-template-columns: 1fr; } }
+    .moss-frame {
+      position: relative; border-radius: 10px; overflow: hidden; border: 1px solid var(--line);
+      background: var(--stage-bg); min-height: 260px; max-height: 430px; display: grid; place-items: center;
+    }
+    .moss-frame img { display: block; width: 100%; max-height: 428px; object-fit: contain; cursor: zoom-in; }
+    .moss-details { display: flex; flex-direction: column; gap: 11px; }
+    .prompt-box {
+      background: var(--subtle); border: 1px solid var(--line); border-radius: 9px;
+      padding: 10px 12px; font-size: 13px; line-height: 1.6; max-height: 150px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    }
+    .kv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; font-size: 12px; }
+    .kv-item { background: var(--subtle); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+    .kv-label { color: var(--muted); font-size: 11px; display: block; }
+    .kv-val { font-weight: 600; font-variant-numeric: tabular-nums; word-break: break-all; }
+
+    /* Before/After Split Stage (ImageSR / FaceFusion) */
+    .split-wrap { position: relative; width: 100%; max-width: 760px; margin: 10px auto 0; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); background: var(--stage-bg); user-select: none; }
+    .split-wrap img { display: block; width: 100%; max-height: 440px; object-fit: contain; background: var(--stage-bg); }
     .split-overlay { position: absolute; inset: 0; pointer-events: none; clip-path: inset(0 50% 0 0); }
     .split-divider { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #ffffff; box-shadow: 0 0 8px rgba(0,0,0,0.55); pointer-events: none; transform: translateX(-1px); }
     .split-badge { position: absolute; top: 10px; padding: 3px 8px; border-radius: 6px; background: rgba(15,20,17,0.75); color: #fff; font-size: 11.5px; pointer-events: none; }
@@ -40,13 +110,67 @@
     .split-badge.right { right: 10px; }
     .split-controls { display: flex; align-items: center; gap: 10px; max-width: 760px; margin: 10px auto 0; }
     .split-range { flex: 1; accent-color: var(--accent); cursor: ew-resize; }
+
+    /* Gallery Image Task Cards (Aligned with Image MCP) */
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(248px, 1fr)); gap: 14px; }
+    .gallery-card {
+      background: var(--panel); border: 1px solid var(--line); border-radius: 13px; overflow: hidden;
+      cursor: pointer; display: flex; flex-direction: column; box-shadow: var(--shadow-card);
+      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .gallery-card:hover { transform: translateY(-2px); border-color: rgba(8,126,96,0.38); box-shadow: var(--shadow-hover); }
+    .gallery-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-hover); }
+    .card-thumb {
+      position: relative; width: 100%; aspect-ratio: 4 / 3; background: var(--thumb-bg);
+      overflow: hidden; display: grid; place-items: center; border-bottom: 1px solid var(--line);
+    }
+    .card-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.25s ease; }
+    .gallery-card:hover .card-thumb img { transform: scale(1.025); }
+    .card-thumb.loading::after {
+      content: ""; position: absolute; inset: 0; background: var(--shimmer); background-size: 220% 100%;
+      animation: vfShimmer 1.5s infinite linear;
+    }
+    @keyframes vfShimmer { 0% { background-position: 100% 0; } 100% { background-position: -120% 0; } }
+    .thumb-placeholder {
+      padding: 14px; text-align: center; color: var(--muted); font-size: 12px;
+      display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: 90%;
+    }
+    .thumb-placeholder.failed { color: var(--danger); }
+    .thumb-icon {
+      width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center;
+      background: var(--panel); border: 1px solid var(--line); font-size: 15px; font-weight: 700;
+    }
+    .thumb-placeholder.failed .thumb-icon { background: var(--danger-soft); border-color: rgba(201,87,67,0.26); }
+    .pill-overlay {
+      position: absolute; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); pointer-events: none;
+    }
+    .pill-status { top: 9px; left: 9px; background: rgba(18,24,20,0.72); color: #fff; }
+    .pill-status.ok { background: rgba(8,126,96,0.88); color: #fff; }
+    .pill-status.err { background: rgba(185,68,50,0.88); color: #fff; }
+    .pill-status.run { background: rgba(181,128,50,0.88); color: #fff; }
+    .pill-dim { top: 9px; right: 9px; background: rgba(18,24,20,0.66); color: #f2f5f2; font-variant-numeric: tabular-nums; }
+    .pill-src { bottom: 9px; right: 9px; background: rgba(18,24,20,0.68); color: #e8eee9; }
+    .card-body { padding: 11px 13px 12px; display: flex; flex-direction: column; gap: 6px; flex: 1; justify-content: space-between; }
+    .card-prompt {
+      font-size: 12.5px; font-weight: 600; line-height: 1.45; color: var(--ink);
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word;
+    }
+    .card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .card-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 125px; }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed; inset: 0; z-index: 999; background: rgba(10,14,12,0.86);
+      display: grid; place-items: center; padding: 24px; cursor: zoom-out;
+    }
+    .lightbox img { max-width: 94vw; max-height: 90vh; object-fit: contain; border-radius: 10px; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }
+
     table { width: 100%; border-collapse: collapse; }
     th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); }
     .right { text-align: right; }
     .pager { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; color: var(--muted); font-size: 12px; }
     .log-box { background: #0f1411; color: #dbe5de; padding: 12px; border-radius: 8px; max-height: 300px; overflow: auto; white-space: pre-wrap; font-size: 11.5px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
-    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
@@ -64,7 +188,13 @@
 
   <section id="viewTasks">
     <div class="toolbar">
-      <input id="qInput" class="input" type="search" placeholder="搜索任务号" oninput="renderTaskItems()">
+      <input id="qInput" class="input" style="min-width:210px" type="search" placeholder="搜索提示词或任务号" oninput="renderTaskItems()">
+      <div class="chip-group" role="group" aria-label="状态筛选">
+        <button type="button" class="chip active" id="stAll" onclick="setStatusFilter('all')">全部</button>
+        <button type="button" class="chip" id="stDone" onclick="setStatusFilter('succeeded')">已出图</button>
+        <button type="button" class="chip" id="stActive" onclick="setStatusFilter('active')">进行中</button>
+        <button type="button" class="chip" id="stFail" onclick="setStatusFilter('failed')">失败</button>
+      </div>
       <select id="srcFilter" class="select" onchange="renderTaskItems()">
         <option value="all">全部来源</option>
         <option value="ui">UI 试跑</option>
@@ -72,15 +202,35 @@
       </select>
       <button type="button" class="btn" onclick="loadTasks()">刷新</button>
       <button type="button" class="btn primary" id="newTaskBtn" onclick="toggleNewTask()">+ 新建任务</button>
+      <span class="toolbar-spacer"></span>
+      <span id="taskSummaryStat" class="summary-stat"></span>
     </div>
+
     <div id="newTaskPanel" class="panel compare-stage" hidden>
       <div class="panel-head">
-        <span>新建图像试跑任务</span>
+        <span id="newTaskTitle">新建试跑任务</span>
         <button type="button" class="btn" onclick="toggleNewTask()">收起</button>
       </div>
-      <div class="toolbar">
-        <input id="projectIdInput" class="input" type="text" placeholder="项目编号 (默认跟随当前工作区)">
-        <input id="srcArtifactInput" class="input" type="text" placeholder="输入素材编号或提示词">
+      <div id="newTaskMossFields" hidden>
+        <div style="margin-bottom:8px">
+          <textarea id="mossPromptInput" class="textarea" placeholder="输入画面描述或中英双语海报版式提示词…"></textarea>
+        </div>
+        <div class="toolbar" style="margin-bottom:0">
+          <input id="projectIdInput" class="input" style="min-width:220px" type="text" placeholder="项目编号 (默认跟随当前工作区)">
+          <select id="mossSizeSelect" class="select">
+            <option value="1024x1024">1024 × 1024 (1:1 方图)</option>
+            <option value="1024x1536">1024 × 1536 (2:3 竖版海报)</option>
+            <option value="1536x1024">1536 × 1024 (3:2 横版画幅)</option>
+            <option value="768x1344">768 × 1344 (9:16 竖屏)</option>
+            <option value="1344x768">1344 × 768 (16:9 横屏)</option>
+          </select>
+          <button type="button" class="btn primary" onclick="submitNewTask()">立即生成</button>
+        </div>
+      </div>
+      <div id="newTaskTransformFields" class="toolbar" style="margin-bottom:0" hidden>
+        <input id="transformProjectInput" class="input" type="text" placeholder="项目编号 (默认跟随当前工作区)">
+        <input id="srcArtifactInput" class="input" style="min-width:200px" type="text" placeholder="输入源素材编号 (art-...)">
+        <input id="faceIdentityInput" class="input" style="min-width:200px" type="text" placeholder="源人脸素材编号 (art-...)" hidden>
         <select id="scaleSelect" class="select">
           <option value="2">2x 超分</option>
           <option value="4">4x 超分</option>
@@ -89,16 +239,54 @@
         <button type="button" class="btn primary" onclick="submitNewTask()">立即提交</button>
       </div>
     </div>
-    <div id="compare-stage" class="panel compare-stage">
+
+    <div id="moss-stage" class="panel compare-stage" hidden>
       <div class="panel-head">
-        <span>图像对比卷轴</span>
+        <span>生成成片与参数详情</span>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <div class="tabs" id="mossImageSwitch" hidden>
+            <button type="button" class="tab active" id="mossViewOut" onclick="setMossView('output')">生成成片</button>
+            <button type="button" class="tab" id="mossViewRef" onclick="setMossView('input')">参考输入</button>
+          </div>
+          <button type="button" class="btn" id="mossReuseBtn" onclick="reuseSelectedPrompt()" hidden>同词再跑</button>
+          <a id="mossDownloadLink" class="btn" download hidden>下载 PNG</a>
+        </div>
+      </div>
+      <div id="mossEmpty" class="sub">点击下方任意已出图卡片即可查看高清成片、提示词与生成参数。</div>
+      <div id="mossActive" class="moss-showcase" hidden>
+        <div class="moss-frame">
+          <img id="mossPreviewImg" alt="生成成片预览" onclick="openLightbox(this.src)">
+        </div>
+        <div class="moss-details">
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+              <span class="sub" style="font-weight:600">画面提示词 (Prompt)</span>
+              <button type="button" class="btn" style="height:25px;padding:0 8px;font-size:11.5px" onclick="copySelectedPrompt()">复制提示词</button>
+            </div>
+            <div id="mossPromptText" class="prompt-box">-</div>
+          </div>
+          <div class="kv-grid">
+            <div class="kv-item"><span class="kv-label">任务编号</span><span class="kv-val" id="mossKvTask">-</span></div>
+            <div class="kv-item"><span class="kv-label">输出尺寸</span><span class="kv-val" id="mossKvDim">-</span></div>
+            <div class="kv-item"><span class="kv-label">随机种子 (Seed)</span><span class="kv-val" id="mossKvSeed">-</span></div>
+            <div class="kv-item"><span class="kv-label">产物编号</span><span class="kv-val" id="mossKvArtifact">-</span></div>
+            <div class="kv-item"><span class="kv-label">调用来源</span><span class="kv-val" id="mossKvSource">-</span></div>
+            <div class="kv-item"><span class="kv-label">完成时间</span><span class="kv-val" id="mossKvTime">-</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="compare-stage" class="panel compare-stage" hidden>
+      <div class="panel-head">
+        <span id="compareStageTitle">图像对比卷轴</span>
         <div class="tabs">
           <button type="button" class="tab active" id="cmpModeSplit" onclick="setCompareMode('split')">分屏卷轴对比</button>
           <button type="button" class="tab" id="cmpModeInput" onclick="setCompareMode('input')">输入原图</button>
           <button type="button" class="tab" id="cmpModeOutput" onclick="setCompareMode('output')">输出结果</button>
         </div>
       </div>
-      <div id="compareEmpty" class="sub">选择已完成图像任务即可通过分屏卷轴对比输入原图与输出产物细节。</div>
+      <div id="compareEmpty" class="sub">选择下方已出图任务即可对比输入原图与输出成片细节。</div>
       <div id="compareActive" hidden>
         <div id="compareMeta" class="sub"></div>
         <div class="split-wrap" id="compareViewport">
@@ -118,6 +306,7 @@
         </div>
       </div>
     </div>
+
     <div id="taskGrid" class="grid"></div>
   </section>
 
@@ -163,13 +352,60 @@
       </div>
     </div>
   </section>
+
+  <div id="lightbox" class="lightbox" hidden onclick="closeLightbox()">
+    <img id="lightboxImg" alt="原尺寸成片预览">
+  </div>
+
   <script>
+    const APP_ID = '{{APP_ID}}';
+    const IS_MOSS = APP_ID === 'image-moss';
+    const IS_FACE = APP_ID === 'image-face-fusion';
+
     let allTasks = [], allEvents = [], eventPage = 1;
-    let selectedTaskId = '', compareMode = 'split', activeCompare = null, hostReadySent = false;
+    let selectedTaskId = '', statusFilter = 'all', compareMode = 'split', mossViewMode = 'output';
+    let activeCompare = null, selectedTaskDetail = null, hostReadySent = false;
+    const thumbHydrating = new Set();
+    const hydratedPreviews = new Map();
 
     function getAppSDK() {
       const wProps = window.$wujie && window.$wujie.props;
       return (wProps && (wProps.appSDK || wProps.sdk)) || window.AppSDK || window.__VF_APP_SDK__ || null;
+    }
+
+    function bindThemeSync() {
+      try {
+        const sdk = getAppSDK();
+        if (sdk && sdk.theme) {
+          if (typeof sdk.theme.get === 'function') {
+            const cur = sdk.theme.get();
+            if (cur) document.documentElement.dataset.theme = cur === 'dark' ? 'dark' : 'light';
+          }
+          if (typeof sdk.theme.subscribe === 'function') {
+            sdk.theme.subscribe(next => {
+              document.documentElement.dataset.theme = next === 'dark' ? 'dark' : 'light';
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
+    function initOperatorModeUI() {
+      document.getElementById('moss-stage').hidden = !IS_MOSS;
+      document.getElementById('compare-stage').hidden = IS_MOSS;
+      document.getElementById('newTaskMossFields').hidden = !IS_MOSS;
+      document.getElementById('newTaskTransformFields').hidden = IS_MOSS;
+      if (IS_MOSS) {
+        document.getElementById('newTaskTitle').textContent = '新建 MOSS 文生图任务';
+      } else if (IS_FACE) {
+        document.getElementById('newTaskTitle').textContent = '新建人脸替换任务';
+        document.getElementById('compareStageTitle').textContent = '换脸前后对比';
+        document.getElementById('srcArtifactInput').placeholder = '目标底图素材编号 (target_artifact_id)';
+        document.getElementById('faceIdentityInput').hidden = false;
+        document.getElementById('scaleSelect').hidden = true;
+      } else {
+        document.getElementById('newTaskTitle').textContent = '新建图像超分与细节增强任务';
+      }
     }
 
     function notifyDashboardHostReady() {
@@ -220,34 +456,162 @@
       if (tab === 'engine') loadEngine(); else loadTasks();
     }
 
+    function setStatusFilter(next) {
+      statusFilter = next;
+      document.getElementById('stAll').classList.toggle('active', next === 'all');
+      document.getElementById('stDone').classList.toggle('active', next === 'succeeded');
+      document.getElementById('stActive').classList.toggle('active', next === 'active');
+      document.getElementById('stFail').classList.toggle('active', next === 'failed');
+      renderTaskItems();
+    }
+
     function toggleNewTask() {
       const el = document.getElementById('newTaskPanel');
       el.hidden = !el.hidden;
       if (!el.hidden) {
-        const pInput = document.getElementById('projectIdInput');
-        if (pInput && !pInput.value) pInput.value = currentContextProjectId();
+        const ctxProj = currentContextProjectId();
+        const p1 = document.getElementById('projectIdInput');
+        const p2 = document.getElementById('transformProjectInput');
+        if (p1 && !p1.value && ctxProj) p1.value = ctxProj;
+        if (p2 && !p2.value && ctxProj) p2.value = ctxProj;
       }
     }
 
     async function submitNewTask() {
-      const val = document.getElementById('srcArtifactInput').value.trim();
-      const proj = (document.getElementById('projectIdInput').value || '').trim() || currentContextProjectId();
-      const scale = parseInt(document.getElementById('scaleSelect').value, 10) || 2;
-      if (!val) return;
-      const payload = {
-        sourceArtifactId: val,
-        scale,
-        params: { source_artifact_id: val, prompt: val, scale }
-      };
-      if (proj) payload.projectId = proj;
+      let payload = null;
+      if (IS_MOSS) {
+        const prompt = (document.getElementById('mossPromptInput').value || '').trim();
+        const proj = (document.getElementById('projectIdInput').value || '').trim() || currentContextProjectId();
+        if (!prompt) return;
+        const [wStr, hStr] = String(document.getElementById('mossSizeSelect').value || '1024x1024').split('x');
+        const width = parseInt(wStr, 10) || 1024;
+        const height = parseInt(hStr, 10) || 1024;
+        payload = { params: { prompt, width, height } };
+        if (proj) {
+          payload.projectId = proj;
+          payload.params.project_id = proj;
+        }
+      } else if (IS_FACE) {
+        const targetId = (document.getElementById('srcArtifactInput').value || '').trim();
+        const faceId = (document.getElementById('faceIdentityInput').value || '').trim();
+        const proj = (document.getElementById('transformProjectInput').value || '').trim() || currentContextProjectId();
+        if (!targetId || !faceId) return;
+        payload = {
+          sourceArtifactId: targetId,
+          params: { target_artifact_id: targetId, source_identity_artifact_id: faceId }
+        };
+        if (proj) {
+          payload.projectId = proj;
+          payload.params.project_id = proj;
+        }
+      } else {
+        const val = (document.getElementById('srcArtifactInput').value || '').trim();
+        const proj = (document.getElementById('transformProjectInput').value || '').trim() || currentContextProjectId();
+        const scale = parseInt(document.getElementById('scaleSelect').value, 10) || 2;
+        if (!val) return;
+        payload = {
+          sourceArtifactId: val,
+          scale,
+          params: { source_artifact_id: val, scale }
+        };
+        if (proj) {
+          payload.projectId = proj;
+          payload.params.project_id = proj;
+        }
+      }
+
       const r = await apiCall('POST', '/api/v1/tasks', payload);
       if (r.status === 409 && r.data && (r.data.code === 'APP_STOPPED' || r.data.errorCode === 'APP_STOPPED')) {
         document.getElementById('stopBanner').style.display = 'block';
         return;
       }
-      document.getElementById('srcArtifactInput').value = '';
+      if (IS_MOSS) document.getElementById('mossPromptInput').value = '';
+      else document.getElementById('srcArtifactInput').value = '';
       document.getElementById('newTaskPanel').hidden = true;
       loadTasks();
+    }
+
+    function extractTaskPrompt(t) {
+      if (!t) return '';
+      const p = t.params || {};
+      const meta = (t.result && t.result.metadata) || {};
+      if (typeof p.prompt === 'string' && p.prompt.trim()) return p.prompt.trim();
+      if (typeof meta.prompt === 'string' && meta.prompt.trim()) return meta.prompt.trim();
+      if (IS_FACE) {
+        const tgt = p.target_artifact_id || t.sourceArtifactID || t.sourceArtifactId || '';
+        const src = p.source_identity_artifact_id || '';
+        if (tgt || src) return `换脸合成 · 底图 ${tgt || '-'} ← 人脸 ${src || '-'}`;
+      }
+      if (!IS_MOSS) {
+        const sc = t.scale || p.scale || 2;
+        const art = t.sourceArtifactId || p.source_artifact_id || '';
+        return `${sc}x 图像超分增强${art ? ' · ' + art : ''}`;
+      }
+      return t.taskId || '';
+    }
+
+    function extractTaskDims(t) {
+      const res = (t && t.result) || {};
+      const p = (t && t.params) || {};
+      const w = res.width || p.width || 0;
+      const h = res.height || p.height || 0;
+      if (w && h) return `${w}×${h}`;
+      if (!IS_MOSS && (t.scale || p.scale)) return `${t.scale || p.scale}x`;
+      return '';
+    }
+
+    function formatShortTime(iso) {
+      if (!iso) return '-';
+      return String(iso).replace('T', ' ').replace(/\.\d+Z$/, 'Z').replace('Z', '');
+    }
+
+    function statusLabel(st) {
+      switch (st) {
+        case 'succeeded': case 'completed': return { text: '已出图', cls: 'ok' };
+        case 'running': return { text: '运行中', cls: 'run' };
+        case 'queued': return { text: '排队中', cls: 'run' };
+        case 'failed': return { text: '失败', cls: 'err' };
+        default: return { text: st || '未知', cls: '' };
+      }
+    }
+
+    function openLightbox(src) {
+      if (!src) return;
+      document.getElementById('lightboxImg').src = src;
+      document.getElementById('lightbox').hidden = false;
+    }
+
+    function closeLightbox() {
+      document.getElementById('lightbox').hidden = true;
+      document.getElementById('lightboxImg').src = '';
+    }
+
+    function setMossView(mode) {
+      mossViewMode = mode;
+      document.getElementById('mossViewOut').classList.toggle('active', mode === 'output');
+      document.getElementById('mossViewRef').classList.toggle('active', mode === 'input');
+      if (!selectedTaskDetail) return;
+      const img = document.getElementById('mossPreviewImg');
+      if (mode === 'input' && selectedTaskDetail.inUrl) {
+        img.src = selectedTaskDetail.inUrl;
+      } else {
+        img.src = selectedTaskDetail.outUrl || selectedTaskDetail.inUrl;
+      }
+    }
+
+    function copySelectedPrompt() {
+      if (!selectedTaskDetail || !selectedTaskDetail.prompt) return;
+      try { navigator.clipboard.writeText(selectedTaskDetail.prompt); } catch (_) {}
+    }
+
+    function reuseSelectedPrompt() {
+      if (!selectedTaskDetail || !selectedTaskDetail.prompt) return;
+      document.getElementById('newTaskPanel').hidden = false;
+      const box = document.getElementById('mossPromptInput');
+      if (box) {
+        box.value = selectedTaskDetail.prompt;
+        box.focus();
+      }
     }
 
     function updateSplitPosition(pctRaw) {
@@ -303,6 +667,58 @@
       }
     }
 
+    function applyMossShowcase(t, inUrl, outUrl) {
+      const emptyEl = document.getElementById('mossEmpty');
+      const activeEl = document.getElementById('mossActive');
+      const dl = document.getElementById('mossDownloadLink');
+      const reuseBtn = document.getElementById('mossReuseBtn');
+      const sw = document.getElementById('mossImageSwitch');
+      if (!t || t.status !== 'succeeded' || (!outUrl && !inUrl)) {
+        emptyEl.hidden = false;
+        activeEl.hidden = true;
+        dl.hidden = true;
+        reuseBtn.hidden = true;
+        sw.hidden = true;
+        emptyEl.textContent = t && t.status === 'failed'
+          ? `任务 ${t.taskId} 执行失败 (${t.errorCode || 'FAILED'})，无生成图像。`
+          : '点击下方任意已出图卡片即可查看高清成片、提示词与生成参数。';
+        selectedTaskDetail = null;
+        return;
+      }
+      const res = t.result || {};
+      const meta = res.metadata || {};
+      const prompt = extractTaskPrompt(t);
+      const dims = extractTaskDims(t) || '-';
+      const seed = (meta.resolved_seed !== undefined && meta.resolved_seed !== null) ? String(meta.resolved_seed) : ((t.params && t.params.seed) ?? '-');
+      const outArt = t.outputArtifactId || res.output_artifact_id || res.artifact_id || '-';
+
+      selectedTaskDetail = { taskId: t.taskId, prompt, inUrl, outUrl };
+      emptyEl.hidden = true;
+      activeEl.hidden = false;
+      mossViewMode = 'output';
+      sw.hidden = !(inUrl && outUrl);
+      document.getElementById('mossViewOut').classList.add('active');
+      document.getElementById('mossViewRef').classList.remove('active');
+
+      document.getElementById('mossPreviewImg').src = outUrl || inUrl;
+      document.getElementById('mossPromptText').textContent = prompt || '(未记录提示词)';
+      document.getElementById('mossKvTask').textContent = t.taskId;
+      document.getElementById('mossKvDim').textContent = dims;
+      document.getElementById('mossKvSeed').textContent = String(seed);
+      document.getElementById('mossKvArtifact').textContent = outArt;
+      document.getElementById('mossKvSource').textContent = t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑';
+      document.getElementById('mossKvTime').textContent = formatShortTime(t.updatedAt || t.createdAt);
+
+      reuseBtn.hidden = !prompt;
+      if (outUrl) {
+        dl.href = outUrl;
+        dl.download = (t.taskId || 'moss-image') + '.png';
+        dl.hidden = false;
+      } else {
+        dl.hidden = true;
+      }
+    }
+
     async function selectTask(taskId) {
       if (!taskId) return;
       selectedTaskId = taskId;
@@ -313,6 +729,18 @@
       const res = t.result || {};
       const inUrl = t.inputPreviewUrl || res.inputPreviewUrl || res.input_preview_url || '';
       const outUrl = t.outputPreviewUrl || res.outputPreviewUrl || res.output_preview_url || '';
+      if (outUrl && !hydratedPreviews.has(t.taskId)) {
+        hydratedPreviews.set(t.taskId, outUrl);
+        const cardImg = document.querySelector(`img[data-thumb-for="${CSS.escape(t.taskId)}"]`);
+        if (cardImg && !cardImg.getAttribute('src')) {
+          cardImg.src = outUrl;
+          cardImg.parentElement?.classList.remove('loading');
+        }
+      }
+      if (IS_MOSS) {
+        applyMossShowcase(t, inUrl, outUrl);
+        return;
+      }
       const outArt = t.outputArtifactId || res.output_artifact_id || res.artifact_id || '';
       const dims = (res.width && res.height) ? ` · ${res.width}×${res.height}` : '';
       document.getElementById('compareMeta').textContent =
@@ -325,6 +753,23 @@
       applyCompareView();
     }
 
+    async function hydrateMissingCardThumb(taskId) {
+      if (!taskId || thumbHydrating.has(taskId) || hydratedPreviews.has(taskId)) return;
+      thumbHydrating.add(taskId);
+      try {
+        const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
+        if (!r.ok || !r.data) return;
+        const outUrl = r.data.outputPreviewUrl || (r.data.result && (r.data.result.outputPreviewUrl || r.data.result.output_preview_url)) || '';
+        if (outUrl) {
+          hydratedPreviews.set(taskId, outUrl);
+          renderTaskItems();
+        }
+      } catch (_) {
+      } finally {
+        thumbHydrating.delete(taskId);
+      }
+    }
+
     function escapeHtml(s) {
       return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
@@ -332,17 +777,73 @@
     function renderTaskItems() {
       const q = (document.getElementById('qInput').value || '').trim().toLowerCase();
       const src = document.getElementById('srcFilter').value;
+      const doneTotal = allTasks.filter(t => t.status === 'succeeded').length;
+      const runTotal = allTasks.filter(t => t.status === 'queued' || t.status === 'running').length;
+      const failTotal = allTasks.filter(t => t.status === 'failed').length;
+
+      document.getElementById('stAll').textContent = `全部 ${allTasks.length}`;
+      document.getElementById('stDone').textContent = `已出图 ${doneTotal}`;
+      document.getElementById('stActive').textContent = `进行中 ${runTotal}`;
+      document.getElementById('stFail').textContent = `失败 ${failTotal}`;
+      document.getElementById('taskSummaryStat').textContent = `本算子共 ${allTasks.length} 条任务 · 已出图 ${doneTotal} 张`;
+
       const items = allTasks.filter(t => {
         if (src !== 'all' && t.source !== src) return false;
-        if (q && !String(t.taskId || '').toLowerCase().includes(q)) return false;
+        if (statusFilter === 'succeeded' && t.status !== 'succeeded') return false;
+        if (statusFilter === 'active' && t.status !== 'queued' && t.status !== 'running') return false;
+        if (statusFilter === 'failed' && t.status !== 'failed') return false;
+        if (q) {
+          const hay = `${t.taskId || ''} ${extractTaskPrompt(t)} ${t.errorCode || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
         return true;
       });
+
       const grid = document.getElementById('taskGrid');
+      const toHydrate = [];
       grid.innerHTML = items.map(t => {
         const sel = t.taskId === selectedTaskId ? ' selected' : '';
-        const errTag = t.errorCode ? ` · ${escapeHtml(t.errorCode)}` : '';
-        return `<article class="card selectable${sel}" data-task-id="${escapeHtml(t.taskId)}" onclick="selectTask('${escapeHtml(t.taskId)}')"><div><strong>${escapeHtml(t.taskId)}</strong></div><div class="sub">${t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑'} · ${escapeHtml(t.status)}${errTag}</div><div class="sub">${escapeHtml(t.createdAt)}</div></article>`;
-      }).join('') || '<div class="sub">暂无任务记录</div>';
+        const st = statusLabel(t.status);
+        const promptText = extractTaskPrompt(t);
+        const dims = extractTaskDims(t);
+        const srcText = t.source === 'mcp' ? 'MCP 调用' : 'UI 试跑';
+        const preview = t.outputPreviewUrl || hydratedPreviews.get(t.taskId) || '';
+
+        let thumbInner = '';
+        let thumbCls = 'card-thumb';
+        if (t.status === 'succeeded') {
+          if (preview) {
+            thumbInner = `<img data-thumb-for="${escapeHtml(t.taskId)}" loading="lazy" src="${escapeHtml(preview)}" alt="${escapeHtml(promptText)}">`;
+          } else {
+            thumbCls += ' loading';
+            thumbInner = `<img data-thumb-for="${escapeHtml(t.taskId)}" loading="lazy" alt="${escapeHtml(promptText)}">`;
+            if (toHydrate.length < 12) toHydrate.push(t.taskId);
+          }
+        } else if (t.status === 'failed') {
+          thumbInner = `<div class="thumb-placeholder failed"><span class="thumb-icon">!</span><span>${escapeHtml(t.errorCode || '生成未完成')}</span></div>`;
+        } else {
+          thumbCls += ' loading';
+          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>正在排队或生成中</span></div>`;
+        }
+
+        return `<article class="gallery-card${sel}" data-task-id="${escapeHtml(t.taskId)}" onclick="selectTask('${escapeHtml(t.taskId)}')">
+          <div class="${thumbCls}">
+            ${thumbInner}
+            <span class="pill-overlay pill-status ${st.cls}">${escapeHtml(st.text)}</span>
+            ${dims ? `<span class="pill-overlay pill-dim">${escapeHtml(dims)}</span>` : ''}
+            <span class="pill-overlay pill-src">${srcText}</span>
+          </div>
+          <div class="card-body">
+            <div class="card-prompt" title="${escapeHtml(promptText)}">${escapeHtml(promptText)}</div>
+            <div class="card-foot">
+              <span class="card-id" title="${escapeHtml(t.taskId)}">${escapeHtml(t.taskId)}</span>
+              <span>${escapeHtml(formatShortTime(t.createdAt))}</span>
+            </div>
+          </div>
+        </article>`;
+      }).join('') || '<div class="sub" style="padding:18px 4px">当前筛选条件下暂无任务记录</div>';
+
+      toHydrate.forEach(id => hydrateMissingCardThumb(id));
     }
 
     async function loadTasks() {
@@ -355,7 +856,10 @@
           const done = allTasks.find(t => t.status === 'succeeded');
           if (done && done.taskId) selectTask(done.taskId);
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        notifyDashboardHostReady();
+      }
     }
 
     function renderEvents() {
@@ -400,18 +904,16 @@
       if (r.ok && r.data) { document.getElementById('logBox').textContent = r.data.logs || '暂无日志'; }
     }
 
-    async function engineAct(act) {
-      const r = await apiCall('POST', '/api/v1/engine/' + act, {});
+    async function engineAct(action) {
+      const r = await apiCall('POST', '/api/v1/engine/' + action, {});
       if (r.status === 409 && r.data && (r.data.code === 'APP_STOPPED' || r.data.errorCode === 'APP_STOPPED')) {
         document.getElementById('stopBanner').style.display = 'block';
       }
-      loadEngine();
+      setTimeout(loadEngine, 350);
     }
 
-    notifyDashboardHostReady();
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', notifyDashboardHostReady, { once: true });
-    }
+    bindThemeSync();
+    initOperatorModeUI();
     loadTasks();
   </script>
 </body>

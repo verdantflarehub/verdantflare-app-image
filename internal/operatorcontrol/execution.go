@@ -14,9 +14,10 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/draw"
 	_ "image/gif"
-	_ "image/jpeg"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"math"
@@ -687,26 +688,82 @@ func (c *AppProjectClient) uploadAndCommitV2FromFile(ctx context.Context, userID
 	return cref, newRevID, nil
 }
 
-func (c *AppProjectClient) LoadArtifactPreviewDataURL(projectID, artifactID string, maxEdge int) string {
+func (c *AppProjectClient) LoadArtifactRawBytes(projectID, artifactID string) []byte {
 	if c == nil || c.ArtifactRoot == "" || projectID == "" || artifactID == "" {
-		return ""
+		return nil
 	}
-	metaPath := filepath.Join(c.ArtifactRoot, projectID, artifactID+".json")
-	if metaBytes, err := os.ReadFile(metaPath); err == nil {
-		var meta struct {
-			Filename string `json:"filename"`
-		}
-		if json.Unmarshal(metaBytes, &meta) == nil && meta.Filename != "" {
-			if raw, rErr := os.ReadFile(filepath.Join(c.ArtifactRoot, projectID, artifactID+"-"+filepath.Base(meta.Filename))); rErr == nil {
-				return BuildPreviewDataURL(raw, maxEdge)
+	projectID = strings.TrimSpace(projectID)
+	artifactID = strings.TrimSpace(artifactID)
+	if !safeSegmentRe.MatchString(projectID) || strings.Contains(projectID, "..") ||
+		!safeSegmentRe.MatchString(artifactID) || strings.Contains(artifactID, "..") {
+		return nil
+	}
+
+	candidateDirs := []string{
+		filepath.Join(c.ArtifactRoot, ".moss-output", projectID),
+		filepath.Join(c.ArtifactRoot, projectID),
+	}
+	if sub := strings.TrimSpace(c.ArtifactSubdir); sub != "" && !strings.Contains(sub, "..") {
+		candidateDirs = append(candidateDirs,
+			filepath.Join(c.ArtifactRoot, projectID, sub),
+			filepath.Join(c.ArtifactRoot, ".moss-output", projectID, sub),
+		)
+	}
+
+	for _, dir := range candidateDirs {
+		metaPath := filepath.Join(dir, artifactID+".json")
+		if metaBytes, err := os.ReadFile(metaPath); err == nil {
+			var meta struct {
+				Filename string `json:"filename"`
+			}
+			if json.Unmarshal(metaBytes, &meta) == nil && meta.Filename != "" {
+				if raw, rErr := os.ReadFile(filepath.Join(dir, artifactID+"-"+filepath.Base(meta.Filename))); rErr == nil && len(raw) > 0 {
+					return raw
+				}
 			}
 		}
 	}
+
 	stagePath := filepath.Join(c.ArtifactRoot, projectID, "sr_inputs", artifactID+".png")
-	if raw, rErr := os.ReadFile(stagePath); rErr == nil {
-		return BuildPreviewDataURL(raw, maxEdge)
+	if raw, rErr := os.ReadFile(stagePath); rErr == nil && len(raw) > 0 {
+		return raw
 	}
-	return ""
+
+	prefix := artifactID + "-"
+	for _, dir := range candidateDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasPrefix(ent.Name(), prefix) {
+				continue
+			}
+			low := strings.ToLower(ent.Name())
+			if strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") || strings.HasSuffix(low, ".webp") {
+				if raw, rErr := os.ReadFile(filepath.Join(dir, ent.Name())); rErr == nil && len(raw) > 0 {
+					return raw
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (c *AppProjectClient) LoadArtifactPreviewDataURL(projectID, artifactID string, maxEdge int) string {
+	raw := c.LoadArtifactRawBytes(projectID, artifactID)
+	if len(raw) == 0 {
+		return ""
+	}
+	return BuildPreviewDataURL(raw, maxEdge)
+}
+
+func (c *AppProjectClient) LoadArtifactThumbnailDataURL(projectID, artifactID string, maxEdge int) string {
+	raw := c.LoadArtifactRawBytes(projectID, artifactID)
+	if len(raw) == 0 {
+		return ""
+	}
+	return BuildThumbnailDataURL(raw, maxEdge)
 }
 
 func (c *AppProjectClient) httpClient() *http.Client {
@@ -809,8 +866,79 @@ func inspectImageDims(raw []byte) (int, int) {
 	return cfg.Width, cfg.Height
 }
 
+func resizeImageBox2x2(src image.Image, dw, dh int) *image.RGBA {
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: color.RGBA{R: 18, G: 23, B: 20, A: 255}}, image.Point{}, draw.Src)
+	for y := 0; y < dh; y++ {
+		sy0 := b.Min.Y + (y*2*sh)/(dh*2)
+		sy1 := min(b.Max.Y-1, b.Min.Y+((y*2+1)*sh)/(dh*2))
+		for x := 0; x < dw; x++ {
+			sx0 := b.Min.X + (x*2*sw)/(dw*2)
+			sx1 := min(b.Max.X-1, b.Min.X+((x*2+1)*sw)/(dw*2))
+			r00, g00, b00, a00 := src.At(sx0, sy0).RGBA()
+			r10, g10, b10, a10 := src.At(sx1, sy0).RGBA()
+			r01, g01, b01, a01 := src.At(sx0, sy1).RGBA()
+			r11, g11, b11, a11 := src.At(sx1, sy1).RGBA()
+			rAvg := uint8(((r00 + r10 + r01 + r11) / 4) >> 8)
+			gAvg := uint8(((g00 + g10 + g01 + g11) / 4) >> 8)
+			bAvg := uint8(((b00 + b10 + b01 + b11) / 4) >> 8)
+			aAvg := uint8(((a00 + a10 + a01 + a11) / 4) >> 8)
+			if aAvg == 255 {
+				dst.SetRGBA(x, y, color.RGBA{R: rAvg, G: gAvg, B: bAvg, A: 255})
+			} else if aAvg > 0 {
+				inv := 255 - uint16(aAvg)
+				dst.SetRGBA(x, y, color.RGBA{
+					R: uint8(min(255, uint16(rAvg)+(18*inv)/255)),
+					G: uint8(min(255, uint16(gAvg)+(23*inv)/255)),
+					B: uint8(min(255, uint16(bAvg)+(20*inv)/255)),
+					A: 255,
+				})
+			}
+		}
+	}
+	return dst
+}
+
+// BuildThumbnailDataURL produces a compact JPEG data URL (~12-22 KB at 320px) for gallery task cards.
+func BuildThumbnailDataURL(raw []byte, maxEdge int) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if maxEdge <= 0 {
+		maxEdge = 320
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return ""
+	}
+	b := src.Bounds()
+	sw, sh := b.Dx(), b.Dy()
+	if sw <= 0 || sh <= 0 {
+		return ""
+	}
+	dw, dh := sw, sh
+	if sw > maxEdge || sh > maxEdge {
+		if sw >= sh {
+			dw = maxEdge
+			dh = max(1, int(math.Round(float64(sh)*float64(maxEdge)/float64(sw))))
+		} else {
+			dh = maxEdge
+			dw = max(1, int(math.Round(float64(sw)*float64(maxEdge)/float64(sh))))
+		}
+	}
+	dst := resizeImageBox2x2(src, dw, dh)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
+		return ""
+	}
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
 // BuildPreviewDataURL decodes PNG/JPEG/GIF bytes, bounds maxEdge (default 640px) so
-// Wujie appSDK JSON payloads stay compact, and returns a data:image/png;base64 URL.
+// Wujie appSDK JSON payloads stay safely under Studio's 4 MiB strictjson cap,
+// returning lossless PNG for compact images and high-quality JPEG for large photos.
 func BuildPreviewDataURL(raw []byte, maxEdge int) string {
 	if len(raw) == 0 {
 		return ""
@@ -839,23 +967,23 @@ func BuildPreviewDataURL(raw []byte, maxEdge int) string {
 	}
 	var outImg image.Image = src
 	if dw != sw || dh != sh {
-		dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-		for y := 0; y < dh; y++ {
-			sy := b.Min.Y + (y*sh)/dh
-			for x := 0; x < dw; x++ {
-				sx := b.Min.X + (x*sw)/dw
-				dst.Set(x, y, src.At(sx, sy))
-			}
-		}
-		outImg = dst
-	} else if len(raw) <= 384<<10 && bytes.HasPrefix(raw, []byte("\x89PNG")) {
+		outImg = resizeImageBox2x2(src, dw, dh)
+	} else if len(raw) <= 640<<10 && bytes.HasPrefix(raw, []byte("\x89PNG")) {
 		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(raw)
 	}
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, outImg); err != nil {
+	if err := png.Encode(&buf, outImg); err == nil && buf.Len() <= 640<<10 {
+		return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	}
+	var jpgBuf bytes.Buffer
+	rgba, ok := outImg.(*image.RGBA)
+	if !ok {
+		rgba = resizeImageBox2x2(src, dw, dh)
+	}
+	if err := jpeg.Encode(&jpgBuf, rgba, &jpeg.Options{Quality: 90}); err != nil {
 		return ""
 	}
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpgBuf.Bytes())
 }
 
 // SchedulerLeaseDetail holds the full :5056 GPU lease state required by image-sr gpu_guard.

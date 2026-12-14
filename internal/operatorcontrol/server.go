@@ -132,15 +132,17 @@ type Server struct {
 	SRExecutor     *ImageSRExecutor
 	Projects       *AppProjectClient
 
-	mu    sync.Mutex
-	seq   int
-	tasks []TaskRecord
+	mu         sync.Mutex
+	seq        int
+	tasks      []TaskRecord
+	thumbMu    sync.RWMutex
+	thumbCache map[string]string
 }
 
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.4",
+		AppVersion:  "0.2.5",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -169,7 +171,7 @@ func ImageSRSpec() OperatorSpec {
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
-		AppVersion:  "0.2.9",
+		AppVersion:  "0.2.10",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,
@@ -204,7 +206,7 @@ func ImageMossSpec() OperatorSpec {
 func ImageFaceFusionSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-face-fusion",
-		AppVersion:  "0.2.8",
+		AppVersion:  "0.2.9",
 		DisplayName: "FaceFusion 3.9.0",
 		Subtitle:    "高精度身份替换与面部超分修复算子应用。",
 		GPUCount:    1,
@@ -439,6 +441,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
+		s.populateTaskListThumbnails(items)
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
@@ -945,31 +948,142 @@ func (s *Server) StartBackground(ctx context.Context) {
 	}()
 }
 
+const maxListPreviewBytes = 1800 << 10
+
+func resolveInputArtifactID(rec *TaskRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if rec.SourceArtifactID != "" {
+		return rec.SourceArtifactID
+	}
+	if rec.Params == nil {
+		return ""
+	}
+	for _, k := range []string{"source_artifact_id", "sourceArtifactId", "target_artifact_id", "face_reference_artifact_id", "source_identity_artifact_id"} {
+		if v, ok := rec.Params[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	if refs, ok := rec.Params["reference_artifact_ids"].([]any); ok {
+		for _, item := range refs {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+func resolveOutputArtifactID(rec *TaskRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if rec.OutputArtifactID != "" {
+		return rec.OutputArtifactID
+	}
+	if rec.Result != nil {
+		if v, ok := rec.Result["output_artifact_id"].(string); ok && v != "" {
+			return v
+		}
+		if v, ok := rec.Result["artifact_id"].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (s *Server) cachedTaskThumbnail(rec *TaskRecord) string {
+	if s == nil || rec == nil || rec.Status != "succeeded" {
+		return ""
+	}
+	if rec.OutputPreviewURL != "" && len(rec.OutputPreviewURL) <= 96<<10 {
+		return rec.OutputPreviewURL
+	}
+	outID := resolveOutputArtifactID(rec)
+	cacheKey := rec.ProjectID + ":" + firstNonEmpty(outID, rec.TaskID)
+	s.thumbMu.RLock()
+	if s.thumbCache != nil {
+		if hit, ok := s.thumbCache[cacheKey]; ok {
+			s.thumbMu.RUnlock()
+			return hit
+		}
+	}
+	s.thumbMu.RUnlock()
+
+	var thumb string
+	if s.Projects != nil && outID != "" {
+		thumb = s.Projects.LoadArtifactThumbnailDataURL(rec.ProjectID, outID, 320)
+	}
+	if thumb == "" && rec.Result != nil {
+		if localOut, ok := rec.Result["local_output_path"].(string); ok && localOut != "" {
+			if b, err := os.ReadFile(localOut); err == nil {
+				thumb = BuildThumbnailDataURL(b, 320)
+			}
+		}
+	}
+	if thumb != "" {
+		s.thumbMu.Lock()
+		if s.thumbCache == nil || len(s.thumbCache) >= 256 {
+			s.thumbCache = make(map[string]string, 64)
+		}
+		s.thumbCache[cacheKey] = thumb
+		s.thumbMu.Unlock()
+	}
+	return thumb
+}
+
+func (s *Server) populateTaskListThumbnails(items []TaskRecord) {
+	budgetUsed := 0
+	for i := range items {
+		rec := &items[i]
+		if outID := resolveOutputArtifactID(rec); outID != "" {
+			rec.OutputArtifactID = outID
+		}
+		if inID := resolveInputArtifactID(rec); inID != "" && rec.SourceArtifactID == "" {
+			rec.SourceArtifactID = inID
+		}
+		if rec.Status != "succeeded" {
+			continue
+		}
+		if budgetUsed >= maxListPreviewBytes {
+			rec.OutputPreviewURL = ""
+			rec.InputPreviewURL = ""
+			continue
+		}
+		thumb := s.cachedTaskThumbnail(rec)
+		if thumb != "" && budgetUsed+len(thumb) <= maxListPreviewBytes {
+			rec.OutputPreviewURL = thumb
+			budgetUsed += len(thumb)
+		} else {
+			rec.OutputPreviewURL = ""
+		}
+		rec.InputPreviewURL = ""
+	}
+}
+
 func (s *Server) populateTaskPreviews(rec *TaskRecord) {
 	if rec == nil || rec.Status != "succeeded" {
 		return
 	}
-	if rec.InputPreviewURL == "" && s.Projects != nil && rec.SourceArtifactID != "" {
-		rec.InputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, rec.SourceArtifactID, 640)
+	inID := resolveInputArtifactID(rec)
+	if inID != "" && rec.SourceArtifactID == "" {
+		rec.SourceArtifactID = inID
 	}
-	outID := rec.OutputArtifactID
-	if outID == "" && rec.Result != nil {
-		if v, ok := rec.Result["output_artifact_id"].(string); ok && v != "" {
-			outID = v
-		} else if v, ok := rec.Result["artifact_id"].(string); ok && v != "" {
-			outID = v
-		}
+	if rec.InputPreviewURL == "" && s.Projects != nil && inID != "" {
+		rec.InputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, inID, 1080)
 	}
+	outID := resolveOutputArtifactID(rec)
 	if outID != "" {
 		rec.OutputArtifactID = outID
 	}
 	if rec.OutputPreviewURL == "" && s.Projects != nil && outID != "" {
-		rec.OutputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, outID, 640)
+		rec.OutputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, outID, 1080)
 	}
 	if rec.OutputPreviewURL == "" && rec.Result != nil {
 		if localOut, ok := rec.Result["local_output_path"].(string); ok && localOut != "" {
 			if b, err := os.ReadFile(localOut); err == nil {
-				rec.OutputPreviewURL = BuildPreviewDataURL(b, 640)
+				rec.OutputPreviewURL = BuildPreviewDataURL(b, 1080)
 			}
 		}
 	}
