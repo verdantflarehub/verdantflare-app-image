@@ -171,7 +171,7 @@ func TestMossOutputGalleryThumbnailsDetailPreviewAndPayloadCap(t *testing.T) {
 		OrganizationID: "org-1",
 		ProjectID:      "proj-gallery",
 		Status:         "succeeded",
-		Params:         map[string]any{"prompt": "山海寻踪东方奇幻电影海报", "width": 1024, "height": 1024},
+		Params:         map[string]any{"prompt": "山海寻踪东方奇幻电影海报", "moss_mode": "edit", "source_artifact_id": artID, "width": 1024, "height": 1024},
 		Result:         map[string]any{"artifact_id": artID, "output_artifact_id": artID, "width": 1024, "height": 1024},
 		CreatedAt:      "2026-12-13T07:37:58Z",
 		UpdatedAt:      "2026-12-13T07:38:20Z",
@@ -211,6 +211,9 @@ func TestMossOutputGalleryThumbnailsDetailPreviewAndPayloadCap(t *testing.T) {
 	}
 	if !strings.HasPrefix(detailRec.OutputPreviewURL, "data:image/") {
 		t.Fatalf("expected non-empty outputPreviewUrl in detail response, got %q", detailRec.OutputPreviewURL)
+	}
+	if len(detailRec.ReferencePreviews) != 1 || detailRec.ReferencePreviews[0].ArtifactID != artID || !strings.HasPrefix(detailRec.ReferencePreviews[0].PreviewURL, "data:image/jpeg;base64,") {
+		t.Fatalf("expected referencePreviews thumbnail for input base image, got %+v", detailRec.ReferencePreviews)
 	}
 
 	// 3. AuthorizeAndResolveInput also resolves .moss-output artifacts for Edit Image / Multi-Reference

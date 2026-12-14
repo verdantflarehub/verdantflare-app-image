@@ -79,27 +79,33 @@ func (s OperatorSpec) EffectiveTools() []ToolSpec {
 	return nil
 }
 
+type TaskRefPreview struct {
+	ArtifactID string `json:"artifactId"`
+	PreviewURL string `json:"previewUrl,omitempty"`
+}
+
 type TaskRecord struct {
-	TaskID           string         `json:"taskId"`
-	AppID            string         `json:"appId"`
-	Source           string         `json:"source"` // "ui" or "mcp"
-	UserID           string         `json:"userId"`
-	OrganizationID   string         `json:"organizationId"`
-	ProjectID        string         `json:"projectId"`
-	IdempotencyKey   string         `json:"idempotencyKey,omitempty"`
-	ParamsDigest     string         `json:"paramsDigest,omitempty"`
-	Status           string         `json:"status"`
-	SourceArtifactID string         `json:"sourceArtifactId,omitempty"`
-	OutputArtifactID string         `json:"outputArtifactId,omitempty"`
-	ErrorCode        string         `json:"errorCode,omitempty"`
-	Scale            int            `json:"scale,omitempty"`
-	Creativity       int            `json:"creativity,omitempty"`
-	Params           map[string]any `json:"params,omitempty"`
-	Result           map[string]any `json:"result,omitempty"`
-	InputPreviewURL  string         `json:"inputPreviewUrl,omitempty"`
-	OutputPreviewURL string         `json:"outputPreviewUrl,omitempty"`
-	CreatedAt        string         `json:"createdAt"`
-	UpdatedAt        string         `json:"updatedAt"`
+	TaskID            string           `json:"taskId"`
+	AppID             string           `json:"appId"`
+	Source            string           `json:"source"` // "ui" or "mcp"
+	UserID            string           `json:"userId"`
+	OrganizationID    string           `json:"organizationId"`
+	ProjectID         string           `json:"projectId"`
+	IdempotencyKey    string           `json:"idempotencyKey,omitempty"`
+	ParamsDigest      string           `json:"paramsDigest,omitempty"`
+	Status            string           `json:"status"`
+	SourceArtifactID  string           `json:"sourceArtifactId,omitempty"`
+	OutputArtifactID  string           `json:"outputArtifactId,omitempty"`
+	ErrorCode         string           `json:"errorCode,omitempty"`
+	Scale             int              `json:"scale,omitempty"`
+	Creativity        int              `json:"creativity,omitempty"`
+	Params            map[string]any   `json:"params,omitempty"`
+	Result            map[string]any   `json:"result,omitempty"`
+	InputPreviewURL   string           `json:"inputPreviewUrl,omitempty"`
+	OutputPreviewURL  string           `json:"outputPreviewUrl,omitempty"`
+	ReferencePreviews []TaskRefPreview `json:"referencePreviews,omitempty"`
+	CreatedAt         string           `json:"createdAt"`
+	UpdatedAt         string           `json:"updatedAt"`
 }
 
 type RuntimeForwarder interface {
@@ -950,27 +956,63 @@ func (s *Server) StartBackground(ctx context.Context) {
 
 const maxListPreviewBytes = 1800 << 10
 
-func resolveInputArtifactID(rec *TaskRecord) string {
+func resolveAllReferenceArtifactIDs(rec *TaskRecord) []string {
 	if rec == nil {
-		return ""
+		return nil
 	}
-	if rec.SourceArtifactID != "" {
-		return rec.SourceArtifactID
-	}
-	if rec.Params == nil {
-		return ""
-	}
-	for _, k := range []string{"source_artifact_id", "sourceArtifactId", "target_artifact_id", "face_reference_artifact_id", "source_identity_artifact_id"} {
-		if v, ok := rec.Params[k].(string); ok && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+	var ids []string
+	addID := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" || len(ids) >= 3 {
+			return
 		}
-	}
-	if refs, ok := rec.Params["reference_artifact_ids"].([]any); ok {
-		for _, item := range refs {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
+		for _, existing := range ids {
+			if existing == id {
+				return
 			}
 		}
+		ids = append(ids, id)
+	}
+	addList := func(v any) {
+		switch items := v.(type) {
+		case []string:
+			for _, s := range items {
+				addID(s)
+			}
+		case []any:
+			for _, item := range items {
+				if s, ok := item.(string); ok {
+					addID(s)
+				}
+			}
+		}
+	}
+
+	addID(rec.SourceArtifactID)
+	if rec.Params != nil {
+		for _, k := range []string{"source_artifact_id", "sourceArtifactId", "target_artifact_id", "face_reference_artifact_id", "source_identity_artifact_id"} {
+			if s, ok := rec.Params[k].(string); ok {
+				addID(s)
+			}
+		}
+		addList(rec.Params["reference_artifact_ids"])
+		addList(rec.Params["reference_images"])
+	}
+	if rec.Result != nil {
+		if meta, ok := rec.Result["metadata"].(map[string]any); ok && meta != nil {
+			if s, ok := meta["source_artifact_id"].(string); ok {
+				addID(s)
+			}
+			addList(meta["reference_artifact_ids"])
+		}
+	}
+	return ids
+}
+
+func resolveInputArtifactID(rec *TaskRecord) string {
+	ids := resolveAllReferenceArtifactIDs(rec)
+	if len(ids) > 0 {
+		return ids[0]
 	}
 	return ""
 }
@@ -1063,15 +1105,32 @@ func (s *Server) populateTaskListThumbnails(items []TaskRecord) {
 }
 
 func (s *Server) populateTaskPreviews(rec *TaskRecord) {
-	if rec == nil || rec.Status != "succeeded" {
+	if rec == nil {
 		return
 	}
-	inID := resolveInputArtifactID(rec)
-	if inID != "" && rec.SourceArtifactID == "" {
-		rec.SourceArtifactID = inID
+	refIDs := resolveAllReferenceArtifactIDs(rec)
+	if len(refIDs) > 0 && rec.SourceArtifactID == "" {
+		rec.SourceArtifactID = refIDs[0]
 	}
-	if rec.InputPreviewURL == "" && s.Projects != nil && inID != "" {
-		rec.InputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, inID, 1080)
+	if rec.InputPreviewURL == "" && s.Projects != nil && len(refIDs) > 0 {
+		rec.InputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, refIDs[0], 1080)
+	}
+	if len(refIDs) > 0 && len(rec.ReferencePreviews) == 0 {
+		refs := make([]TaskRefPreview, 0, len(refIDs))
+		for idx, id := range refIDs {
+			var thumb string
+			if s.Projects != nil {
+				thumb = s.Projects.LoadArtifactThumbnailDataURL(rec.ProjectID, id, 320)
+			}
+			if thumb == "" && idx == 0 && rec.InputPreviewURL != "" {
+				thumb = rec.InputPreviewURL
+			}
+			refs = append(refs, TaskRefPreview{ArtifactID: id, PreviewURL: thumb})
+		}
+		rec.ReferencePreviews = refs
+	}
+	if rec.Status != "succeeded" {
+		return
 	}
 	outID := resolveOutputArtifactID(rec)
 	if outID != "" {

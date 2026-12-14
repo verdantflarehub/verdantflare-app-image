@@ -723,34 +723,40 @@
       line-height: 1.6;
     }
     .stage-single-img {
-      width: 100%;
-      max-width: 940px;
-      max-height: 540px;
+      display: block;
+      width: auto;
+      height: auto;
+      max-width: 100%;
+      max-height: calc(100vh - 245px);
       object-fit: contain;
       border-radius: 9px;
       cursor: zoom-in;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
     }
 
-    /* Split Curtain Comparison Stage (MOSS Edit + ImageSR + FaceFusion) */
+    /* Split Curtain Comparison Stage (Tightly wraps image at any 1080p/2K/4K viewport) */
     .split-wrap {
       position: relative;
-      width: 100%;
-      max-width: 920px;
+      width: fit-content;
+      max-width: 100%;
+      margin: 0 auto;
       border-radius: 9px;
       overflow: hidden;
       background: var(--stage-bg);
       user-select: none;
       box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
     }
-    .split-wrap img {
+    .split-wrap > img {
       display: block;
-      width: 100%;
-      max-height: 520px;
+      width: auto;
+      height: auto;
+      max-width: 100%;
+      max-height: calc(100vh - 245px);
       object-fit: contain;
       background: var(--stage-bg);
     }
     .split-overlay { position: absolute; inset: 0; pointer-events: none; clip-path: inset(0 50% 0 0); }
+    .split-overlay img { display: block; width: 100%; height: 100%; object-fit: fill; }
     .split-divider { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #ffffff; box-shadow: 0 0 8px rgba(0,0,0,0.65); pointer-events: none; }
     .split-badge {
       position: absolute;
@@ -1677,8 +1683,104 @@
       }
     }
 
-    async function loadStageTask(taskId) {
+    function inferRatioPreset(w, h) {
+      if (!w || !h) return null;
+      const key = `${w}x${h}`;
+      const known = {
+        '1024x1024': '1:1',
+        '768x768': '1:1',
+        '1024x1536': '2:3',
+        '1536x1024': '3:2',
+        '768x1344': '9:16',
+        '1344x768': '16:9'
+      };
+      if (known[key]) return { ratio: known[key], size: `${w}x${h}` };
+      const r = w / h;
+      if (Math.abs(r - 16 / 9) < 0.12) return { ratio: '16:9', size: '1344x768' };
+      if (Math.abs(r - 9 / 16) < 0.12) return { ratio: '9:16', size: '768x1344' };
+      if (Math.abs(r - 3 / 2) < 0.12) return { ratio: '3:2', size: '1536x1024' };
+      if (Math.abs(r - 2 / 3) < 0.12) return { ratio: '2:3', size: '1024x1536' };
+      return { ratio: '1:1', size: '1024x1024' };
+    }
+
+    // Higgsfield-style auto-hydration: loading/selecting any task syncs its input base image(s), mode, prompt & params into the Left Rail
+    function hydrateRailFromTask(t, inUrl) {
+      if (!t) return;
+      const p = t.params || {};
+      const res = t.result || {};
+      const meta = res.metadata || {};
+
+      if (IS_MOSS) {
+        const refItems = [];
+        if (Array.isArray(t.referencePreviews) && t.referencePreviews.length > 0) {
+          t.referencePreviews.forEach((rp, idx) => {
+            if (rp && rp.artifactId) {
+              refItems.push({
+                artifactId: rp.artifactId,
+                url: rp.previewUrl || (idx === 0 ? inUrl : ''),
+                projectId: t.projectId || ''
+              });
+            }
+          });
+        } else {
+          const fallbackSrc = t.sourceArtifactId || p.source_artifact_id || meta.source_artifact_id || '';
+          if (fallbackSrc) {
+            refItems.push({ artifactId: fallbackSrc, url: inUrl || '', projectId: t.projectId || '' });
+          }
+        }
+
+        const isStrictEdit = Boolean(p.moss_mode === 'edit' || meta.moss_mode === 'edit' || p.source_artifact_id || meta.source_artifact_id);
+        studioRefs = refItems.slice(0, 3);
+        if (isStrictEdit) {
+          studioMode = 'edit';
+          editSubMode = 'edit';
+        } else if (studioRefs.length > 0) {
+          studioMode = 'create';
+        } else {
+          studioMode = 'create';
+        }
+
+        const promptStr = extractTaskPrompt(t);
+        document.getElementById('mossPromptInput').value = (promptStr && promptStr !== t.taskId) ? promptStr : '';
+        if (typeof p.negative_prompt === 'string') {
+          document.getElementById('negInput').value = p.negative_prompt;
+        }
+        if (p.steps) {
+          document.getElementById('stepsInput').value = String(p.steps);
+          document.getElementById('stepsText').textContent = `${p.steps}步`;
+        }
+        if (t.projectId) {
+          document.getElementById('projectIdInput').value = t.projectId;
+        }
+        const w = res.width || p.width || 0;
+        const h = res.height || p.height || 0;
+        const preset = inferRatioPreset(w, h);
+        if (preset) {
+          selectedRatio = preset.ratio;
+          selectedSize = preset.size;
+          document.getElementById('ratioText').textContent = selectedRatio;
+          document.getElementById('resText').textContent = (w && h) ? `${w}×${h}` : selectedSize.replace('x', '×');
+          document.querySelectorAll('#ratioPopover .ratio-mini').forEach(b => {
+            b.classList.toggle('active', b.getAttribute('data-ratio') === selectedRatio);
+          });
+        }
+        renderMossRail();
+      } else {
+        const srcId = t.sourceArtifactId || p.source_artifact_id || p.target_artifact_id || '';
+        if (srcId) document.getElementById('srcArtifactInput').value = srcId;
+        if (IS_FACE && p.source_identity_artifact_id) {
+          document.getElementById('faceIdentityInput').value = p.source_identity_artifact_id;
+        }
+        if (!IS_FACE && (t.scale || p.scale)) {
+          document.getElementById('scaleSelect').value = String(t.scale || p.scale);
+        }
+        if (t.projectId) document.getElementById('transformProjectInput').value = t.projectId;
+      }
+    }
+
+    async function loadStageTask(taskId, opts) {
       if (!taskId) return;
+      const syncRail = !opts || opts.syncRail !== false;
       activeStageTaskId = taskId;
       renderFilmstrip();
       const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
@@ -1688,7 +1790,11 @@
       const meta = res.metadata || {};
       const inUrl = t.inputPreviewUrl || res.inputPreviewUrl || res.input_preview_url || '';
       const outUrl = t.outputPreviewUrl || res.outputPreviewUrl || res.output_preview_url || '';
-      if (outUrl) hydratedPreviews.set(t.taskId, outUrl);
+      if (outUrl && !hydratedPreviews.has(t.taskId)) hydratedPreviews.set(t.taskId, outUrl);
+
+      if (syncRail) {
+        hydrateRailFromTask(t, inUrl);
+      }
 
       const seed = (meta.resolved_seed !== undefined && meta.resolved_seed !== null) ? String(meta.resolved_seed) : ((t.params && t.params.seed) ?? '');
       activeStageDetail = {
@@ -1700,6 +1806,7 @@
         dims: extractTaskDims(t),
         seed: seed ? String(seed) : '',
         artifactId: resolveArtifactId(t),
+        refs: Array.isArray(t.referencePreviews) ? t.referencePreviews : [],
         inUrl,
         outUrl
       };
@@ -1720,7 +1827,7 @@
           clearInterval(pollTimer);
           pollTimer = null;
           document.getElementById('submitStudioBtn').disabled = false;
-          await loadStageTask(taskId);
+          await loadStageTask(taskId, { syncRail: false });
         } else if (activeStageTaskId === taskId) {
           activeStageDetail = { taskId: t.taskId, status: t.status, errorCode: t.errorCode || '' };
           applyStageDisplay();
@@ -1929,10 +2036,21 @@
         case 'switch-page':
           switchPage(val);
           break;
-        case 'go-create':
+        case 'go-create': {
           studioMode = 'create';
-          switchPage('studio');
+          studioRefs = [];
+          const pBox = document.getElementById('mossPromptInput');
+          if (pBox) pBox.value = '';
+          const firstDone = allTasks.find(t => t.status === 'succeeded');
+          if (!activeStageTaskId && firstDone) {
+            activeStageTaskId = firstDone.taskId;
+            switchPage('studio');
+            loadStageTask(firstDone.taskId, { syncRail: false });
+          } else {
+            switchPage('studio');
+          }
           break;
+        }
         case 'toggle-works-layout':
           worksLayout = worksLayout === 'grid' ? 'stream' : 'grid';
           document.getElementById('worksLayoutLabel').textContent = worksLayout === 'grid' ? '网格画廊' : '大图流';
@@ -1972,11 +2090,26 @@
             if (t.projectId) document.getElementById('transformProjectInput').value = t.projectId;
           }
           switchPage('studio');
-          loadStageTask(tid);
+          loadStageTask(tid, { syncRail: false });
           break;
         }
         case 'set-studio-mode':
           studioMode = val;
+          if (IS_MOSS && val === 'edit' && studioRefs.length === 0 && activeStageDetail) {
+            if (Array.isArray(activeStageDetail.refs) && activeStageDetail.refs.length > 0) {
+              studioRefs = activeStageDetail.refs.slice(0, 3).map((rp, i) => ({
+                artifactId: rp.artifactId,
+                url: rp.previewUrl || (i === 0 ? activeStageDetail.inUrl : ''),
+                projectId: activeStageDetail.projectId || ''
+              }));
+            } else if (activeStageDetail.artifactId && activeStageDetail.outUrl) {
+              studioRefs = [{
+                artifactId: activeStageDetail.artifactId,
+                url: activeStageDetail.outUrl,
+                projectId: activeStageDetail.projectId || ''
+              }];
+            }
+          }
           renderMossRail();
           break;
         case 'set-edit-sub':
