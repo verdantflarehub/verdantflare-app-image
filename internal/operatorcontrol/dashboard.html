@@ -1238,7 +1238,7 @@
 
       if (IS_MOSS) {
         document.getElementById('railEngineTag').innerHTML = '<strong>MOSS INT8-ConvRot</strong>';
-        document.getElementById('stageHeading').textContent = '生成成片与参数详情';
+        document.getElementById('stageHeading').textContent = '输出结果';
         renderMossRail();
       } else if (IS_FACE) {
         document.getElementById('transformSrcLabel').textContent = '目标底图素材编号';
@@ -1538,7 +1538,7 @@
       studioRefs.forEach((r, idx) => {
         const tag = (isEdit && idx === 0) ? '@底图' : `@图片${idx + 1}`;
         tiles.push(`<div class="ref-tile" title="${escapeHtml(r.artifactId)}">
-          ${r.url ? `<img src="${escapeHtml(r.url)}" alt="${tag}">` : `<span class="num" style="font-size:10px;padding:4px">${escapeHtml(r.artifactId)}</span>`}
+          ${r.url ? `<img src="${escapeHtml(r.url)}" data-act="open-lightbox" alt="${tag}">` : `<span class="num" style="font-size:10px;padding:4px">${escapeHtml(r.artifactId)}</span>`}
           <span class="ref-tag-badge">${tag}</span>
           <button type="button" class="ref-del" data-act="del-ref" data-idx="${idx}" title="移除">×</button>
         </div>`);
@@ -1651,8 +1651,8 @@
       }
 
       emptyBox.hidden = true;
-      const hasBoth = Boolean(d.inUrl && d.outUrl);
-      cmpTabs.hidden = !hasBoth;
+      const allowSplit = !IS_MOSS && Boolean(d.inUrl && d.outUrl);
+      cmpTabs.hidden = !allowSplit;
       contBtn.hidden = !(d.outUrl && d.artifactId);
       metaLbl.textContent = `${d.dims ? d.dims + ' · ' : ''}${d.seed ? 'Seed ' + d.seed + ' · ' : ''}${d.taskId}`;
 
@@ -1668,7 +1668,7 @@
       document.getElementById('btnStageSplit').classList.toggle('active', stageViewMode === 'split');
       document.getElementById('btnStageIn').classList.toggle('active', stageViewMode === 'input');
 
-      if (hasBoth && stageViewMode === 'split') {
+      if (allowSplit && stageViewMode === 'split') {
         singleImg.hidden = true;
         splitBox.hidden = false;
         sliderRow.hidden = false;
@@ -1679,7 +1679,7 @@
         splitBox.hidden = true;
         sliderRow.hidden = true;
         singleImg.hidden = false;
-        singleImg.src = (hasBoth && stageViewMode === 'input') ? d.inUrl : (d.outUrl || d.inUrl);
+        singleImg.src = (allowSplit && stageViewMode === 'input') ? d.inUrl : (d.outUrl || d.inUrl);
       }
     }
 
@@ -1810,7 +1810,7 @@
         inUrl,
         outUrl
       };
-      stageViewMode = (inUrl && outUrl) ? 'split' : 'output';
+      stageViewMode = (!IS_MOSS && inUrl && outUrl) ? 'split' : 'output';
       applyStageDisplay();
     }
 
