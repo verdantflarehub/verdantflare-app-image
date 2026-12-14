@@ -40,12 +40,12 @@ func TestImageSRControlMCPDashboardAndUnifiedLedgerAndStopGate(t *testing.T) {
 	srv := newImageSRServer()
 	srv.IsStopped = func(context.Context) bool { return stopped }
 
-	// 0. Embedded v0.2.2 dual-tab Dashboard has Wujie ready(), appSDK, and #compare-stage Split Slider
+	// 0. Embedded 3-page Dashboard has Wujie ready(), appSDK, and #compare-stage Split Slider
 	wDash := httptest.NewRecorder()
 	srv.ServeHTTP(wDash, httptest.NewRequest(http.MethodGet, "/", nil))
 	dashHTML := wDash.Body.String()
 	for _, must := range []string{
-		"任务列表", "引擎监控", "图像对比卷轴",
+		"我的作品", "创建与编辑", "引擎监控", "图像对比卷轴",
 		`id="compare-stage"`, `id="compareSlider"`, `type="range"`,
 		`dashboardHost?.ready?.()`, `wProps.appSDK`,
 	} {

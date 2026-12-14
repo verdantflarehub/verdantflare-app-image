@@ -213,11 +213,17 @@ func TestMossOutputGalleryThumbnailsDetailPreviewAndPayloadCap(t *testing.T) {
 		t.Fatalf("expected non-empty outputPreviewUrl in detail response, got %q", detailRec.OutputPreviewURL)
 	}
 
-	// 3. Dashboard HTML exposes gallery-card and MOSS showcase mode
+	// 3. AuthorizeAndResolveInput also resolves .moss-output artifacts for Edit Image / Multi-Reference
+	resolved, err := srv.Projects.AuthorizeAndResolveInput(context.Background(), "u1", "org-1", "proj-gallery", artID, false)
+	if err != nil || resolved == nil || resolved.LocalPath == "" {
+		t.Fatalf("expected AuthorizeAndResolveInput to resolve .moss-output artifact %s, err=%v", artID, err)
+	}
+
+	// 4. Dashboard HTML exposes 3 independent pages (我的作品 / 创建与编辑 / 引擎监控) and Higgsfield creation/edit modes
 	wHTML := httptest.NewRecorder()
 	srv.ServeHTTP(wHTML, httptest.NewRequest(http.MethodGet, "/", nil))
 	htmlStr := wHTML.Body.String()
-	for _, want := range []string{"gallery-card", "生成成片与参数详情", "已出图", "IS_MOSS = APP_ID === 'image-moss'"} {
+	for _, want := range []string{"gallery-card", "我的作品", "创建与编辑", "创建图像", "编辑图像", "引擎监控", "已出图", "IS_MOSS = APP_ID === 'image-moss'"} {
 		if !strings.Contains(htmlStr, want) {
 			t.Fatalf("moss dashboard html missing %q", want)
 		}

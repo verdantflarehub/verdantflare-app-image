@@ -347,10 +347,25 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 		return &ResolvedInput{ProjectID: projectID, RevisionID: openSnap.RevisionID}, nil
 	}
 
-	// 1. Try shared PVC local ArtifactStore (/data/projects/image/<projectID>/<artID>.json)
+	// 1. Try shared PVC local ArtifactStore (including .moss-output handoff directory)
 	if c != nil && c.ArtifactRoot != "" {
-		metaPath := filepath.Join(c.ArtifactRoot, projectID, c.ArtifactSubdir, sourceArtifactID+".json")
-		if metaBytes, err := os.ReadFile(metaPath); err == nil {
+		candidateDirs := []string{
+			filepath.Join(c.ArtifactRoot, projectID, c.ArtifactSubdir),
+			filepath.Join(c.ArtifactRoot, projectID),
+			filepath.Join(c.ArtifactRoot, ".moss-output", projectID),
+		}
+		seenDirs := make(map[string]bool, len(candidateDirs))
+		for _, dir := range candidateDirs {
+			dir = filepath.Clean(dir)
+			if seenDirs[dir] {
+				continue
+			}
+			seenDirs[dir] = true
+			metaPath := filepath.Join(dir, sourceArtifactID+".json")
+			metaBytes, err := os.ReadFile(metaPath)
+			if err != nil {
+				continue
+			}
 			var meta struct {
 				ArtifactID string `json:"artifact_id"`
 				ProjectID  string `json:"project_id"`
@@ -358,7 +373,7 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 				SHA256     string `json:"sha256"`
 			}
 			if json.Unmarshal(metaBytes, &meta) == nil && meta.ProjectID == projectID && meta.Filename != "" {
-				contentPath := filepath.Join(c.ArtifactRoot, projectID, c.ArtifactSubdir, sourceArtifactID+"-"+filepath.Base(meta.Filename))
+				contentPath := filepath.Join(dir, sourceArtifactID+"-"+filepath.Base(meta.Filename))
 				if shaHex, _, w, h, fErr := inspectFileSHA256AndDims(contentPath); fErr == nil {
 					return &ResolvedInput{
 						ProjectID:  projectID,

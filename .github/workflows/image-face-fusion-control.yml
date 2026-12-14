@@ -20,7 +20,7 @@ concurrency:
 
 env:
   SERVICE: image-face-fusion-control
-  VERSION: 0.2.4
+  VERSION: 0.2.5
 
 jobs:
   build:

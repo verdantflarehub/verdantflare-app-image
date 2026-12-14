@@ -38,11 +38,11 @@ func TestImageOperatorsDashboardSanitizationACLAndStopGate(t *testing.T) {
 				t.Fatalf("healthz failed: %d calls=%d", wHealth.Code, rt.calls)
 			}
 
-			// 2. Embedded Web Dashboard follows §4.1-4.3 (2 tabs, 5 columns, ↻, no design codes)
+			// 2. Embedded Web Dashboard follows 3-page layout (我的作品 / 创建与编辑 / 引擎监控, 5 columns, ↻, no design codes)
 			wDash := httptest.NewRecorder()
 			srv.ServeHTTP(wDash, httptest.NewRequest(http.MethodGet, "/", nil))
 			body := wDash.Body.String()
-			for _, must := range []string{"任务列表", "引擎监控", "<th>名称</th><th>状态</th><th>资源</th><th>运行时长</th>", "↻", "每页 10 条"} {
+			for _, must := range []string{"我的作品", "创建与编辑", "引擎监控", "<th>名称</th><th>状态</th><th>资源</th><th>运行时长</th>", "↻", "每页 10 条"} {
 				if !strings.Contains(body, must) {
 					t.Fatalf("dashboard missing %q", must)
 				}
