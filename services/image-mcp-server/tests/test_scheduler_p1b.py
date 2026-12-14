@@ -30,7 +30,7 @@ def _png_bytes(w: int = 64, h: int = 64) -> bytes:
 
 
 class ImageSchedulerP1bTest(unittest.TestCase):
-    def test_moss_cold_start_binds_target_reconciles_gpu_and_uses_warm_idle_settled(self) -> None:
+    def test_moss_cold_start_binds_only_leased_gpu_and_uses_warm_idle_settled(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             artifacts = ArtifactStore(root / "artifacts")
@@ -140,7 +140,10 @@ class ImageSchedulerP1bTest(unittest.TestCase):
                                 "boot_id": "boot-5090",
                                 "supervisor_pid": 901,
                                 "supervisor_starttime_ticks": 12345,
-                                "visible_gpu_uuids": ["GPU-11111111-1111-1111-1111-111111111111"],
+                                "visible_gpu_uuids": [
+                                    "GPU-11111111-1111-1111-1111-111111111111",
+                                    "GPU-00000000-0000-0000-0000-000000000000",
+                                ],
                             },
                         },
                     )
@@ -154,7 +157,7 @@ class ImageSchedulerP1bTest(unittest.TestCase):
                     self.assertEqual(request.headers.get("x-vf-gpu-boot-id"), "boot-5090")
                     self.assertEqual(
                         request.headers.get("x-vf-gpu-uuid"),
-                        "GPU-11111111-1111-1111-1111-111111111111",
+                        "GPU-00000000-0000-0000-0000-000000000000",
                     )
                     self.assertEqual(request.headers.get("x-vf-gpu-expires-at"), "2027-01-01T00:05:00Z")
                     proof = {
@@ -221,7 +224,7 @@ class ImageSchedulerP1bTest(unittest.TestCase):
             self.assertEqual(sched_bodies["bind_target"]["pod_uid"], "pod-moss-live")
             self.assertEqual(
                 sched_bodies["bind_target"]["actual_gpu_uuids"],
-                ["GPU-11111111-1111-1111-1111-111111111111"],
+                ["GPU-00000000-0000-0000-0000-000000000000"],
             )
             self.assertEqual(sched_bodies["release"]["reclaim_mode"], "warm_idle_settled")
             self.assertTrue(sched_bodies["release"]["worker_settled"])
@@ -546,7 +549,7 @@ class ImageSchedulerP1bTest(unittest.TestCase):
                                 "message": "requested GPU topology cannot be satisfied on node",
                             },
                         )
-                    if m == "bind_topology_422":
+                    if m in ("bind_topology_422", "missing_gpu"):
                         return httpx.Response(
                             200,
                             json={
@@ -556,7 +559,10 @@ class ImageSchedulerP1bTest(unittest.TestCase):
                                 "version": 1,
                                 "attempt_id": body["attempt_id"],
                                 "stage_id": "generate",
-                                "gpu_uuids": ["GPU-00000000-0000-0000-0000-000000000000"],
+                                "gpu_uuids": [
+                                    "GPU-00000000-0000-0000-0000-000000000000" if m == "missing_gpu"
+                                    else "GPU-11111111-1111-1111-1111-111111111111"
+                                ],
                                 "expires_at": "2027-01-01T00:00:00Z",
                             },
                         )
@@ -596,6 +602,7 @@ class ImageSchedulerP1bTest(unittest.TestCase):
                         },
                     )
                 if request.url.path.endswith("/bind-target"):
+                    self.assertNotEqual(m, "missing_gpu")
                     if m == "bind_topology_422":
                         return httpx.Response(
                             422,
@@ -707,6 +714,18 @@ class ImageSchedulerP1bTest(unittest.TestCase):
             self.assertEqual(len(release_calls), 1)
             self.assertEqual(release_calls[0]["reclaim_mode"], "abort_unstarted")
             self.assertFalse(release_calls[0]["worker_settled"])
+
+            # An invisible leased GPU must never be rebound to the only visible card.
+            scenario["mode"] = "missing_gpu"
+            mem_api.scales["image-moss"] = 0
+            missing = tasks.create(project_id="proj-topo", idempotency_key="topo-missing", engine="moss-image",
+                                   model=DEFAULT_MOSS_MODEL, request_params=params)
+            with self.assertRaises(SchedulerError) as mismatch:
+                qm._execute_moss(TaskJob(missing.task_id, "proj-topo", "moss-image", "generate", params))
+            self.assertEqual(mismatch.exception.code, "TOPOLOGY_UNSATISFIABLE")
+            self.assertEqual(generate_calls["count"], 0)
+            self.assertEqual(len(release_calls), 2)
+            self.assertEqual(release_calls[-1]["reclaim_mode"], "abort_unstarted")
 
             # 3. Waitable resource contention (INSUFFICIENT_VRAM -> PENDING_LEASE_RECONCILIATION -> leased) waits and succeeds
             scenario["mode"] = "waitable_contention"

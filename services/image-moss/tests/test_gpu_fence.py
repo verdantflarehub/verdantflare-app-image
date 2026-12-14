@@ -1,9 +1,13 @@
 """Unit tests for image-moss 6-tuple GPU lease fencing, durable token sealing, and S2->S3 VRAM eviction."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+import os
+import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 import pytest
@@ -330,3 +334,78 @@ def test_r2_h1_concurrent_reclaim_vs_generate_barrier_and_r2_h3_fail_closed_pers
         t.join(timeout=5.0)
         assert gen_results == [200]
 
+
+
+@pytest.fixture
+def managed_client(configured_client, monkeypatch):
+    client, pipe, guard, _, ident = configured_client
+    monkeypatch.setenv("IMAGE_GPU_GRANT_POLICY", "require")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,0")
+    gpu_1 = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    pipe.runtime_identity = guard.identity = replace(ident, visible_gpu_uuids=(gpu_1, GPU_0))
+    pipe.settings = replace(pipe.settings, auto_start_comfyui=True)
+    pipe._comfy_runner = None
+    popen = Mock(side_effect=lambda *args, **kwargs: Mock(poll=Mock(return_value=None)))
+    monkeypatch.setattr("src.pipeline.subprocess.Popen", popen)
+    monkeypatch.setattr("src.pipeline._query_gpu_stats", lambda: {"available": True})
+    monkeypatch.setattr(pipe, "_is_comfyui_reachable", lambda: pipe._proc is not None)
+    return client, pipe, popen
+
+
+def test_managed_worker_pinned_per_request_and_reaped_before_proof(managed_client, monkeypatch):
+    client, pipe, popen = managed_client
+    workers = []
+
+    def execute(workflow, timeout):
+        workers.append(pipe._proc)
+        return PNG_1X1
+
+    monkeypatch.setattr(pipe, "_execute_workflow", execute)
+    pipe.start()
+    assert client.get("/health").json()["status"] == "healthy"
+    popen.assert_not_called()
+    for token, gpu in enumerate(reversed(pipe.runtime_identity.visible_gpu_uuids), 10):
+        headers = _grant_headers(lease_id=f"lease-{token}", token=token, gpu_uuid=gpu)
+        response = client.post("/v1/generate", headers=headers, json={"prompt": "lantern"})
+        assert response.status_code == 200, response.text
+        assert popen.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == gpu
+        assert os.environ["CUDA_VISIBLE_DEVICES"] == "1,0"
+        workers[-1].terminate.assert_called_once()
+        workers[-1].wait.assert_called_once()
+        assert pipe._proc is None and pipe.residency_state == "S3"
+        assert json.loads(response.headers["X-VF-Reclaim-Proof"])["reclaimed"]
+    assert popen.call_count == 2
+
+
+@pytest.mark.parametrize("gpu", [",", GPU_0 + "," + GPU_0, "0", "GPU-aaaaaaaa-1111-2222-3333-444444444444"])
+def test_invalid_gpu_never_starts_worker(managed_client, gpu):
+    client, _, popen = managed_client
+    response = client.post("/v1/generate", headers=_grant_headers(gpu_uuid=gpu), json={"prompt": "lantern"})
+    assert response.status_code == 403
+    popen.assert_not_called()
+
+
+def test_worker_timeout_kills_and_waits(managed_client, monkeypatch):
+    client, pipe, popen = managed_client
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.wait.side_effect = [subprocess.TimeoutExpired("worker", 10), 0]
+    popen.side_effect = None
+    popen.return_value = proc
+    monkeypatch.setattr(pipe, "_execute_workflow", Mock(side_effect=TimeoutError))
+    response = client.post("/v1/generate", headers=_grant_headers(), json={"prompt": "lantern"})
+    assert response.status_code == 504
+    proc.kill.assert_called_once()
+    assert proc.wait.call_count == 2
+    assert pipe._proc is None and pipe.active_tasks == 0
+
+
+def test_start_failure_cleans_up_without_inference(managed_client, monkeypatch):
+    client, pipe, popen = managed_client
+    popen.side_effect = OSError("cannot start")
+    execute = Mock()
+    monkeypatch.setattr(pipe, "_execute_workflow", execute)
+    response = client.post("/v1/generate", headers=_grant_headers(), json={"prompt": "lantern"})
+    assert response.status_code == 503
+    execute.assert_not_called()
+    assert pipe._extra_paths_file is None and pipe.active_tasks == 0

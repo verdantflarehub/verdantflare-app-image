@@ -6,6 +6,7 @@ import base64
 import io
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -150,11 +151,9 @@ class MossImagePipeline:
             if self.settings.auto_start_comfyui:
                 raise
 
-        if not self.settings.auto_start_comfyui or self._comfy_runner is not None:
-            return
-
+    def _start_worker(self, gpu_uuid: str | None) -> None:
         if self._is_comfyui_reachable():
-            return
+            raise MossApiError(503, "MODEL_NOT_READY", "ComfyUI port already occupied")
 
         fd, tmp_yaml = tempfile.mkstemp(prefix="moss-extra-paths-", suffix=".yaml")
         with open(fd, "w", encoding="utf-8") as f:
@@ -195,6 +194,7 @@ class MossImagePipeline:
         self._proc = subprocess.Popen(
             cmd,
             cwd=self.settings.comfyui_root,
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": gpu_uuid} if gpu_uuid else None,
         )
 
         deadline = time.monotonic() + self.settings.startup_timeout
@@ -215,8 +215,9 @@ class MossImagePipeline:
             self._proc.terminate()
             try:
                 self._proc.wait(timeout=10)
-            except Exception:
+            except subprocess.TimeoutExpired:
                 self._proc.kill()
+                self._proc.wait()
         self._proc = None
         if self._extra_paths_file is not None:
             self._extra_paths_file.unlink(missing_ok=True)
@@ -241,7 +242,9 @@ class MossImagePipeline:
                 self._last_error = str(exc)
         reachable = self._is_comfyui_reachable()
         gpu_info = _query_gpu_stats() if self._comfy_runner is None else {"available": True, "mock": True}
-        healthy = bool(self._models_verified and reachable and gpu_info.get("available", False))
+        # Managed ComfyUI starts only after admission, including on cold pods.
+        ready = self.settings.auto_start_comfyui or reachable
+        healthy = bool(self._models_verified and ready and gpu_info.get("available", False))
         return {
             "status": "healthy" if healthy else "unhealthy",
             "service": "image-moss",
@@ -258,7 +261,21 @@ class MossImagePipeline:
             "runtime_identity": self.runtime_identity.to_dict(),
         }
 
-    async def generate(self, req: GenerateRequest) -> dict[str, Any]:
+    def _run_managed(self, workflow: dict[str, Any], gpu_uuid: str | None) -> bytes:
+        try:
+            try:
+                self._start_worker(gpu_uuid)
+            except (OSError, RuntimeError) as exc:
+                raise MossApiError(503, "MODEL_NOT_READY", f"ComfyUI startup failed: {exc}") from exc
+            return self._execute_workflow(workflow, self.settings.inference_timeout)
+        finally:
+            # /free unloads models but leaves the CUDA context alive.
+            self.close()
+
+    async def generate(self, req: GenerateRequest, *, gpu_uuid: str | None = None) -> dict[str, Any]:
+        managed = self.settings.auto_start_comfyui and self._comfy_runner is None
+        if gpu_uuid and not managed and self._comfy_runner is None:
+            raise MossApiError(503, "MODEL_NOT_READY", "Cannot pin an external ComfyUI worker")
         params = validate_generate_request(
             req,
             max_pixels=self.settings.max_pixels,
@@ -362,17 +379,23 @@ class MossImagePipeline:
             async with self._lock:
                 t0 = time.perf_counter()
                 try:
-                    img_bytes = await asyncio.wait_for(
-                        asyncio.to_thread(
-                            self._execute_workflow,
-                            workflow,
-                            self.settings.inference_timeout,
-                        ),
-                        timeout=self.settings.inference_timeout + 5.0,
-                    )
-                    self._vram_loaded = True
+                    if managed:
+                        # Keep the lock until the worker exits, even on request cancellation.
+                        worker = asyncio.create_task(asyncio.to_thread(self._run_managed, workflow, gpu_uuid))
+                        try:
+                            img_bytes = await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            await worker
+                            raise
+                    else:
+                        img_bytes = await asyncio.wait_for(
+                            asyncio.to_thread(self._execute_workflow, workflow, self.settings.inference_timeout),
+                            timeout=self.settings.inference_timeout + 5.0,
+                        )
+                        self._vram_loaded = True
                 except (TimeoutError, asyncio.TimeoutError) as exc:
-                    self._interrupt_comfyui()
+                    if not managed:
+                        self._interrupt_comfyui()
                     raise MossApiError(
                         504,
                         "UPSTREAM_TIMEOUT",

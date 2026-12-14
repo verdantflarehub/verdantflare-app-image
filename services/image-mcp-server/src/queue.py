@@ -17,7 +17,7 @@ from typing import Any, Callable, Coroutine
 import httpx
 
 from .artifacts import ArtifactStore
-from .gpu_lease import GpuCoordinator, K8sApi, LeaseBusy, SchedulerLeaseClient
+from .gpu_lease import GpuCoordinator, K8sApi, LeaseBusy, SchedulerError, SchedulerLeaseClient
 from .providers.codex import CodexProvider, DEFAULT_IMAGE_MODEL
 from .providers.gemini import (
     ADVERTISED_GEMINI_MODELS,
@@ -2187,14 +2187,23 @@ class TaskQueueManager:
                     if isinstance(hd.get("runtime_identity"), dict):
                         post_ident = dict(hd["runtime_identity"])
                     post_vis = tuple(str(u) for u in (post_ident.get("visible_gpu_uuids") or ()) if u)
+                    # Pod visibility is a candidate set, not the worker's execution target.
+                    assigned = grant.assigned_gpu_uuids
+                    if len(assigned) != 1 or assigned[0] not in post_vis:
+                        raise SchedulerError(
+                            "TOPOLOGY_UNSATISFIABLE", "MOSS requires one visible leased GPU", 422
+                        )
                     need_bind = (
                         k8s_slots > 0
                         or not grant.is_target_bound
                         or (post_ident.get("pod_uid") and post_ident.get("pod_uid") != grant.pod_uid)
-                        or (post_vis and grant.assigned_gpu_uuids and post_vis != grant.assigned_gpu_uuids)
+                        or post_ident.get("container_id") != grant.container_id
+                        or post_ident.get("boot_id") != grant.boot_id
                     )
                     if need_bind:
-                        self.scheduler.bind_target(grant, runtime_identity=post_ident)
+                        self.scheduler.bind_target(
+                            grant, runtime_identity={**post_ident, "visible_gpu_uuids": assigned}
+                        )
                         target_bound = True
                 self.tasks.update_status(job.task_id, "running", phase="generating")
                 primary_ref_id = (

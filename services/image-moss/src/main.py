@@ -104,8 +104,8 @@ async def generate_image(req: GenerateRequest, request: Request):
     grant = gpu_guard.validate_request(request.headers)
     unheadered_exec_id = gpu_guard.begin_unheadered_execution() if grant is None else None
     try:
-        result = await pipeline.generate(req)
-    except Exception:
+        result = await pipeline.generate(req, gpu_uuid=grant.gpu_uuids[0] if grant else None)
+    except (Exception, asyncio.CancelledError):
         if unheadered_exec_id is not None:
             gpu_guard.end_unheadered_execution(unheadered_exec_id)
         if grant is not None:

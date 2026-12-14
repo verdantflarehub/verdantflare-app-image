@@ -17,7 +17,7 @@ import uuid
 
 
 _CONTAINER_ID_RE = re.compile(r"([0-9a-f]{64})")
-_GPU_UUID_RE = re.compile(r"^GPU-[0-9a-fA-F-]{36}$")
+_GPU_UUID_RE = re.compile(r"^GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 
 
 def normalize_container_id(raw: str) -> str:
@@ -504,11 +504,10 @@ class LeaseFenceGuard:
         if boot_id and boot_id != self.identity.boot_id:
             raise LeaseFenceError(403, "BOOT_ID_MISMATCH", "Node boot_id mismatch")
 
-        granted_gpus = tuple(u.strip() for u in gpu_uuid_raw.split(",") if u.strip())
-        if granted_gpus and visible_gpus:
-            for g in granted_gpus:
-                if g not in visible_gpus:
-                    raise LeaseFenceError(403, "GPU_UUID_MISMATCH", f"Granted GPU {g!r} not in visible GPUs")
+        if not _GPU_UUID_RE.fullmatch(gpu_uuid_raw):
+            raise LeaseFenceError(403, "GPU_UUID_MISMATCH", "MOSS requires one GPU UUID")
+        if visible_gpus and gpu_uuid_raw not in visible_gpus:
+            raise LeaseFenceError(403, "GPU_UUID_MISMATCH", f"Granted GPU {gpu_uuid_raw!r} not in visible GPUs")
 
         expires_epoch = parse_expires_epoch(expires_raw)
         if expires_raw and expires_epoch is None:
@@ -553,7 +552,7 @@ class LeaseFenceGuard:
             pod_uid=pod_uid or self.identity.pod_uid,
             container_id=container_id or self.identity.container_id,
             boot_id=boot_id or self.identity.boot_id,
-            gpu_uuids=granted_gpus,
+            gpu_uuids=(gpu_uuid_raw,),
             expires_epoch=expires_epoch,
             exec_id=exec_id,
         )
