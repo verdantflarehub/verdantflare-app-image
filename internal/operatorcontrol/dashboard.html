@@ -67,7 +67,7 @@
     }
     .textarea { height: auto; min-height: 68px; padding: 8px 11px; resize: vertical; width: 100%; }
     .input:focus, .select:focus, .textarea:focus { outline: none; border-color: var(--accent); }
-    .btn { cursor: pointer; font-weight: 500; display: inline-flex; align-items: center; gap: 5px; }
+    .btn { cursor: pointer; font-weight: 500; display: inline-flex; align-items: center; gap: 5px; text-decoration: none; }
     .btn:hover { background: var(--panel-hover); border-color: var(--line-strong); }
     .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
     html[data-theme="dark"] .btn.primary { color: #0d1410; }
@@ -180,28 +180,28 @@
       <p class="sub">{{SUBTITLE}}</p>
     </div>
     <div class="tabs" role="tablist" aria-label="视图切换">
-      <button type="button" class="tab active" id="tabTasks" onclick="switchTab('tasks')">任务列表</button>
-      <button type="button" class="tab" id="tabEngine" onclick="switchTab('engine')">引擎监控</button>
+      <button type="button" class="tab active" id="tabTasks" data-act="switch-tab" data-val="tasks">任务列表</button>
+      <button type="button" class="tab" id="tabEngine" data-act="switch-tab" data-val="engine">引擎监控</button>
     </div>
   </header>
   <div id="stopBanner" class="banner" role="alert">当前应用已停止，暂停受理新任务。</div>
 
   <section id="viewTasks">
     <div class="toolbar">
-      <input id="qInput" class="input" style="min-width:210px" type="search" placeholder="搜索提示词或任务号" oninput="renderTaskItems()">
+      <input id="qInput" class="input" style="min-width:210px" type="search" placeholder="搜索提示词或任务号">
       <div class="chip-group" role="group" aria-label="状态筛选">
-        <button type="button" class="chip active" id="stAll" onclick="setStatusFilter('all')">全部</button>
-        <button type="button" class="chip" id="stDone" onclick="setStatusFilter('succeeded')">已出图</button>
-        <button type="button" class="chip" id="stActive" onclick="setStatusFilter('active')">进行中</button>
-        <button type="button" class="chip" id="stFail" onclick="setStatusFilter('failed')">失败</button>
+        <button type="button" class="chip active" id="stAll" data-act="status-filter" data-val="all">全部</button>
+        <button type="button" class="chip" id="stDone" data-act="status-filter" data-val="succeeded">已出图</button>
+        <button type="button" class="chip" id="stActive" data-act="status-filter" data-val="active">进行中</button>
+        <button type="button" class="chip" id="stFail" data-act="status-filter" data-val="failed">失败</button>
       </div>
-      <select id="srcFilter" class="select" onchange="renderTaskItems()">
+      <select id="srcFilter" class="select">
         <option value="all">全部来源</option>
         <option value="ui">UI 试跑</option>
         <option value="mcp">MCP 调用</option>
       </select>
-      <button type="button" class="btn" onclick="loadTasks()">刷新</button>
-      <button type="button" class="btn primary" id="newTaskBtn" onclick="toggleNewTask()">+ 新建任务</button>
+      <button type="button" class="btn" data-act="reload-tasks">刷新</button>
+      <button type="button" class="btn primary" id="newTaskBtn" data-act="toggle-new">＋ 新建任务</button>
       <span class="toolbar-spacer"></span>
       <span id="taskSummaryStat" class="summary-stat"></span>
     </div>
@@ -209,7 +209,7 @@
     <div id="newTaskPanel" class="panel compare-stage" hidden>
       <div class="panel-head">
         <span id="newTaskTitle">新建试跑任务</span>
-        <button type="button" class="btn" onclick="toggleNewTask()">收起</button>
+        <button type="button" class="btn" data-act="toggle-new">收起</button>
       </div>
       <div id="newTaskMossFields" hidden>
         <div style="margin-bottom:8px">
@@ -224,7 +224,7 @@
             <option value="768x1344">768 × 1344 (9:16 竖屏)</option>
             <option value="1344x768">1344 × 768 (16:9 横屏)</option>
           </select>
-          <button type="button" class="btn primary" onclick="submitNewTask()">立即生成</button>
+          <button type="button" class="btn primary" data-act="submit-new">立即生成</button>
         </div>
       </div>
       <div id="newTaskTransformFields" class="toolbar" style="margin-bottom:0" hidden>
@@ -236,7 +236,7 @@
           <option value="4">4x 超分</option>
           <option value="1">1x 细节增强</option>
         </select>
-        <button type="button" class="btn primary" onclick="submitNewTask()">立即提交</button>
+        <button type="button" class="btn primary" data-act="submit-new">立即提交</button>
       </div>
     </div>
 
@@ -245,23 +245,23 @@
         <span>生成成片与参数详情</span>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <div class="tabs" id="mossImageSwitch" hidden>
-            <button type="button" class="tab active" id="mossViewOut" onclick="setMossView('output')">生成成片</button>
-            <button type="button" class="tab" id="mossViewRef" onclick="setMossView('input')">参考输入</button>
+            <button type="button" class="tab active" id="mossViewOut" data-act="moss-view" data-val="output">生成成片</button>
+            <button type="button" class="tab" id="mossViewRef" data-act="moss-view" data-val="input">参考输入</button>
           </div>
-          <button type="button" class="btn" id="mossReuseBtn" onclick="reuseSelectedPrompt()" hidden>同词再跑</button>
+          <button type="button" class="btn" id="mossReuseBtn" data-act="reuse-prompt" hidden>同词再跑</button>
           <a id="mossDownloadLink" class="btn" download hidden>下载 PNG</a>
         </div>
       </div>
       <div id="mossEmpty" class="sub">点击下方任意已出图卡片即可查看高清成片、提示词与生成参数。</div>
       <div id="mossActive" class="moss-showcase" hidden>
         <div class="moss-frame">
-          <img id="mossPreviewImg" alt="生成成片预览" onclick="openLightbox(this.src)">
+          <img id="mossPreviewImg" data-act="open-lightbox" alt="生成成片预览">
         </div>
         <div class="moss-details">
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
               <span class="sub" style="font-weight:600">画面提示词 (Prompt)</span>
-              <button type="button" class="btn" style="height:25px;padding:0 8px;font-size:11.5px" onclick="copySelectedPrompt()">复制提示词</button>
+              <button type="button" class="btn" id="copyPromptBtn" style="height:25px;padding:0 8px;font-size:11.5px" data-act="copy-prompt">复制提示词</button>
             </div>
             <div id="mossPromptText" class="prompt-box">-</div>
           </div>
@@ -281,9 +281,9 @@
       <div class="panel-head">
         <span id="compareStageTitle">图像对比卷轴</span>
         <div class="tabs">
-          <button type="button" class="tab active" id="cmpModeSplit" onclick="setCompareMode('split')">分屏卷轴对比</button>
-          <button type="button" class="tab" id="cmpModeInput" onclick="setCompareMode('input')">输入原图</button>
-          <button type="button" class="tab" id="cmpModeOutput" onclick="setCompareMode('output')">输出结果</button>
+          <button type="button" class="tab active" id="cmpModeSplit" data-act="compare-mode" data-val="split">分屏卷轴对比</button>
+          <button type="button" class="tab" id="cmpModeInput" data-act="compare-mode" data-val="input">输入原图</button>
+          <button type="button" class="tab" id="cmpModeOutput" data-act="compare-mode" data-val="output">输出结果</button>
         </div>
       </div>
       <div id="compareEmpty" class="sub">选择下方已出图任务即可对比输入原图与输出成片细节。</div>
@@ -300,7 +300,7 @@
         </div>
         <div class="split-controls" id="compareSliderRow">
           <span class="sub">原图</span>
-          <input id="compareSlider" class="split-range" type="range" min="0" max="100" value="50" aria-label="前后图像分屏对比滑块" oninput="updateSplitPosition(this.value)">
+          <input id="compareSlider" class="split-range" type="range" min="0" max="100" value="50" aria-label="前后图像分屏对比滑块">
           <span class="sub" id="comparePctLabel">50%</span>
           <span class="sub">成片</span>
         </div>
@@ -320,7 +320,7 @@
       <div class="panel">
         <div class="panel-head">
           <span>工作负载</span>
-          <button type="button" class="icon-btn" title="刷新" aria-label="刷新" onclick="loadEngine()">↻</button>
+          <button type="button" class="icon-btn" title="刷新" aria-label="刷新" data-act="reload-engine">↻</button>
         </div>
         <table>
           <thead>
@@ -335,15 +335,15 @@
         <div class="pager">
           <span id="eventPageInfo">第 1 / 1 页 · 每页 10 条</span>
           <div>
-            <button type="button" class="btn" onclick="stepEvents(-1)">上一页</button>
-            <button type="button" class="btn" onclick="stepEvents(1)">下一页</button>
+            <button type="button" class="btn" data-act="step-events" data-val="-1">上一页</button>
+            <button type="button" class="btn" data-act="step-events" data-val="1">下一页</button>
           </div>
         </div>
       </div>
       <div class="panel">
         <div class="panel-head">
           <span>日志</span>
-          <select id="logContainer" class="select" onchange="loadLogs()">
+          <select id="logContainer" class="select">
             <option value="control">{{APP_ID}}-control</option>
             <option value="engine">{{APP_ID}}</option>
           </select>
@@ -353,7 +353,7 @@
     </div>
   </section>
 
-  <div id="lightbox" class="lightbox" hidden onclick="closeLightbox()">
+  <div id="lightbox" class="lightbox" data-act="close-lightbox" hidden>
     <img id="lightboxImg" alt="原尺寸成片预览">
   </div>
 
@@ -602,6 +602,11 @@
     function copySelectedPrompt() {
       if (!selectedTaskDetail || !selectedTaskDetail.prompt) return;
       try { navigator.clipboard.writeText(selectedTaskDetail.prompt); } catch (_) {}
+      const btn = document.getElementById('copyPromptBtn');
+      if (btn) {
+        btn.textContent = '已复制';
+        setTimeout(() => { btn.textContent = '复制提示词'; }, 1200);
+      }
     }
 
     function reuseSelectedPrompt() {
@@ -826,7 +831,7 @@
           thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>正在排队或生成中</span></div>`;
         }
 
-        return `<article class="gallery-card${sel}" data-task-id="${escapeHtml(t.taskId)}" onclick="selectTask('${escapeHtml(t.taskId)}')">
+        return `<article class="gallery-card${sel}" data-act="select-task" data-task-id="${escapeHtml(t.taskId)}">
           <div class="${thumbCls}">
             ${thumbInner}
             <span class="pill-overlay pill-status ${st.cls}">${escapeHtml(st.text)}</span>
@@ -890,8 +895,8 @@
           <td>${escapeHtml(s.resourcesSummary || 'CPU 500m · 内存 4 GiB · GPU 1 卡')}</td>
           <td>${escapeHtml(s.uptime || '-')}</td>
           <td class="right">${running
-            ? '<button class="icon-btn danger" title="缩容至 0 并释放显存" onclick="engineAct(\'reclaim\')">■</button>'
-            : '<button class="icon-btn" title="启动" onclick="engineAct(\'warm\')">▶</button>'}</td>
+            ? '<button type="button" class="icon-btn danger" title="缩容至 0 并释放显存" data-act="engine-act" data-val="reclaim">■</button>'
+            : '<button type="button" class="icon-btn" title="启动" data-act="engine-act" data-val="warm">▶</button>'}</td>
         </tr>`;
       }
       if (ev.ok && ev.data) { allEvents = ev.data.items || []; renderEvents(); }
@@ -911,6 +916,35 @@
       }
       setTimeout(loadEngine, 350);
     }
+
+    // Wujie ShadowDOM-safe delegated event bindings (zero inline onclick global scope bleed)
+    document.addEventListener('click', e => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
+      if (!el) return;
+      const act = el.getAttribute('data-act');
+      const val = el.getAttribute('data-val') || '';
+      switch (act) {
+        case 'switch-tab': switchTab(val); break;
+        case 'status-filter': setStatusFilter(val); break;
+        case 'reload-tasks': loadTasks(); break;
+        case 'toggle-new': toggleNewTask(); break;
+        case 'submit-new': submitNewTask(); break;
+        case 'select-task': selectTask(el.getAttribute('data-task-id') || ''); break;
+        case 'moss-view': setMossView(val); break;
+        case 'copy-prompt': copySelectedPrompt(); break;
+        case 'reuse-prompt': reuseSelectedPrompt(); break;
+        case 'open-lightbox': openLightbox(el.getAttribute('src') || ''); break;
+        case 'close-lightbox': closeLightbox(); break;
+        case 'compare-mode': setCompareMode(val); break;
+        case 'reload-engine': loadEngine(); break;
+        case 'step-events': stepEvents(Number(val) || 0); break;
+        case 'engine-act': engineAct(val); break;
+      }
+    });
+    document.getElementById('qInput').addEventListener('input', renderTaskItems);
+    document.getElementById('srcFilter').addEventListener('change', renderTaskItems);
+    document.getElementById('compareSlider').addEventListener('input', e => updateSplitPosition(e.target.value));
+    document.getElementById('logContainer').addEventListener('change', loadLogs);
 
     bindThemeSync();
     initOperatorModeUI();
