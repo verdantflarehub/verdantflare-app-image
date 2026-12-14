@@ -6,11 +6,21 @@
   <title>Image MCP · VerdantFlare Image Station</title>
   <script>
     (function() {
-      var p = new URLSearchParams(location.search);
-      var t = p.get('theme') || 'light';
-      document.documentElement.dataset.theme = t;
-      if (p.get('embed') === '1' && window.parent !== window) {
+      if (window.$wujie && window.$wujie.props && window.$wujie.props.appSDK) {
         document.documentElement.dataset.embedded = 'true';
+        try {
+          var wt = window.$wujie.props.appSDK.theme && window.$wujie.props.appSDK.theme.get
+            ? window.$wujie.props.appSDK.theme.get()
+            : 'light';
+          document.documentElement.dataset.theme = wt === 'dark' ? 'dark' : 'light';
+        } catch (_) {}
+      } else {
+        var p = new URLSearchParams(location.search);
+        var t = p.get('theme') || 'light';
+        document.documentElement.dataset.theme = t;
+        if (p.get('embed') === '1' && window.parent !== window) {
+          document.documentElement.dataset.embedded = 'true';
+        }
       }
     })();
   </script>
@@ -1151,6 +1161,34 @@
       flex-wrap: wrap;
     }
 
+    .btn-open-operator {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: var(--selected);
+      color: var(--accent);
+      border: 1px solid rgba(8, 126, 96, 0.30);
+      transition: all 0.14s ease;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .btn-open-operator:hover {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+
+    html[data-theme="dark"] .btn-open-operator:hover,
+    body[data-theme="dark"] .btn-open-operator:hover {
+      color: #0d1410;
+    }
+
     .deck-card h3 {
       font-size: 15px;
       font-weight: 700;
@@ -2027,21 +2065,42 @@
   <script>
     "use strict";
 
-    // Detect Studio OS Embed Environment
-    const isEmbedded = new URLSearchParams(location.search).get('embed') === '1' && window.parent !== window;
+    // Detect Studio OS Wujie Host Bridge or Legacy Embed Environment
+    const wujieProps = window.$wujie?.props;
+    const wujieSDK = (wujieProps && wujieProps.appSDK) ? wujieProps.appSDK : null;
+    const wujieHost = (wujieProps && wujieProps.dashboardHost) ? wujieProps.dashboardHost : null;
+    const isWujie = Boolean(wujieSDK && wujieHost);
+    const isLegacyIframe = !isWujie && new URLSearchParams(location.search).get('embed') === '1' && window.parent !== window;
+    const isEmbedded = isWujie || isLegacyIframe;
     window.studioEmbedded = isEmbedded;
+    window.studioAppSDK = wujieSDK;
     const viewEpoch = new URLSearchParams(location.search).get('view');
-    const hostOrigin = isEmbedded ? new URL(location.href).origin : '';
+    const hostOrigin = isLegacyIframe ? new URL(location.href).origin : '';
     let hostResizeObserver = null;
+    let wujieHidden = false;
+    let wujieRouteRevision = -1;
+    let stopWujieTheme = null;
+    let stopWujieNav = null;
+    let stopWujieLife = null;
+    let stopWujieContentPrefs = null;
     let nextViewportId = 0;
     const viewportRequests = new Map();
+
+    function applyStudioTheme(rawTheme) {
+      const t = rawTheme === 'dark' ? 'dark' : 'light';
+      document.documentElement.dataset.theme = t;
+      document.body.dataset.theme = t;
+      const themeText = document.getElementById('themeToggleText');
+      if (themeText) themeText.textContent = t === 'light' ? '深色模式' : '浅色模式';
+    }
 
     if (isEmbedded) {
       document.documentElement.dataset.embedded = 'true';
       document.body.dataset.embedded = 'true';
-      const initialTheme = new URLSearchParams(location.search).get('theme') || 'light';
-      document.documentElement.dataset.theme = initialTheme;
-      document.body.dataset.theme = initialTheme;
+      const initialTheme = isWujie
+        ? (wujieSDK.theme?.get?.() || 'light')
+        : (new URLSearchParams(location.search).get('theme') || 'light');
+      applyStudioTheme(initialTheme);
 
       // Simplify tab labels in embedded mode (like Video MCP)
       document.querySelectorAll('.tab-item').forEach(el => {
@@ -2057,7 +2116,11 @@
         // Measure content, never the iframe viewport: it must shrink after tab changes.
         const h = Math.ceil(document.body.getBoundingClientRect().height);
         if (h > 0) {
-          parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'resize', height: h }, hostOrigin);
+          if (isWujie) {
+            wujieHost.resize?.(h);
+          } else {
+            parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'resize', height: h }, hostOrigin);
+          }
         }
       }
       window.notifyHostHeight = notifyHostHeight;
@@ -2067,48 +2130,70 @@
         hostResizeObserver = new ResizeObserver(() => notifyHostHeight());
         hostResizeObserver.observe(document.body);
       }
-      window.addEventListener('wheel', e => {
-        if (e.target.closest('textarea, select, input')) return;
-        parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'wheel', deltaY: e.deltaY }, hostOrigin);
-      }, { passive: true });
+      if (isLegacyIframe) {
+        window.addEventListener('wheel', e => {
+          if (e.target.closest('textarea, select, input')) return;
+          parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'wheel', deltaY: e.deltaY }, hostOrigin);
+        }, { passive: true });
+      }
     }
 
-    // Studio PostMessage RPC Client
+    // Studio PostMessage RPC Client (legacy fallback only)
     let nextReqId = 0;
     const pendingReqs = new Map();
 
-    window.studioRequest = (path, options = {}) => new Promise((resolve, reject) => {
-      const id = ++nextReqId;
-      const timer = setTimeout(() => {
-        pendingReqs.delete(id);
-        reject(new Error('Image MCP 请求超时，请重新连接。'));
-      }, 95000);
-      pendingReqs.set(id, { resolve, reject, timer });
-      let reqBody = options.body;
-      if (reqBody && typeof reqBody === 'object') {
-        reqBody = JSON.stringify(reqBody);
+    if (isLegacyIframe) {
+      window.studioRequest = (path, options = {}) => new Promise((resolve, reject) => {
+        const id = ++nextReqId;
+        const timer = setTimeout(() => {
+          pendingReqs.delete(id);
+          reject(new Error('Image MCP 请求超时，请重新连接。'));
+        }, 95000);
+        pendingReqs.set(id, { resolve, reject, timer });
+        let reqBody = options.body;
+        if (reqBody && typeof reqBody === 'object') {
+          reqBody = JSON.stringify(reqBody);
+        }
+        parent.postMessage({
+          channel: 'vf-image',
+          view: viewEpoch,
+          type: 'request',
+          id,
+          path,
+          method: options.method || 'GET',
+          body: reqBody
+        }, hostOrigin);
+      });
+    }
+
+    function toWujieAppPath(rawPath) {
+      const s = String(rawPath || '').trim();
+      const taskMatch = /^(?:\/dashboard)?\/tasks\/([a-zA-Z0-9_-]+)(?:#tasks)?$/.exec(s);
+      if (taskMatch) return '/tasks/' + taskMatch[1];
+      if (s.includes('#')) {
+        const hashNav = s.split('#')[1] || 'tasks';
+        if (hashNav === 'models' || hashNav === 'mcp') return '/' + hashNav;
+        return '/tasks';
       }
-      parent.postMessage({
-        channel: 'vf-image',
-        view: viewEpoch,
-        type: 'request',
-        id,
-        path,
-        method: options.method || 'GET',
-        body: reqBody
-      }, hostOrigin);
-    });
+      if (s === '/models' || s === '/mcp' || s === '/tasks') return s;
+      return '/tasks';
+    }
 
     window.studioNavigate = path => {
-      if (isEmbedded) {
+      if (isWujie) {
+        const targetPath = toWujieAppPath(path);
+        void wujieSDK.navigation?.request?.({ target: 'app', path: targetPath })?.catch?.(() => {});
+        return;
+      }
+      if (isLegacyIframe) {
         parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'navigate', path }, hostOrigin);
       }
     };
 
     // Listen to Parent Studio OS Messages
-    let hostIncludeNsfw = false;
+    let hostIncludeNsfw = Boolean(isWujie && wujieSDK.contentPreferences?.get?.()?.includeNsfw);
     window.addEventListener('message', e => {
-      if (!isEmbedded || e.source !== parent || e.origin !== hostOrigin || e.data?.channel !== 'vf-studio') return;
+      if (!isLegacyIframe || e.source !== parent || e.origin !== hostOrigin || e.data?.channel !== 'vf-studio') return;
       const d = e.data;
 
       if (d.type === 'contentPreferences') {
@@ -2124,11 +2209,7 @@
 
       // Theme Synchronization
       if (d.type === 'theme') {
-        const t = d.theme === 'light' ? 'light' : 'dark';
-        document.documentElement.dataset.theme = t;
-        document.body.dataset.theme = t;
-        const themeText = document.getElementById('themeToggleText');
-        if (themeText) themeText.textContent = t === 'light' ? '深色模式' : '浅色模式';
+        applyStudioTheme(d.theme);
         return;
       }
 
@@ -2150,9 +2231,9 @@
       }
     });
 
-    // Notify Parent Ready
+    // Notify Parent Ready (legacy iframe; Wujie ready() fires after initial route/DOM setup)
     function notifyReady() {
-      if (isEmbedded) {
+      if (isLegacyIframe) {
         parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'ready' }, hostOrigin);
       }
     }
@@ -2163,9 +2244,77 @@
     }
     window.addEventListener('load', notifyReady);
 
+    function decodeBase64ToBytes(b64) {
+      const bin = atob(String(b64 || ''));
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return arr;
+    }
+
+    async function wujieAppRequest(method, path, body) {
+      const req = { method, path };
+      if (body !== undefined) req.body = body;
+      const res = await wujieSDK.app.request(req);
+      if (res.status < 200 || res.status >= 300) {
+        const err = new Error('API ' + res.status);
+        err.status = res.status;
+        err.code = res.data?.code || ('HTTP_' + res.status);
+        throw err;
+      }
+      return res.data;
+    }
+
     // Universal API Request Wrapper
     async function requestApi(path, options = {}) {
-      if (isEmbedded && window.studioRequest) {
+      if (isWujie) {
+        const method = String(options.method || 'GET').toUpperCase();
+        if (options.blob) {
+          const thumbMatch = /^\/artifacts\/([^/?#]+)\/thumbnail(?:\?edge=(320|640))?$/.exec(path);
+          if (thumbMatch) {
+            const artId = decodeURIComponent(thumbMatch[1]);
+            const edge = thumbMatch[2] || '320';
+            const data = await wujieAppRequest('GET', `/api/artifacts/${encodeURIComponent(artId)}/thumbnail/${edge}`);
+            return new Blob([decodeBase64ToBytes(data?.data_b64)], { type: data?.media_type || 'image/webp' });
+          }
+          const contentMatch = /^\/artifacts\/([^/?#]+)\/content$/.exec(path);
+          if (contentMatch) {
+            const artId = decodeURIComponent(contentMatch[1]);
+            const first = await wujieAppRequest('GET', `/api/artifacts/${encodeURIComponent(artId)}/chunk/0`);
+            const totalChunks = Math.max(1, Number(first?.total_chunks) || 1);
+            const byteParts = [decodeBase64ToBytes(first?.data_b64)];
+            for (let idx = 1; idx < totalChunks; idx++) {
+              const part = await wujieAppRequest('GET', `/api/artifacts/${encodeURIComponent(artId)}/chunk/${idx}`);
+              byteParts.push(decodeBase64ToBytes(part?.data_b64));
+            }
+            return new Blob(byteParts, { type: first?.media_type || 'image/png' });
+          }
+        }
+        if (method === 'GET' && (path === '/api/tasks' || path.startsWith('/api/tasks?'))) {
+          const qIndex = path.indexOf('?');
+          if (qIndex >= 0) {
+            const params = Object.fromEntries(new URLSearchParams(path.slice(qIndex + 1)).entries());
+            try {
+              return await wujieAppRequest('POST', '/api/tasks/query', params);
+            } catch (err) {
+              if (err?.status === 403 || err?.code === 'DASHBOARD_DENIED') {
+                return await wujieAppRequest('GET', '/api/tasks');
+              }
+              throw err;
+            }
+          }
+          return await wujieAppRequest('GET', '/api/tasks');
+        }
+        let cleanPath = path.split('?')[0];
+        if (cleanPath === '/api/tasks/_cleanup/delete') {
+          cleanPath = '/api/tasks/cleanup';
+        }
+        let parsedBody = options.body;
+        if (typeof parsedBody === 'string' && parsedBody.length > 0) {
+          parsedBody = JSON.parse(parsedBody);
+        }
+        return await wujieAppRequest(method, cleanPath, method === 'GET' ? undefined : parsedBody);
+      }
+      if (isLegacyIframe && window.studioRequest) {
         const res = await window.studioRequest(path, options);
         if (!res.ok) throw new Error('API ' + res.status);
         return options.blob ? res.blob() : res.json();
@@ -2341,12 +2490,31 @@
     let galleryTaskKeys = new Map();
     let detailReturnFocus = null, detailReturnScroll = 0, detailEpoch = 0;
     let pendingDetailId = '';
-    function applyImageRoute(path) {
-      const match = /^\/dashboard\/tasks\/([a-zA-Z0-9_-]+)(?:#tasks)?$/.exec(path);
+    function applyImageRoute(rawPath) {
+      let path = String(rawPath || '').trim();
+      if (!path || path === '/') path = '/tasks';
+      if (path.startsWith('/apps/image-mcp/')) {
+        path = '/' + path.slice('/apps/image-mcp/'.length);
+      } else if (path === '/apps/image-mcp') {
+        path = '/tasks';
+      }
+      const cleanNoQuery = path.split('?')[0];
+      const match = /^(?:\/dashboard)?\/tasks\/([a-zA-Z0-9_-]+)(?:#tasks)?$/.exec(cleanNoQuery);
       if (match) {
         pendingDetailId = match[1];
         if (activeTask?.id !== pendingDetailId) void openInspector(pendingDetailId, false);
-      } else if (/^\/dashboard(?:#(?:tasks|models|mcp))?$/.test(path)) {
+        return;
+      }
+      if (/^\/(tasks|models|mcp)$/.test(cleanNoQuery)) {
+        const nav = cleanNoQuery.slice(1);
+        const tasksRoute = nav === 'tasks';
+        if (tasksRoute && !pendingDetailId && !activeTask && document.getElementById('view-tasks').classList.contains('active')) return;
+        pendingDetailId = '';
+        if (document.body.classList.contains('inspecting') && tasksRoute) void closeInspector(true, false);
+        else switchView(nav, false);
+        return;
+      }
+      if (/^\/dashboard(?:#(?:tasks|models|mcp))?$/.test(path)) {
         const tasksRoute = !path.includes('#') || path.endsWith('#tasks');
         // Host acknowledgement must not cancel the return's pending scroll restore.
         if (tasksRoute && !pendingDetailId && !activeTask && document.getElementById('view-tasks').classList.contains('active')) return;
@@ -3143,14 +3311,28 @@
       previewRevision++;
       for (const item of previewPending.values()) { clearTimeout(item.timer); item.resolve(); }
       previewPending.clear(); previewFocus.clear();
-      if (isEmbedded) parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'media-close' }, hostOrigin);
+      if (isWujie) {
+        wujieSDK.media?.close?.();
+      } else if (isLegacyIframe) {
+        parent.postMessage({ channel: 'vf-image', view: viewEpoch, type: 'media-close' }, hostOrigin);
+      }
     }
     async function openHostPreview(url, title) {
       const revision = ++previewRevision, focus = document.activeElement;
       const blob = previewBlobs.get(url);
       if (!blob) throw Error('图片尚未准备好，请重试。');
       const bytes = await blob.arrayBuffer();
-      if (revision !== previewRevision || disposed || !activeTask || document.hidden) return;
+      if (revision !== previewRevision || disposed || !activeTask || document.hidden || wujieHidden) return;
+      if (isWujie) {
+        if (!wujieSDK.media?.preview) throw Error('MEDIA_PREVIEW_UNSUPPORTED');
+        await wujieSDK.media.preview({
+          bytes,
+          mime: blob.type || 'image/png',
+          title: title || '图像预览'
+        });
+        if (focus?.isConnected && activeTask) focus.focus({ preventScroll: true });
+        return;
+      }
       const id = ++previewRequestId;
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => { previewPending.delete(id); previewFocus.delete(id); reject(Error('图片预览超时，请重试。')); }, 15000);
@@ -3159,7 +3341,7 @@
       });
     }
     window.addEventListener('message', e => {
-      if (!isEmbedded || e.source !== parent || e.origin !== hostOrigin || e.data?.channel !== 'vf-studio') return;
+      if (!isLegacyIframe || e.source !== parent || e.origin !== hostOrigin || e.data?.channel !== 'vf-studio') return;
       const d = e.data;
       if (d.type === 'media-result' && previewPending.has(d.id)) {
         const item = previewPending.get(d.id); previewPending.delete(d.id); clearTimeout(item.timer);
@@ -3174,7 +3356,11 @@
     let zoomScale = 1, zoomTx = 0, zoomTy = 0, isZoomDragging = false, zoomStartX = 0, zoomStartY = 0;
     function openZoomModal(src, label) {
       if (!src) return;
-      if (isEmbedded) {
+      if (isWujie && wujieSDK.media?.preview) {
+        openHostPreview(src, label).catch(error => { document.getElementById('inspResultStatusText').textContent = error.message; });
+        return;
+      }
+      if (isLegacyIframe) {
         openHostPreview(src, label).catch(error => { document.getElementById('inspResultStatusText').textContent = error.message; });
         return;
       }
@@ -3537,6 +3723,7 @@
       });
     }
     function captureViewport() {
+      if (isWujie) return Promise.resolve(Number(wujieHost.getScroll?.() || 0));
       if (!isEmbedded) return Promise.resolve(window.scrollY);
       return new Promise(resolve => {
         const captureId = ++nextViewportId;
@@ -3631,7 +3818,9 @@
       inspectorDrawer.hidden = false;
       inspectorDrawer.classList.add("open");
       inspectorDrawer.inert = false;
-      if (!isEmbedded) {
+      if (isWujie) {
+        wujieHost.restoreScroll?.(0);
+      } else if (!isEmbedded) {
         window.scrollTo({ top: 0, behavior: 'instant' });
       }
       document.getElementById('inspTitle')?.focus({ preventScroll: true });
@@ -3665,6 +3854,10 @@
       focus?.focus({ preventScroll: true });
       window.notifyHostHeight?.();
       if (!restorePosition) return;
+      if (isWujie) {
+        requestAnimationFrame(() => wujieHost.restoreScroll?.(detailReturnScroll));
+        return;
+      }
       if (!isEmbedded) {
         requestAnimationFrame(() => window.scrollTo({ top: detailReturnScroll, behavior: 'instant' }));
         return;
@@ -3703,6 +3896,49 @@
         }
       } catch (_) {}
     };
+
+    const IMAGE_SPLIT_OPERATOR_APP_IDS = new Set(['image-sr', 'image-moss', 'image-face-fusion']);
+
+    function resolveImageOperatorAppId(channelId, item) {
+      if (channelId !== 'local' || !item) return '';
+      const explicitOp = String(item.operatorAppId || '').trim();
+      if (IMAGE_SPLIT_OPERATOR_APP_IDS.has(explicitOp)) return explicitOp;
+      const code = String(item.modelId || item.title || '').trim().toLowerCase();
+      const disp = String(item.displayName || '').trim().toLowerCase();
+      const eng = String(item.engine || '').trim().toLowerCase();
+      if (code.startsWith('comfyui:') || eng === 'comfyui') return '';
+      if (eng === 'image-sr' || code === 'image-sr' || code.includes('kandinsky-imagesr') || disp.includes('kandinsky imagesr')) {
+        return 'image-sr';
+      }
+      if (eng === 'moss-image' || code === 'moss-image' || code.startsWith('moss-image-') || disp === 'moss image') {
+        return 'image-moss';
+      }
+      if (eng === 'face-fusion' || eng === 'faceswap' || code === 'hyperswap_1a_256' || code.includes('face-fusion') || code.includes('facefusion') || disp.includes('facefusion') || disp.includes('face fusion')) {
+        return 'image-face-fusion';
+      }
+      return '';
+    }
+
+    function openImageOperatorApp(appId) {
+      const targetAppId = String(appId || '').trim();
+      if (!IMAGE_SPLIT_OPERATOR_APP_IDS.has(targetAppId)) return;
+      const payload = { appId: targetAppId, path: '/' };
+      window.__lastOperatorNavigation = payload;
+      const sdk = wujieSDK || window.studioAppSDK;
+      if (sdk && sdk.capabilities && typeof sdk.capabilities.call === 'function') {
+        void sdk.capabilities.call('navigation.openApp', payload).catch(err => {
+          showTaskActionStatus(`打开算子失败：${err?.code || err?.message || err}`, true);
+        });
+      }
+    }
+
+    document.getElementById('modelDeck')?.addEventListener('click', e => {
+      const btn = e.target.closest('button[data-open-operator]');
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openImageOperatorApp(btn.dataset.openOperator);
+    });
 
     // Fully dynamic channel-grouped model catalog driven by runtime etcd discovery + channel /v1/capabilities.
     function renderChannelCatalog() {
@@ -3810,14 +4046,16 @@
               mark: (catalogItem && catalogItem.mark) || String(canonicalCode).slice(0, 3).toUpperCase(),
               displayName: (catalogItem && catalogItem.display_name) || modelDisplayName(canonicalCode, eng.engine),
               modelId: canonicalCode,
+              engine: eng.engine,
+              operatorAppId: (catalogItem && catalogItem.operator_app_id) || eng.operator_app_id || '',
               officialName: (catalogItem && catalogItem.official_name) || '',
               pricingLine: (catalogItem && catalogItem.pricing_line) || '',
               releaseMeta: (catalogItem && catalogItem.release_meta) || '',
               title: canonicalCode,
               biz: `${(catalogItem && catalogItem.biz) || '图像生成'} · ${itemStatusLabel}`,
-              res: targetId === 'google-flow' ? '按实际输出' : (lowerCode.includes('lite') || lowerCode.includes('2.5')) ? '1K' : ((targetId === 'google' || lowerCode.includes('sunburst')) ? '4K' : '2K'),
-              fps: targetId === 'google-flow' ? 'PNG/JPEG/WebP' : 'PNG',
-              maxSize: targetId === 'google-flow' ? '48 MiB' : targetId === 'google' ? '24MB' : '10MB',
+              res: (catalogItem && catalogItem.res) || (targetId === 'google-flow' ? '按实际输出' : (lowerCode.includes('lite') || lowerCode.includes('2.5')) ? '1K' : ((targetId === 'google' || lowerCode.includes('sunburst') || lowerCode.includes('imagesr') || lowerCode === 'image-sr') ? '4K' : '2K')),
+              fps: (catalogItem && catalogItem.output_format) || (targetId === 'google-flow' ? 'PNG/JPEG/WebP' : 'PNG'),
+              maxSize: (catalogItem && catalogItem.max_size) || (targetId === 'google-flow' ? '48 MiB' : targetId === 'google' ? '24MB' : targetId === 'local' ? '50MB' : '10MB'),
               caps: deriveCapsFromOperations(resolvedOps),
               refQuota: (catalogItem && catalogItem.input_summary) || (targetId === 'google-flow' ? '最多 3 张参考图 · 0 张蒙版' : targetId === 'google' ? '最多 6张参考图 · 0张蒙版' : '最多 1张参考底图 (I2I)'),
               desc: String((catalogItem && catalogItem.desc) || '服务端实时声明可用图像生成与编辑底座，产物尺寸与耗时以实际执行结果为准。').replace(/（\$[0-9.]+\/张）/g, '')
@@ -3894,6 +4132,10 @@
                     <span style="white-space:nowrap;" title="最高分辨率档位">${escapeHtml(m.res)}</span>
                     <span style="white-space:nowrap;" title="输出格式">${escapeHtml(m.fps)}</span>
                   </div>
+                  ${(() => {
+                    const opAppId = resolveImageOperatorAppId(ch.id, m);
+                    return opAppId ? `<button type="button" class="btn-open-operator" data-open-operator="${escapeHtml(opAppId)}" aria-label="打开 ${escapeHtml(disp)} 算子控制台">打开算子 ↗</button>` : '';
+                  })()}
                 </div>
               </article>
             `;
@@ -3903,8 +4145,43 @@
       `).join('');
     }
 
-        function loadCapabilities(data) {
-      latestRuntimeEngines = Array.isArray(data?.engines) ? data.engines : [];
+    function loadCapabilities(data) {
+      const engines = Array.isArray(data?.engines) ? data.engines.map(e => ({ ...e })) : [];
+      const hasFaceswapEngine = engines.some(e => {
+        const name = String(e?.engine || '').toLowerCase();
+        return name === 'face-fusion' || name === 'faceswap' || String(e?.operator_app_id || '') === 'image-face-fusion';
+      });
+      const opFaceswap = Array.isArray(data?.operators)
+        ? data.operators.find(item => item && item.app_id === 'image-face-fusion')
+        : null;
+      const fsMeta = (data && typeof data.faceswap === 'object' && data.faceswap) ? data.faceswap : opFaceswap;
+      if (!hasFaceswapEngine && fsMeta) {
+        engines.push({
+          engine: 'face-fusion',
+          channel: 'local',
+          channel_name: '本地',
+          model: 'hyperswap_1a_256',
+          supported_models: ['hyperswap_1a_256'],
+          supported_operations: ['faceswap'],
+          operator_app_id: 'image-face-fusion',
+          configured: fsMeta.configured !== undefined ? Boolean(fsMeta.configured) : true,
+          enabled: fsMeta.enabled !== undefined ? Boolean(fsMeta.enabled) : true,
+          model_catalog: [{
+            model_id: 'hyperswap_1a_256',
+            display_name: (opFaceswap && opFaceswap.display_name) || 'FaceFusion 3.9.0',
+            mark: 'FF',
+            biz: '人脸融合',
+            res: '2K',
+            output_format: 'PNG',
+            max_size: '50MB',
+            operations: ['faceswap'],
+            operator_app_id: 'image-face-fusion',
+            input_summary: '1 张目标底图 · 最多 4 张源人脸参考',
+            desc: '骨相级人脸身份特征锚定与细节融合算子，保持跨机位面部结构、眼神光与真实肤质纹理一致。'
+          }]
+        });
+      }
+      latestRuntimeEngines = engines;
       renderChannelCatalog();
     }
 
@@ -4769,7 +5046,7 @@
     // Live Tasks Sync
     async function performTaskSync(append = false, options = {}) {
       ensureQueryEpochState();
-      if (syncingTasks || disposed || document.hidden) return;
+      if (syncingTasks || disposed || document.hidden || wujieHidden) return;
       const queryEpoch = taskQueryEpoch;
       const explicitReset = Boolean(options?.reset);
       syncingTasks = true;
@@ -5065,14 +5342,44 @@
       }
     }
 
-    applyImageRoute('/dashboard#' + (location.hash.slice(1) || 'tasks'));
+    if (isWujie) {
+      const initialRoute = wujieSDK.navigation?.get?.() || { path: '/', revision: 0 };
+      wujieRouteRevision = Number(initialRoute.revision || 0);
+      applyImageRoute(initialRoute.path || '/');
+      stopWujieTheme = wujieSDK.theme?.subscribe?.(theme => {
+        if (!disposed) applyStudioTheme(theme);
+      });
+      stopWujieNav = wujieSDK.navigation?.subscribe?.(route => {
+        if (disposed || !route || Number(route.revision) <= wujieRouteRevision) return;
+        wujieRouteRevision = Number(route.revision);
+        applyImageRoute(route.path || '/');
+      });
+      stopWujieContentPrefs = wujieSDK.contentPreferences?.subscribe?.(prefs => {
+        if (disposed) return;
+        const nextNsfw = Boolean(prefs?.includeNsfw);
+        if (nextNsfw !== hostIncludeNsfw) {
+          hostIncludeNsfw = nextNsfw;
+          void syncBackendTasks(false, true, true);
+        }
+      });
+    } else {
+      applyImageRoute('/dashboard#' + (location.hash.slice(1) || 'tasks'));
+    }
     renderGallery();
+    if (isWujie) {
+      wujieHost.ready?.();
+      wujieHost.setDirty?.(false);
+      window.notifyHostHeight?.();
+    }
     syncBackendTasks();
-    const taskPoll = setInterval(syncBackendTasks, 5000);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncBackendTasks(); });
-    window.addEventListener('pagehide', () => {
+    const taskPoll = setInterval(() => {
+      if (!disposed && !wujieHidden) syncBackendTasks();
+    }, 5000);
+    function disposeDashboardResources() {
+      if (disposed) return;
       closeHostPreview(); previewFocus.clear(); previewBlobs.clear();
       disposed = true; resetTaskQueryTransientState(); clearTimeout(taskActionStatusTimer); clearTimeout(taskSearchTimer); taskPageObserver?.disconnect(); cardThumbObserver?.disconnect(); clearInterval(taskPoll); hostResizeObserver?.disconnect();
+      stopWujieTheme?.(); stopWujieNav?.(); stopWujieContentPrefs?.(); stopWujieLife?.();
       for (const request of viewportRequests.values()) { clearTimeout(request.timer); request.resolve(0); }
       viewportRequests.clear();
       for (const req of pendingReqs.values()) { clearTimeout(req.timer); req.reject(new Error('页面已关闭')); }
@@ -5083,7 +5390,23 @@
       artifactThumbMap.clear();
       artifactThumbLoadingMap.clear();
       artifactMediaMap.clear();
-    });
+    }
+    if (isWujie) {
+      stopWujieLife = wujieSDK.lifecycle?.subscribe?.(ev => {
+        if (ev === 'hidden') {
+          wujieHidden = true;
+          closeHostPreview();
+        } else if (ev === 'active') {
+          wujieHidden = false;
+          window.notifyHostHeight?.();
+          void syncBackendTasks();
+        } else if (ev === 'dispose') {
+          disposeDashboardResources();
+        }
+      });
+    }
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && !wujieHidden) syncBackendTasks(); });
+    window.addEventListener('pagehide', disposeDashboardResources);
   </script>
 </body>
 </html>

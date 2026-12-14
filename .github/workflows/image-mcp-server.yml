@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: image-mcp-server
-  VERSION: 0.2.120
+  VERSION: 0.2.121
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -40,6 +40,14 @@ jobs:
           assert decl_ver == wf_ver, f"pyproject.toml {decl_ver} != workflow VERSION {wf_ver}"
           assert SERVICE_VERSION == f"v{wf_ver}", f"SERVICE_VERSION {SERVICE_VERSION} != v{wf_ver}"
           assert resolve_service_version({}) == f"v{wf_ver}", f"fallback SERVICE_VERSION != v{wf_ver}"
+          from src.dashboard import build_wujie_dashboard_bundle
+          bundle = build_wujie_dashboard_bundle(wf_ver)
+          out_dir = pathlib.Path("release")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          (out_dir / "dashboard-declaration.json").write_bytes(bundle["declaration_bytes"])
+          (out_dir / "asset-index.json").write_bytes(bundle["index_bytes"])
+          print("DECLARATION_DIGEST=" + bundle["declaration_digest"])
+          print("ARTIFACT_DIGEST=" + bundle["artifact_digest"])
           '
       - uses: docker/setup-buildx-action@v3
       - id: image
@@ -58,7 +66,8 @@ jobs:
           username: ${{ secrets.REGISTRY_USER_ALIYUN }}
           password: ${{ secrets.REGISTRY_PASSWORD_ALIYUN }}
       - run: '! docker buildx imagetools inspect "${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}" >/dev/null 2>&1'
-      - uses: docker/build-push-action@v6
+      - id: publish
+        uses: docker/build-push-action@v6
         with:
           context: services/${{ env.SERVICE }}
           build-args: |
@@ -70,3 +79,14 @@ jobs:
           tags: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}
           cache-from: type=gha,scope=${{ env.SERVICE }}
           cache-to: type=gha,mode=max,scope=${{ env.SERVICE }}
+      - name: Record published image digest
+        run: |
+          echo "IMAGE=${{ steps.image.outputs.name }}:${{ steps.image.outputs.version }}"
+          echo "DIGEST=${{ steps.publish.outputs.digest }}"
+      - name: Upload exact Image MCP Dashboard metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-mcp-dashboard-${{ env.VERSION }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 30

@@ -33,18 +33,25 @@ from starlette.routing import Mount, Route
 from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore, etag_matches
 from .content_rating import ContentRatingError, ContentRatingStore, include_nsfw_from_headers
 from .dashboard import (
+    api_artifact_chunk_json,
     api_artifact_content,
     api_artifact_thumbnail,
+    api_artifact_thumbnail_json,
     api_cleanup_tasks,
     api_create_task,
     api_delete_task,
     api_get_task,
     api_list_tasks,
+    api_query_tasks,
     api_task_content_rating,
     api_task_stats,
     api_update_task_title,
     api_upload_artifact,
     dashboard_page,
+    expected_dashboard_tokens,
+    internal_dashboard_asset,
+    internal_dashboard_declaration,
+    internal_dashboard_index,
 )
 from .sr_dashboard import (
     api_sr_create_task,
@@ -805,7 +812,7 @@ def image_import_delete(project_id: str, import_id: str) -> types.CallToolResult
 async def api_capabilities(request: Request) -> JSONResponse:
     from .dashboard import check_auth
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
     caps = await asyncio.to_thread(queue_manager.capabilities, allow_stale=True)
     return JSONResponse({**caps, "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
 
@@ -2154,6 +2161,30 @@ async def artifact_thumbnail(request: Request) -> Response:
     return await api_artifact_thumbnail(request)
 
 
+async def artifact_thumbnail_json(request: Request) -> Response:
+    if getattr(request.app.state, "tasks", None) is None:
+        request.app.state.tasks = tasks
+    if getattr(request.app.state, "artifacts", None) is None:
+        request.app.state.artifacts = artifacts
+    if getattr(request.app.state, "ratings", None) is None:
+        request.app.state.ratings = _active_ratings()
+    if getattr(request.app.state, "authority_client", None) is None:
+        request.app.state.authority_client = authority_client
+    return await api_artifact_thumbnail_json(request)
+
+
+async def artifact_chunk_json(request: Request) -> Response:
+    if getattr(request.app.state, "tasks", None) is None:
+        request.app.state.tasks = tasks
+    if getattr(request.app.state, "artifacts", None) is None:
+        request.app.state.artifacts = artifacts
+    if getattr(request.app.state, "ratings", None) is None:
+        request.app.state.ratings = _active_ratings()
+    if getattr(request.app.state, "authority_client", None) is None:
+        request.app.state.authority_client = authority_client
+    return await api_artifact_chunk_json(request)
+
+
 async def internal_read_result(request: Request) -> JSONResponse:
     return await read_result(request, artifacts, _active_ratings(), authority_client)
 
@@ -2249,8 +2280,11 @@ _SR_PUBLIC_PATH_RE = re.compile(
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         # Trust identity headers only when Studio's internal bearer is verified.
-        token = os.environ.get('IMAGE_MCP_BEARER_TOKEN', '').strip()
-        valid = bool(token) and hmac.compare_digest(request.headers.get('authorization', ''), 'Bearer ' + token)
+        tokens = expected_dashboard_tokens()
+        auth_header = request.headers.get('authorization', '')
+        valid = bool(tokens) and bool(auth_header) and any(
+            hmac.compare_digest(auth_header, 'Bearer ' + token) for token in tokens
+        )
         caller = {'user_id': request.headers.get('X-User-Id', ''),
                   'organization_id': request.headers.get('X-Organization-Id', '')}
         context = CALLER.set(caller if valid else None)
@@ -2261,10 +2295,21 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
     async def _dispatch(self, request: Request, call_next):
         path = request.url.path
-        # 放行健康检查、看板页面（前端自适应 Token 输入与存储）、精确 ImageSR 静态入口、API（内部鉴权）与产物下载
+        # 放行健康检查、独立看板入口（前端自适应 Token 输入）、精确 ImageSR 静态入口、API（内部鉴权）与产物下载；
+        # /internal/dashboard/* 绝不在此公开免鉴权，必须携带有效内部 Bearer Token！
         if (
-            path in ("/health", "/image/health", "/internal/results/read", "/internal/upgrade-drain")
-            or "/dashboard" in path
+            path in (
+                "/health",
+                "/image/health",
+                "/internal/results/read",
+                "/internal/upgrade-drain",
+                "/dashboard",
+                "/dashboard/",
+                "/image/dashboard",
+                "/image/dashboard/",
+            )
+            or path.startswith("/internal/dashboard/")
+            or path.startswith("/image/internal/dashboard/")
             or _SR_PUBLIC_PATH_RE.fullmatch(path) is not None
             or path.startswith("/api/")
             or path.startswith("/image/api/")
@@ -2272,14 +2317,18 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         ):
             return await call_next(request)
 
-        token = os.environ.get("IMAGE_MCP_BEARER_TOKEN", "").strip()
-        if token:
+        tokens = expected_dashboard_tokens()
+        if tokens:
             auth_header = request.headers.get("authorization", "")
             query_token = request.query_params.get("token", "")
-            valid_header = auth_header and hmac.compare_digest(auth_header, f"Bearer {token}")
-            valid_query = query_token and hmac.compare_digest(query_token, token)
+            valid_header = bool(auth_header) and any(
+                hmac.compare_digest(auth_header, f"Bearer {token}") for token in tokens
+            )
+            valid_query = bool(query_token) and any(
+                hmac.compare_digest(query_token, token) for token in tokens
+            )
             if not (valid_header or valid_query):
-                return JSONResponse({"error": "unauthorized"}, status_code=401)
+                return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
 
         return await call_next(request)
 
@@ -2335,6 +2384,12 @@ app = Starlette(
         Route("/dashboard/", dashboard_page, methods=["GET"]),
         Route("/image/dashboard", dashboard_page, methods=["GET"]),
         Route("/image/dashboard/", dashboard_page, methods=["GET"]),
+        Route("/internal/dashboard/declaration", internal_dashboard_declaration, methods=["GET"]),
+        Route("/image/internal/dashboard/declaration", internal_dashboard_declaration, methods=["GET"]),
+        Route("/internal/dashboard/index", internal_dashboard_index, methods=["GET"]),
+        Route("/image/internal/dashboard/index", internal_dashboard_index, methods=["GET"]),
+        Route("/internal/dashboard/assets/{asset_path:path}", internal_dashboard_asset, methods=["GET"]),
+        Route("/image/internal/dashboard/assets/{asset_path:path}", internal_dashboard_asset, methods=["GET"]),
         Route("/sr", sr_page, methods=["GET"]),
         Route("/sr/", sr_page, methods=["GET"]),
         Route("/sr/new", sr_page, methods=["GET"]),
@@ -2356,8 +2411,11 @@ app = Starlette(
         Route("/api/sr/upload", api_sr_upload, methods=["POST"]),
         Route("/image/api/sr/upload", api_sr_upload, methods=["POST"]),
         Route("/api/capabilities", api_capabilities, methods=["GET"]),
+        Route("/image/api/capabilities", api_capabilities, methods=["GET"]),
         Route("/api/tasks", api_list_tasks, methods=["GET"]),
         Route("/image/api/tasks", api_list_tasks, methods=["GET"]),
+        Route("/api/tasks/query", api_query_tasks, methods=["POST"]),
+        Route("/image/api/tasks/query", api_query_tasks, methods=["POST"]),
         Route("/api/tasks", api_create_task, methods=["POST"]),
         Route("/image/api/tasks", api_create_task, methods=["POST"]),
         Route("/api/tasks/stats", api_task_stats, methods=["GET"]),
@@ -2376,6 +2434,10 @@ app = Starlette(
         Route("/image/api/tasks/{task_id}/content-rating", api_task_content_rating, methods=["POST"]),
         Route("/api/artifacts/upload", api_upload_artifact, methods=["POST"]),
         Route("/image/api/artifacts/upload", api_upload_artifact, methods=["POST"]),
+        Route("/api/artifacts/{artifact_id}/thumbnail/{edge}", artifact_thumbnail_json, methods=["GET"]),
+        Route("/image/api/artifacts/{artifact_id}/thumbnail/{edge}", artifact_thumbnail_json, methods=["GET"]),
+        Route("/api/artifacts/{artifact_id}/chunk/{chunk_index}", artifact_chunk_json, methods=["GET"]),
+        Route("/image/api/artifacts/{artifact_id}/chunk/{chunk_index}", artifact_chunk_json, methods=["GET"]),
         Route("/artifacts/{artifact_id}/content", artifact_content, methods=["GET", "HEAD"]),
         Route("/image/artifacts/{artifact_id}/content", artifact_content, methods=["GET", "HEAD"]),
         Route("/artifacts/{artifact_id}/thumbnail", artifact_thumbnail, methods=["GET", "HEAD"]),

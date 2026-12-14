@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import hmac
+import json
 import os
+import re
+import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from starlette.requests import Request
@@ -21,6 +27,95 @@ from .outputs import (
 from .tasks import MAX_SQLITE_INT, TaskNotFound, TaskStillExecuting, TaskStore, parse_sort_cursor
 
 STATIC_HTML_PATH = Path(__file__).parent / "static" / "index.html"
+STATIC_ROOT_PATH = Path(__file__).parent / "static"
+DEFAULT_PYPROJECT_PATH = Path(__file__).resolve().parents[1] / "pyproject.toml"
+WUJIE_CHUNK_RAW_BYTES = 1_572_864  # 1.5 MiB raw (~2.0 MiB base64 JSON, under Studio 4 MiB cap)
+_STRICT_SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+_SAFE_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$")
+_DASHBOARD_MIME_TYPES = {
+    ".html": "text/html",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+}
+
+
+def canonical_dashboard_json(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def resolve_dashboard_app_version(
+    env: Mapping[str, str] | None = None,
+    *,
+    pyproject_path: Path | None = None,
+) -> str:
+    effective_env = os.environ if env is None else env
+    for key in ("IMAGE_MCP_SERVICE_VERSION", "SERVICE_VERSION"):
+        raw = str(effective_env.get(key) or "").strip()
+        if raw:
+            cleaned = raw[1:] if raw.startswith("v") else raw
+            cleaned = cleaned.split("-", 1)[0].split("+", 1)[0]
+            if _STRICT_SEMVER_RE.fullmatch(cleaned):
+                return cleaned
+    target_pyproject = DEFAULT_PYPROJECT_PATH if pyproject_path is None else pyproject_path
+    if target_pyproject.is_file():
+        parsed = tomllib.loads(target_pyproject.read_text(encoding="utf-8"))
+        project_ver = str((parsed.get("project") or {}).get("version") or "").strip()
+        cleaned = project_ver[1:] if project_ver.startswith("v") else project_ver
+        cleaned = cleaned.split("-", 1)[0].split("+", 1)[0]
+        if _STRICT_SEMVER_RE.fullmatch(cleaned):
+            return cleaned
+    return "0.2.121"
+
+
+def build_wujie_dashboard_bundle(
+    app_version: str | None = None,
+    *,
+    html_path: Path | None = None,
+) -> dict[str, Any]:
+    resolved_version = app_version or resolve_dashboard_app_version()
+    if not _STRICT_SEMVER_RE.fullmatch(resolved_version):
+        raise ValueError("invalid_dashboard_app_version")
+    entry_file = STATIC_HTML_PATH if html_path is None else html_path
+    html_text = entry_file.read_text(encoding="utf-8").replace("\r\n", "\n")
+    html_bytes = html_text.encode("utf-8")
+    files: dict[str, bytes] = {"index.html": html_bytes}
+    index_payload = {
+        "schemaVersion": 1,
+        "files": {
+            name: hashlib.sha256(data).hexdigest()
+            for name, data in sorted(files.items())
+        },
+    }
+    index_bytes = canonical_dashboard_json(index_payload)
+    artifact_digest = "sha256:" + hashlib.sha256(index_bytes).hexdigest()
+    declaration_payload = {
+        "schemaVersion": 1,
+        "appId": "image-mcp",
+        "appVersion": resolved_version,
+        "dashboard": {
+            "entryRef": "dashboard/index.html",
+            "artifactDigest": artifact_digest,
+            "adapter": "wujie",
+            "sdkMajor": 1,
+            "minimumSdkVersion": "1.1.0",
+            "requiredCapabilities": ["app.request", "navigation.request"],
+            "optionalCapabilities": ["navigation.openApp"],
+            "appApiPolicyRef": "image-mcp-dashboard-v1",
+            "keepAlive": True,
+        },
+    }
+    declaration_bytes = canonical_dashboard_json(declaration_payload)
+    declaration_digest = "sha256:" + hashlib.sha256(declaration_bytes).hexdigest()
+    return {
+        "files": files,
+        "index": index_payload,
+        "index_bytes": index_bytes,
+        "artifact_digest": artifact_digest,
+        "declaration": declaration_payload,
+        "declaration_bytes": declaration_bytes,
+        "declaration_digest": declaration_digest,
+    }
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="zh-CN" class="dark">
@@ -395,27 +490,108 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 
+def expected_dashboard_tokens(env: Mapping[str, str] | None = None) -> list[str]:
+    effective_env = os.environ if env is None else env
+    tokens: list[str] = []
+    for key in ("STUDIO_APP_IMAGE_MCP_TOKEN", "IMAGE_MCP_BEARER_TOKEN"):
+        val = str(effective_env.get(key) or "").strip()
+        if val and val not in tokens:
+            tokens.append(val)
+    return tokens
+
+
+def check_internal_bearer_only(request: Request) -> bool:
+    tokens = expected_dashboard_tokens()
+    if not tokens:
+        return False
+    values = request.headers.getlist("authorization")
+    if len(values) != 1:
+        return False
+    auth_header = values[0]
+    return any(hmac.compare_digest(auth_header, f"Bearer {token}") for token in tokens)
+
+
 def check_auth(request: Request) -> bool:
-    token = os.environ.get("IMAGE_MCP_BEARER_TOKEN", "").strip()
-    if not token:
+    tokens = expected_dashboard_tokens()
+    if not tokens:
         return True
 
     # 1. Check Header
     auth_header = request.headers.get("authorization", "")
-    if auth_header and hmac.compare_digest(auth_header, f"Bearer {token}"):
+    if auth_header and any(hmac.compare_digest(auth_header, f"Bearer {token}") for token in tokens):
         return True
 
     # 2. Check Query Param
     query_token = request.query_params.get("token", "")
-    if query_token and hmac.compare_digest(query_token, token):
+    if query_token and any(hmac.compare_digest(query_token, token) for token in tokens):
         return True
 
     # 3. Check X-MCP-Token Header
     x_token = request.headers.get("x-mcp-token", "")
-    if x_token and hmac.compare_digest(x_token, token):
+    if x_token and any(hmac.compare_digest(x_token, token) for token in tokens):
         return True
 
     return False
+
+
+def _unauthorized_json() -> JSONResponse:
+    return JSONResponse(
+        {"code": "UNAUTHORIZED", "error": "unauthorized"},
+        status_code=401,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def internal_dashboard_declaration(request: Request) -> Response:
+    if not check_internal_bearer_only(request):
+        return _unauthorized_json()
+    bundle = await asyncio.to_thread(build_wujie_dashboard_bundle)
+    return Response(
+        content=bundle["declaration_bytes"],
+        media_type="application/json",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def internal_dashboard_index(request: Request) -> Response:
+    if not check_internal_bearer_only(request):
+        return _unauthorized_json()
+    bundle = await asyncio.to_thread(build_wujie_dashboard_bundle)
+    return Response(
+        content=bundle["index_bytes"],
+        media_type="application/json",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+async def internal_dashboard_asset(request: Request) -> Response:
+    if not check_internal_bearer_only(request):
+        return _unauthorized_json()
+    asset_path = str(request.path_params.get("asset_path") or "").strip()
+    if (
+        not asset_path
+        or not _SAFE_ASSET_NAME_RE.fullmatch(asset_path)
+        or any(not part or part in (".", "..") or part.startswith(".") for part in asset_path.split("/"))
+    ):
+        return JSONResponse(
+            {"code": "ASSET_NOT_FOUND", "error": "asset_not_found"},
+            status_code=404,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+    bundle = await asyncio.to_thread(build_wujie_dashboard_bundle)
+    raw = bundle["files"].get(asset_path)
+    mime = _DASHBOARD_MIME_TYPES.get(Path(asset_path).suffix.lower())
+    if raw is None or mime is None:
+        return JSONResponse(
+            {"code": "ASSET_NOT_FOUND", "error": "asset_not_found"},
+            status_code=404,
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 async def dashboard_page(request: Request) -> Response:
@@ -483,17 +659,17 @@ def _authorize_dashboard_project(
         except ValueError as exc:
             code = str(exc)
             if code == "verified_studio_identity_required":
-                return JSONResponse({"error": "unauthorized"}, status_code=401, headers=no_store)
+                return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401, headers=no_store)
             if code == "project_access_denied":
-                return JSONResponse({"error": "access_denied"}, status_code=403, headers=no_store)
-            return JSONResponse({"error": code}, status_code=503, headers=no_store)
+                return JSONResponse({"code": "ACCESS_DENIED", "error": "access_denied"}, status_code=403, headers=no_store)
+            return JSONResponse({"code": "AUTHORITY_UNAVAILABLE", "error": code}, status_code=503, headers=no_store)
         if saved_org and str(verified.get("organization_id") or "").strip() != saved_org:
-            return JSONResponse({"error": "access_denied"}, status_code=403, headers=no_store)
+            return JSONResponse({"code": "ACCESS_DENIED", "error": "access_denied"}, status_code=403, headers=no_store)
         return None
     if caller is not None and saved_org:
         caller_org = str(caller.get("organization_id") or "").strip()
         if caller_org and caller_org != saved_org:
-            return JSONResponse({"error": "access_denied"}, status_code=403, headers=no_store)
+            return JSONResponse({"code": "ACCESS_DENIED", "error": "access_denied"}, status_code=403, headers=no_store)
     return None
 
 
@@ -700,9 +876,9 @@ def _get_list_capabilities(queue_manager: Any) -> Any:
         return queue_manager.capabilities()
 
 
-async def api_list_tasks(request: Request) -> Response:
+async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _unauthorized_json()
 
     tasks_store = request.app.state.tasks
     ratings_store = getattr(request.app.state, "ratings", None)
@@ -711,15 +887,21 @@ async def api_list_tasks(request: Request) -> Response:
         ratings_store = ContentRatingStore(tasks_store.db_path, domain="image")
         request.app.state.ratings = ratings_store
     include_nsfw = include_nsfw_from_headers(request.headers)
-    project_id = request.query_params.get("project_id")
-    engine = request.query_params.get("engine")
-    status = request.query_params.get("status")
-    q = request.query_params.get("q", "").strip()
-    raw_before_cursor = request.query_params.get("before_cursor")
+    raw_project = params.get("project_id")
+    project_id = str(raw_project).strip() if raw_project is not None and str(raw_project).strip() else None
+    raw_engine = params.get("engine")
+    engine = str(raw_engine).strip() if raw_engine is not None and str(raw_engine).strip() else None
+    raw_status = params.get("status")
+    status = str(raw_status).strip() if raw_status is not None and str(raw_status).strip() else None
+    q = str(params.get("q") or "").strip()
+    raw_before_cursor = params.get("before_cursor")
+    if raw_before_cursor is not None:
+        raw_before_cursor = str(raw_before_cursor)
+    want_cleanup_summary = str(params.get("cleanup_summary") or "").strip() in ("1", "true", "True")
     parsed_cursor: tuple[str, int] | None = None
     try:
-        raw_limit = request.query_params.get("limit", "50")
-        raw_offset = request.query_params.get("offset", "0")
+        raw_limit = str(params.get("limit", "50"))
+        raw_offset = str(params.get("offset", "0"))
         if len(raw_limit) > 10 or len(raw_offset) > 20:
             raise ValueError()
         limit = int(raw_limit)
@@ -731,7 +913,7 @@ async def api_list_tasks(request: Request) -> Response:
                 raise ValueError()
             parsed_cursor = parse_sort_cursor(raw_before_cursor)
     except ValueError:
-        return JSONResponse({"error": "invalid_query"}, status_code=400)
+        return JSONResponse({"code": "INVALID_QUERY", "error": "invalid_query"}, status_code=400)
 
     artifacts_store = request.app.state.artifacts
     queue_manager = request.app.state.queue_manager
@@ -811,7 +993,7 @@ async def api_list_tasks(request: Request) -> Response:
         ]
         next_cursor = values[-1].get("sort_cursor") if (has_more and values) else None
         cleanup = {}
-        if request.query_params.get("cleanup_summary") == "1":
+        if want_cleanup_summary:
             candidates, _ = tasks_store.list_tasks(
                 project_id=project_id, engine=engine, q=q, include_nsfw=include_nsfw,
                 cleanup_only=True, limit=-1,
@@ -844,9 +1026,26 @@ async def api_list_tasks(request: Request) -> Response:
     return JSONResponse(payload)
 
 
+async def api_list_tasks(request: Request) -> Response:
+    return await _list_tasks_from_params(request, request.query_params)
+
+
+async def api_query_tasks(request: Request) -> Response:
+    if not check_auth(request):
+        return _unauthorized_json()
+    try:
+        raw_body = await request.body()
+        body = json.loads(raw_body) if raw_body else {}
+    except Exception:
+        return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
+    return await _list_tasks_from_params(request, body)
+
+
 async def api_get_task(request: Request) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _unauthorized_json()
     task_id = str(request.path_params.get("task_id", "")).strip()
     tasks_store = request.app.state.tasks
     ratings_store = _get_ratings_store(request)
@@ -875,7 +1074,7 @@ async def api_get_task(request: Request) -> Response:
                 if ratings_store.is_nsfw(record.artifact_id, allow_task_fallback=False) or ratings_store.is_nsfw(
                     record.task_id, allow_task_fallback=False
                 ):
-                    return JSONResponse({"error": "not_found"}, status_code=404)
+                    return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
         value = await asyncio.to_thread(
             _enrich_task_dict,
             record,
@@ -892,23 +1091,51 @@ async def api_get_task(request: Request) -> Response:
             and record.artifact_id
             and len(value.get("outputs") or []) == 0
         ):
-            return JSONResponse({"error": "not_found"}, status_code=404)
+            return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
         return JSONResponse(value)
     except OutputResolutionError as exc:
         return JSONResponse(
-            {"error": str(exc), "error_code": "unresolvable_output_artifact"},
+            {"code": "UNRESOLVABLE_OUTPUT_ARTIFACT", "error": str(exc), "error_code": "unresolvable_output_artifact"},
             status_code=500,
         )
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
 
 
 async def api_task_stats(request: Request) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _unauthorized_json()
 
     tasks_store = request.app.state.tasks
     include_nsfw = include_nsfw_from_headers(request.headers)
+    project_auth_active = bool(
+        os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
+        and os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
+    )
+    caller_ctx = _extract_verified_caller(request)
+    if project_auth_active or caller_ctx is not None:
+        def _scoped_stats() -> dict[str, Any]:
+            records, _ = tasks_store.list_tasks(limit=-1, include_nsfw=include_nsfw)
+            allowed: dict[tuple[str, str | None], bool] = {}
+            counts = {"queued": 0, "running": 0, "completed": 0, "failed": 0, "canceled": 0}
+            durations: list[float] = []
+            for rec in records:
+                key = (rec.project_id, _saved_task_org(rec))
+                if key not in allowed:
+                    allowed[key] = (
+                        _authorize_dashboard_project(request, key[0], saved_org=key[1], require_write=False) is None
+                    )
+                if not allowed[key]:
+                    continue
+                st = rec.status if rec.status in counts else "queued"
+                counts[st] = counts.get(st, 0) + 1
+                dur = getattr(rec, "duration_seconds", None)
+                if rec.status == "completed" and isinstance(dur, (int, float)) and dur >= 0:
+                    durations.append(float(dur))
+            avg_dur = round(sum(durations) / len(durations), 2) if durations else 0.0
+            return {**counts, "total": sum(counts.values()), "avg_duration": avg_dur}
+
+        return JSONResponse(await asyncio.to_thread(_scoped_stats))
     stats = tasks_store.get_stats(include_nsfw=include_nsfw)
     return JSONResponse(stats)
 
@@ -1156,9 +1383,9 @@ async def _resolve_and_authorize_artifact(
 ) -> tuple[Any | None, JSONResponse | None]:
     no_store = {"Cache-Control": "no-store"}
     if not check_auth(request):
-        return None, JSONResponse({"error": "unauthorized"}, status_code=401, headers=no_store)
+        return None, _unauthorized_json()
     if not artifact_id:
-        return None, JSONResponse({"error": "artifact_not_found"}, status_code=404, headers=no_store)
+        return None, JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404, headers=no_store)
     include_nsfw = include_nsfw_from_headers(request.headers)
     req_project_id = (
         request.query_params.get("project_id")
@@ -1173,11 +1400,11 @@ async def _resolve_and_authorize_artifact(
         tasks_store, artifacts_store, artifact_id, project_id_hint=req_project_id
     )
     if rec is None:
-        return None, JSONResponse({"error": "artifact_not_found"}, status_code=404, headers=no_store)
+        return None, JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404, headers=no_store)
 
     target_project_id = matched_task.project_id if matched_task is not None else rec.project_id
     if rec.project_id != target_project_id:
-        return None, JSONResponse({"error": "artifact_not_found"}, status_code=404, headers=no_store)
+        return None, JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404, headers=no_store)
 
     denied = await asyncio.to_thread(
         _authorize_dashboard_project,
@@ -1191,14 +1418,14 @@ async def _resolve_and_authorize_artifact(
 
     if not include_nsfw and ratings_store is not None:
         if ratings_store.is_nsfw(artifact_id, allow_task_fallback=False):
-            return None, JSONResponse({"error": "artifact_not_found"}, status_code=404, headers=no_store)
+            return None, JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404, headers=no_store)
         if (
             matched_task is not None
             and artifact_id == matched_task.artifact_id
             and _is_single_output_task(matched_task, tasks_store, artifacts_store)
             and ratings_store.is_nsfw(matched_task.task_id, allow_task_fallback=False)
         ):
-            return None, JSONResponse({"error": "artifact_not_found"}, status_code=404, headers=no_store)
+            return None, JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404, headers=no_store)
 
     return rec, None
 
@@ -1253,7 +1480,118 @@ async def api_artifact_thumbnail(request: Request) -> Response:
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400, headers={"Cache-Control": "no-store"})
     except ArtifactError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=415, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"code": "UNSUPPORTED_MEDIA", "error": str(exc)}, status_code=415, headers={"Cache-Control": "no-store"})
+
+
+async def api_artifact_thumbnail_json(request: Request) -> Response:
+    raw_edge = str(request.path_params.get("edge") or "320").strip()
+    if raw_edge not in ("320", "640"):
+        return JSONResponse(
+            {"code": "INVALID_EDGE", "error": "invalid_edge"},
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+    edge = int(raw_edge)
+    try:
+        artifact_id = str(request.path_params.get("artifact_id") or "").strip()
+        rec, err_resp = await _resolve_and_authorize_artifact(request, artifact_id)
+        if err_resp is not None or rec is None:
+            return err_resp or JSONResponse(
+                {"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        artifacts_store: ArtifactStore = request.app.state.artifacts
+        etag = artifacts_store.thumbnail_etag(rec.sha256, edge)
+        thumb_path, _ = await asyncio.to_thread(
+            artifacts_store.get_or_create_thumbnail,
+            artifact_id,
+            edge,
+            rec.project_id,
+        )
+        raw_bytes = await asyncio.to_thread(Path(thumb_path).read_bytes)
+        return JSONResponse(
+            {
+                "artifact_id": artifact_id,
+                "edge": edge,
+                "media_type": "image/webp",
+                "size": len(raw_bytes),
+                "etag": etag,
+                "data_b64": base64.b64encode(raw_bytes).decode("ascii"),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    except ArtifactNotFound:
+        return JSONResponse(
+            {"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
+    except (ValueError, ArtifactError) as exc:
+        return JSONResponse(
+            {"code": "INVALID_ARTIFACT", "error": str(exc)},
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+async def api_artifact_chunk_json(request: Request) -> Response:
+    artifact_id = str(request.path_params.get("artifact_id") or "").strip()
+    raw_chunk = str(request.path_params.get("chunk_index") or "0").strip()
+    try:
+        chunk_index = int(raw_chunk)
+        if chunk_index < 0:
+            raise ValueError()
+    except ValueError:
+        return JSONResponse(
+            {"code": "INVALID_CHUNK_INDEX", "error": "invalid_chunk_index"},
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+    try:
+        rec, err_resp = await _resolve_and_authorize_artifact(request, artifact_id)
+        if err_resp is not None or rec is None:
+            return err_resp or JSONResponse(
+                {"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+        artifacts_store: ArtifactStore = request.app.state.artifacts
+        content_file = Path(artifacts_store.content_path(rec))
+        total_size = content_file.stat().st_size
+        total_chunks = max(1, (total_size + WUJIE_CHUNK_RAW_BYTES - 1) // WUJIE_CHUNK_RAW_BYTES)
+        if chunk_index >= total_chunks:
+            return JSONResponse(
+                {"code": "CHUNK_OUT_OF_RANGE", "error": "chunk_out_of_range"},
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        def _read_slice() -> bytes:
+            with content_file.open("rb") as fh:
+                fh.seek(chunk_index * WUJIE_CHUNK_RAW_BYTES)
+                return fh.read(WUJIE_CHUNK_RAW_BYTES)
+
+        chunk_bytes = await asyncio.to_thread(_read_slice)
+        return JSONResponse(
+            {
+                "artifact_id": artifact_id,
+                "filename": rec.filename,
+                "media_type": rec.media_type,
+                "size": total_size,
+                "sha256": rec.sha256,
+                "chunk_index": chunk_index,
+                "total_chunks": total_chunks,
+                "data_b64": base64.b64encode(chunk_bytes).decode("ascii"),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    except (ValueError, ArtifactNotFound, OSError):
+        return JSONResponse(
+            {"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"},
+            status_code=404,
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 async def api_upload_artifact(request: Request) -> Response:
@@ -1299,45 +1637,60 @@ def _get_ratings_store(request: Request):
 
 async def api_update_task_title(request: Request) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _unauthorized_json()
     task_id = str(request.path_params.get("task_id", "")).strip()
     try:
         body = await request.json() if await request.body() else {}
     except Exception:
-        return JSONResponse({"error": "invalid_json"}, status_code=400)
+        return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
     title = str(body.get("title", "")).strip()
     if not title:
-        return JSONResponse({"error": "title_required"}, status_code=400)
+        return JSONResponse({"code": "TITLE_REQUIRED", "error": "title_required"}, status_code=400)
     try:
+        existing = request.app.state.tasks.get(task_id)
+        denied = await asyncio.to_thread(
+            _authorize_dashboard_project,
+            request,
+            existing.project_id,
+            saved_org=_saved_task_org(existing),
+            require_write=True,
+        )
+        if denied is not None:
+            return denied
         updated = request.app.state.tasks.rename_task(task_id, title)
         return JSONResponse({"ok": True, "task_id": updated.task_id, "title": updated.to_dict()["title"], "task": updated.to_dict()})
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
     except ValueError as exc:
         err_code = str(exc)
         status_code = 409 if err_code == "comfyui_worker_image_digest_mismatch" else 400
-        return JSONResponse({"error": err_code}, status_code=status_code)
+        return JSONResponse({"code": "INVALID_TASK_TITLE", "error": err_code}, status_code=status_code)
 
 
 async def api_cleanup_tasks(request: Request) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _unauthorized_json()
     try:
         body = await request.json() if await request.body() else {}
     except Exception:
-        return JSONResponse({"error": "invalid_json"}, status_code=400)
+        return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
     if not isinstance(body, dict):
-        return JSONResponse({"error": "invalid_json"}, status_code=400)
+        return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
     clean_unknown = bool(body.get("clean_unknown", True))
     clean_failed = bool(body.get("clean_failed", False))
     engine = str(body.get("engine") or "").strip() or None
     if not clean_unknown and not clean_failed:
-        return JSONResponse({"error": "empty_cleanup_selection"}, status_code=400)
+        return JSONResponse({"code": "EMPTY_CLEANUP_SELECTION", "error": "empty_cleanup_selection"}, status_code=400)
     selection = {}
+    project_auth_active = bool(
+        os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
+        and os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
+    )
+    caller_ctx = _extract_verified_caller(request)
     if "task_ids" in body:
         ids = body["task_ids"]
         if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
-            return JSONResponse({"error": "invalid_task_ids"}, status_code=400)
+            return JSONResponse({"code": "INVALID_TASK_IDS", "error": "invalid_task_ids"}, status_code=400)
         wanted = set(ids)
         candidates, _ = await asyncio.to_thread(
             request.app.state.tasks.list_tasks, engine=engine, cleanup_only=True, limit=-1,
@@ -1351,6 +1704,23 @@ async def api_cleanup_tasks(request: Request) -> Response:
             if denied is not None:
                 return denied
         selection["task_ids"] = {rec.task_id for rec in eligible}
+    elif project_auth_active or caller_ctx is not None:
+        candidates, _ = await asyncio.to_thread(
+            request.app.state.tasks.list_tasks, engine=engine, cleanup_only=True, limit=-1,
+            include_nsfw=include_nsfw_from_headers(request.headers),
+        )
+        allowed_scopes: dict[tuple[str, str | None], bool] = {}
+        authorized_ids: set[str] = set()
+        for rec in candidates:
+            scope_key = (rec.project_id, _saved_task_org(rec))
+            if scope_key not in allowed_scopes:
+                denied = await asyncio.to_thread(
+                    _authorize_dashboard_project, request, scope_key[0], saved_org=scope_key[1], require_write=True
+                )
+                allowed_scopes[scope_key] = denied is None
+            if allowed_scopes[scope_key]:
+                authorized_ids.add(rec.task_id)
+        selection["task_ids"] = authorized_ids
     queue_mgr = getattr(request.app.state, "queue_manager", None)
     if queue_mgr is not None and hasattr(queue_mgr, "cleanup_tasks"):
         result = await asyncio.to_thread(
@@ -1383,7 +1753,7 @@ async def api_cleanup_tasks(request: Request) -> Response:
 
 async def api_delete_task(request: Request) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _unauthorized_json()
     task_id = str(request.path_params.get("task_id", "")).strip()
     if task_id == "_cleanup":
         return await api_cleanup_tasks(request)
@@ -1420,13 +1790,13 @@ async def api_delete_task(request: Request) -> Response:
                     except Exception:
                         cleaned = False
                 if not cleaned:
-                    return JSONResponse({"error": "original_call_pending"}, status_code=409)
+                    return JSONResponse({"code": "ORIGINAL_CALL_PENDING", "error": "original_call_pending"}, status_code=409)
                 confirmed_terminal = True
         if rec.engine == "comfyui":
             if rec.status not in ("completed", "failed", "canceled"):
                 if queue_mgr is None:
                     return JSONResponse(
-                        {"error": "task_cancel_pending", "status": rec.status, "task_id": task_id},
+                        {"code": "TASK_CANCEL_PENDING", "error": "task_cancel_pending", "status": rec.status, "task_id": task_id},
                         status_code=409,
                     )
                 try:
@@ -1443,6 +1813,7 @@ async def api_delete_task(request: Request) -> Response:
                     )
                     return JSONResponse(
                         {
+                            "code": "TASK_CANCEL_PENDING",
                             "error": "task_cancel_pending",
                             "status": updated.status,
                             "phase": updated.phase,
@@ -1453,11 +1824,11 @@ async def api_delete_task(request: Request) -> Response:
                 confirmed_terminal = True
         if rec.engine == "midjourney":
             if rec.status not in ("completed", "failed", "canceled") or queue_mgr is None or queue_mgr.midjourney_channel is None:
-                return JSONResponse({"error": "original_call_pending"}, status_code=409)
+                return JSONResponse({"code": "ORIGINAL_CALL_PENDING", "error": "original_call_pending"}, status_code=409)
             try:
                 await asyncio.to_thread(queue_mgr.midjourney_channel.delete_outputs, queue_mgr, rec)
             except Exception:
-                return JSONResponse({"error": "artifact_delete_pending"}, status_code=503)
+                return JSONResponse({"code": "ARTIFACT_DELETE_PENDING", "error": "artifact_delete_pending"}, status_code=503)
         owned_ids = list_task_output_ids(rec, request.app.state.artifacts, tasks_store)
         tasks_store.delete_task(task_id, confirmed_terminal=confirmed_terminal, extra_artifact_ids=owned_ids)
         if rec.engine == "comfyui" and queue_mgr is not None:
@@ -1469,19 +1840,19 @@ async def api_delete_task(request: Request) -> Response:
                 pass
         return JSONResponse({"ok": True, "deleted": True, "task_id": task_id})
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
     except TaskStillExecuting:
-        return JSONResponse({"error": "original_call_pending", "task_id": task_id}, status_code=409)
+        return JSONResponse({"code": "ORIGINAL_CALL_PENDING", "error": "original_call_pending", "task_id": task_id}, status_code=409)
 
 
 async def api_task_content_rating(request: Request) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return _unauthorized_json()
     task_id = str(request.path_params.get("task_id", "")).strip()
     try:
         body = await request.json() if await request.body() else {}
     except Exception:
-        return JSONResponse({"error": "invalid_json"}, status_code=400)
+        return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
 
     action = str(body.get("action", "")).strip().lower()
     if action not in ("mark", "clear"):
@@ -1491,7 +1862,7 @@ async def api_task_content_rating(request: Request) -> Response:
         elif rating_val == "general":
             action = "clear"
         else:
-            return JSONResponse({"error": "invalid_action"}, status_code=400)
+            return JSONResponse({"code": "INVALID_ACTION", "error": "invalid_action"}, status_code=400)
 
     actor_user_id = (
         request.headers.get("x-user-id", "").strip()
@@ -1516,7 +1887,7 @@ async def api_task_content_rating(request: Request) -> Response:
         target_artifact_id = str(body.get("artifact_id") or "").strip()
         if target_artifact_id:
             if target_artifact_id not in owned_ids:
-                return JSONResponse({"error": "artifact_not_found"}, status_code=404)
+                return JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404)
             target_ver = target_artifact_id
             candidate_ids = [target_artifact_id]
         else:
@@ -1567,9 +1938,12 @@ async def api_task_content_rating(request: Request) -> Response:
             resp_body["artifact_id"] = target_artifact_id
         return JSONResponse(resp_body)
     except TaskNotFound:
-        return JSONResponse({"error": "not_found"}, status_code=404)
+        return JSONResponse({"code": "NOT_FOUND", "error": "not_found"}, status_code=404)
     except ContentRatingError as exc:
-        return JSONResponse({"error": exc.error_code, "message": exc.message}, status_code=exc.status_code)
+        code_upper = re.sub(r"[^A-Z0-9_]", "_", str(exc.error_code or "CONTENT_RATING_ERROR").upper())
+        if not code_upper or not code_upper[0].isalpha():
+            code_upper = "CONTENT_RATING_ERROR"
+        return JSONResponse({"code": code_upper[:64], "error": exc.error_code, "message": exc.message}, status_code=exc.status_code)
 
 
 
