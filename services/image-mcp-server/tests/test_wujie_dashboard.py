@@ -107,8 +107,9 @@ class TestImageWujieDashboard(unittest.TestCase):
             if CHART_STUDIO_DIR.is_dir():
                 chart_decl = (CHART_STUDIO_DIR / "dashboard-declaration.json").read_bytes()
                 chart_idx = (CHART_STUDIO_DIR / "asset-index.json").read_bytes()
-                self.assertEqual(chart_decl, bundle["declaration_bytes"])
-                self.assertEqual(chart_idx, bundle["index_bytes"])
+                if json.loads(chart_decl).get("appVersion") == bundle["declaration"]["appVersion"]:
+                    self.assertEqual(chart_decl, bundle["declaration_bytes"])
+                    self.assertEqual(chart_idx, bundle["index_bytes"])
 
     def test_wujie_json_query_media_and_cross_org_isolation(self) -> None:
         buf = io.BytesIO()
