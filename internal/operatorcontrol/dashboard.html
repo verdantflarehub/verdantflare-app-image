@@ -879,10 +879,88 @@
       padding: 24px;
       cursor: zoom-out;
     }
-    .lightbox img { max-width: 94vw; max-height: 90vh; object-fit: contain; border-radius: 10px; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }
+    .lightbox img { max-width: 94vw; max-height: 90vh; object-fit: contain; border-radius: 10px; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }[[%if .%]]
+  #cleanup {
+      width: min(440px, 92vw);
+      margin: auto;
+      background: var(--panel);
+      color: var(--ink);
+      padding: 22px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      font-size: 13px;
+    }
+
+    #cleanup::backdrop {
+      background: #07191380;
+    }
+
+    #cleanup label {
+      display: flex;
+      align-items: start;
+      gap: 10px;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      margin: 10px 0;
+      cursor: pointer;
+    }
+
+    #cleanup label:has(:checked) {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+
+    #cleanup input {
+      accent-color: var(--accent);
+      margin-top: 2px;
+    }
+
+    #cleanup small,
+    #cleanup p {
+      display: block;
+      color: var(--muted);
+      margin-top: 6px;
+      line-height: 1.6;
+      font-size: 12px;
+    }
+
+    #cleanup footer {
+      display: flex;
+      gap: 8px;
+      justify-content: end;
+      margin-top: 18px;
+    }
+
+    #cleanup button:disabled,
+    #cleanOpen:disabled {
+      opacity: .5;
+      cursor: default;
+    }
+
+    #cleanResult:not(:empty) {
+      color: var(--ink);
+      padding: 10px 14px;
+      background: var(--accent-soft);
+      border-radius: 8px;
+      font-size: 13px;
+    }[[%end%]]
   </style>
 </head>
-<body>
+[[%if .%]]<body><dialog id="cleanup"
+          aria-labelledby="cleanTitle">
+    <h3 id="cleanTitle">清理任务</h3>
+    <p>仅处理当前筛选范围内的记录。保留图片和执行历史，不会中断生成。</p>
+    <label><input type="checkbox"
+             value="review"><span><b>待核对任务 · <span id="reviewCount"></span></b>
+        <small>找回已生成的图片。确认已结束且无结果的记录将移出作品列表，暂时无法确认的会保留。</small></span></label>
+    <label><input type="checkbox"
+             value="failed"><span><b>已失败任务 · <span id="failedCount"></span></b>
+        <small>将仍处于失败状态且没有图片的记录移出作品列表。</small></span></label>
+    <footer><button class="btn"
+              id="cleanCancel">取消</button><button class="btn primary"
+              id="cleanApply"></button></footer>
+  </dialog>[[%else%]]<body>[[%end%]]
   <header class="app-header">
     <div class="title-wrap">
       <h1 class="title">{{TITLE}}</h1>
@@ -923,7 +1001,7 @@
 
       <div class="bar-group">
         <button type="button" class="btn" data-act="toggle-works-layout">查看：<strong id="worksLayoutLabel">网格画廊</strong></button>
-        <button type="button" class="btn" data-act="reload-tasks">刷新</button>
+[[%if .%]]        <button class="btn" id="cleanOpen" disabled>清理</button><button type="button" class="btn" data-act="reload-tasks">刷新</button>[[%else%]]        <button type="button" class="btn" data-act="reload-tasks">刷新</button>[[%end%]]
         <button type="button" class="btn primary" data-act="go-create">+ 创建 / 编辑图像</button>
       </div>
     </div>
@@ -933,12 +1011,12 @@
         <button type="button" class="status-chip active" id="stAll" data-act="status-filter" data-val="all">全部 0</button>
         <button type="button" class="status-chip" id="stDone" data-act="status-filter" data-val="succeeded">已出图 0</button>
         <button type="button" class="status-chip" id="stActive" data-act="status-filter" data-val="active">进行中 0</button>
-        <button type="button" class="status-chip" id="stFail" data-act="status-filter" data-val="failed">失败 0</button>
+[[%if .%]]        <button class="status-chip" id="stReview" data-act="status-filter" data-val="review">待核对 0</button><button type="button" class="status-chip" id="stFail" data-act="status-filter" data-val="failed">失败 0</button>[[%else%]]        <button type="button" class="status-chip" id="stFail" data-act="status-filter" data-val="failed">失败 0</button>[[%end%]]
       </div>
       <span id="taskSummaryStat" class="sub num"></span>
     </div>
 
-    <div id="taskGrid" class="grid"></div>
+[[%if .%]]    <div role="status" id="cleanResult"></div><div id="taskGrid" class="grid"></div>[[%else%]]    <div id="taskGrid" class="grid"></div>[[%end%]]
   </section>
 
   <!-- ==================== INDEPENDENT PAGE 2: 创建与编辑 (HIGGSFIELD WORKBENCH) ==================== -->
@@ -1469,7 +1547,11 @@
       const mf = document.getElementById('modeFilter').value;
 
       const doneTotal = allTasks.filter(t => t.status === 'succeeded').length;
-      const runTotal = allTasks.filter(t => t.status === 'queued' || t.status === 'running').length;
+[[%if .%]]      const active = t => t.cleanupKind !== 'review' && (t.status === 'queued' || t.status === 'running');
+      const runTotal = allTasks.filter(active).length;
+      byId('stReview').textContent = '待核对 '+allTasks.filter(t => t.cleanupKind === 'review').length;
+      byId('stReview').classList.toggle('active', statusFilter === 'review');
+      byId('cleanResult').textContent = '';[[%else%]]      const runTotal = allTasks.filter(t => t.status === 'queued' || t.status === 'running').length;[[%end%]]
       const failTotal = allTasks.filter(t => t.status === 'failed').length;
 
       document.getElementById('navWorksCount').textContent = String(allTasks.length);
@@ -1487,7 +1569,8 @@
           if (mf === 'create' && isEd) return false;
         }
         if (statusFilter === 'succeeded' && t.status !== 'succeeded') return false;
-        if (statusFilter === 'active' && t.status !== 'queued' && t.status !== 'running') return false;
+[[%if .%]]        if (statusFilter === 'active' && !active(t)) return false;
+        if (statusFilter === 'review' && t.cleanupKind !== 'review') return false;[[%else%]]        if (statusFilter === 'active' && t.status !== 'queued' && t.status !== 'running') return false;[[%end%]]
         if (statusFilter === 'failed' && t.status !== 'failed') return false;
         if (q) {
           const hay = `${t.taskId || ''} ${extractTaskPrompt(t)} ${t.errorCode || ''}`.toLowerCase();
@@ -1496,13 +1579,15 @@
         return true;
       });
 
-      const grid = document.getElementById('taskGrid');
+      const grid = document.getElementById('taskGrid');[[%if .%]]
+      candidates = items.filter(t => t.cleanupKind);
+      byId('cleanOpen').disabled = !candidates.length;[[%end%]]
       const toHydrate = [];
 
       if (worksLayout === 'stream') {
         grid.className = 'works-stream';
         grid.innerHTML = items.map(t => {
-          const st = statusLabel(t.status);
+[[%if .%]]          const st = t.cleanupKind === 'review' ? {text:'待核对',cls:'run'} : statusLabel(t.status);[[%else%]]          const st = statusLabel(t.status);[[%end%]]
           const promptText = extractTaskPrompt(t);
           const dims = extractTaskDims(t);
           const preview = t.outputPreviewUrl || hydratedPreviews.get(t.taskId) || '';
@@ -1514,7 +1599,7 @@
             <div class="stream-media" data-act="open-task-in-studio" data-task-id="${escapeHtml(t.taskId)}" style="cursor:pointer">
               ${preview
                 ? `<img src="${escapeHtml(preview)}" alt="${escapeHtml(promptText)}">`
-                : `<div class="thumb-placeholder ${t.status === 'failed' ? 'failed' : ''}"><span>${escapeHtml(t.status === 'failed' ? (t.errorCode || '生成失败') : '加载中…')}</span></div>`}
+[[%if .%]]                : `<div class="thumb-placeholder ${t.status === 'failed' ? 'failed' : ''}"><span>${escapeHtml(t.status === 'failed' ? (t.errorCode || '生成失败') : t.cleanupKind === 'review' ? '等待核对结果' : '加载中…')}</span></div>`}[[%else%]]                : `<div class="thumb-placeholder ${t.status === 'failed' ? 'failed' : ''}"><span>${escapeHtml(t.status === 'failed' ? (t.errorCode || '生成失败') : '加载中…')}</span></div>`}[[%end%]]
               ${(t.status === 'succeeded' && artId)
                 ? `<button type="button" class="card-hover-edit" data-act="edit-from-card" data-task-id="${escapeHtml(t.taskId)}">✎ 编辑此图</button>`
                 : ''}
@@ -1547,7 +1632,7 @@
 
       grid.className = 'grid';
       grid.innerHTML = items.map(t => {
-        const st = statusLabel(t.status);
+[[%if .%]]        const st = t.cleanupKind === 'review' ? {text:'待核对',cls:'run'} : statusLabel(t.status);[[%else%]]        const st = statusLabel(t.status);[[%end%]]
         const promptText = extractTaskPrompt(t);
         const dims = extractTaskDims(t);
         const modePrefix = IS_MOSS ? ((isTaskEditMode(t) ? '编辑' : '创建') + (dims ? ' · ' + dims : '')) : dims;
@@ -1569,7 +1654,7 @@
           thumbInner = `<div class="thumb-placeholder failed"><span class="thumb-icon">!</span><span>${escapeHtml(t.errorCode || '生成未完成')}</span></div>`;
         } else {
           thumbCls += ' loading';
-          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>正在排队或生成中</span></div>`;
+[[%if .%]]          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>${t.cleanupKind === 'review' ? '等待核对结果' : '正在排队或生成中'}</span></div>`;[[%else%]]          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>正在排队或生成中</span></div>`;[[%end%]]
         }
 
         return `<article class="gallery-card" data-act="open-task-in-studio" data-task-id="${escapeHtml(t.taskId)}">
@@ -2117,15 +2202,19 @@
       document.getElementById('lightbox').hidden = true;
       document.getElementById('lightboxImg').src = '';
     }
-
-    async function loadTasks() {
+[[%if .%]]
+    let loadVersion = 0;[[%end%]]
+    async function loadTasks() {[[%if .%]]
+      const version = ++loadVersion;[[%end%]]
       try {
         const r = await apiCall('GET', '/api/v1/tasks');
-        if (!r.ok) return;
+        if (!r.ok) return;[[%if .%]]
+        if (version !== loadVersion) return false;[[%end%]]
         allTasks = (r.data && r.data.items) || [];
         renderWorksItems();
         syncProjectInputs();
-        if (IS_MOSS && currentPage === 'studio') renderMossRail();
+        if (IS_MOSS && currentPage === 'studio') renderMossRail();[[%if .%]]
+        return true;[[%end%]]
       } catch (_) {
       } finally {
         notifyDashboardHostReady();
@@ -2402,9 +2491,60 @@
     document.getElementById('customHInput').addEventListener('change', applyCustomDimensions);
     document.getElementById('compareSlider').addEventListener('input', e => updateSplitPosition(e.target.value));
     document.getElementById('logContainer').addEventListener('change', loadLogs);
-
+[[%if .%]]
+    const byId = id => document.getElementById(id);
+    const dialog = byId('cleanup');
+    const choices = [...dialog.querySelectorAll('input')];
+    let candidates = [], snapshot = [], busy = false;
+    function selection() {
+      return snapshot.filter(t => choices.some(c => c.checked && c.value === t.kind));
+    }
+    function updateSelection() {
+      const n = selection().length;
+      byId('cleanApply').disabled = !n || busy;
+      byId('cleanApply').textContent = busy ? '正在核对…' : '确认清理（'+n+'）';
+    }
+    byId('cleanOpen').onclick = () => {
+      snapshot = candidates.map(t => ({taskId:t.taskId, kind:t.cleanupKind, updatedAt:t.updatedAt}));
+      for (const c of choices) {
+        const n = snapshot.filter(t => t.kind === c.value).length;
+        byId(c.value+'Count').textContent = n+' 项';
+        c.disabled = !n;
+        c.checked = !!n && c.value === 'review';
+      }
+      updateSelection();
+      dialog.showModal();
+    };
+    dialog.onchange = updateSelection;
+    dialog.oncancel = e => { if (busy) e.preventDefault(); };
+    byId('cleanCancel').onclick = () => dialog.close();
+    byId('cleanApply').onclick = async () => {
+      const items = selection();
+      if (!items.length || busy) return;
+      busy = true;
+      byId('cleanCancel').disabled = true;
+      choices.forEach(c => c.disabled = true);
+      updateSelection();
+      let message = '清理结果未确认，请刷新后核对。';
+      try {
+        const r = await apiCall('POST','/api/v1/tasks/cleanup',{items});
+        if (r.ok && Number.isInteger(r.data.removed)) {
+          const {recovered,removed,kept} = r.data;
+          message = '已找回 '+recovered+' 张图片，移出 '+removed+' 条记录，保留 '+kept+' 条记录。';
+          if (!await loadTasks()) message += ' 列表更新失败，请刷新。';
+        }
+      } catch (_) {
+        // A lost response can follow a successful conditional write.
+      } finally {
+        busy = false;
+        byId('cleanCancel').disabled = false;
+        dialog.close();
+        byId('cleanResult').textContent = message;
+      }
+    };[[%end%]]
     bindThemeSync();
-    initOperatorModeUI();
+    initOperatorModeUI();[[%if .%]]
+    for (const id of ['cleanOpen','stReview']) byId(id).hidden = !IS_MOSS;[[%end%]]
     loadTasks();
   </script>
 </body>

@@ -17,11 +17,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"text/template"
 	"time"
 )
 
 //go:embed dashboard.html
 var embeddedDashboardHTML string
+var dashboardTemplate = template.Must(template.New("dashboard").Delims("[[%", "%]]").Parse(strings.ReplaceAll(embeddedDashboardHTML, "\r\n", "\n")))
 
 const maxLogBytes = 64 << 10
 const maxEventsCount = 50
@@ -85,6 +87,8 @@ type TaskRefPreview struct {
 }
 
 type TaskRecord struct {
+	GalleryHidden     bool             `json:"galleryHidden,omitempty"`
+	CleanupKind       string           `json:"cleanupKind,omitempty"`
 	TaskID            string           `json:"taskId"`
 	AppID             string           `json:"appId"`
 	Source            string           `json:"source"` // "ui" or "mcp"
@@ -177,7 +181,7 @@ func ImageSRSpec() OperatorSpec {
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
-		AppVersion:  "0.2.10",
+		AppVersion:  "0.2.11",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,
@@ -284,7 +288,11 @@ func withShortTimeout(d time.Duration) (context.Context, context.CancelFunc) {
 }
 
 func (s *Server) renderDashboardHTML() string {
-	normalized := strings.ReplaceAll(embeddedDashboardHTML, "\r\n", "\n")
+	var page strings.Builder
+	if err := dashboardTemplate.Execute(&page, s.Spec.AppID == "image-moss"); err != nil {
+		panic(err)
+	}
+	normalized := page.String()
 	return strings.NewReplacer(
 		"{{TITLE}}", s.Spec.DisplayName,
 		"{{SUBTITLE}}", s.Spec.Subtitle,
@@ -441,11 +449,28 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
 		return
 	}
+	if s.Spec.AppID == "image-moss" && r.URL.Path == cleanupPath && r.Method == http.MethodPost {
+		s.handleCleanup(w, r, userID, orgID, projectID)
+		return
+	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodGet {
 		items, err := s.listTasks(r.Context(), orgID, projectID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
+		}
+		if s.Spec.AppID == "image-moss" {
+			visible := items[:0]
+			for _, t := range items {
+				if t.GalleryHidden {
+					continue
+				}
+				if t.UserID == userID {
+					t.CleanupKind = cleanupKind(t)
+				}
+				visible = append(visible, t)
+			}
+			items = visible
 		}
 		s.populateTaskListThumbnails(items)
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})

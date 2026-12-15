@@ -1681,6 +1681,11 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 		}
 		select {
 		case <-ctx.Done():
+			if srv.Spec.AppID == "image-moss" {
+				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return srv.markTaskFailed(saveCtx, task, "QUEUE_CANCELED", "request ended before GPU acquisition"), ctx.Err()
+			}
 			return task, ctx.Err()
 		case <-time.After(min(poll, 500*time.Millisecond)):
 		}

@@ -117,6 +117,9 @@ func (db *fakePGDB) Exec(_ context.Context, sql string, args ...any) (pgconn.Com
 		taskID := args[4].(string)
 		for i := range db.rows {
 			if db.rows[i].orgID == orgID && db.rows[i].taskID == taskID {
+				if strings.Contains(sql, "record_json=$6::jsonb") && db.rows[i].recordJSON != args[5].(string) {
+					return pgconn.NewCommandTag("UPDATE 0"), nil
+				}
 				db.rows[i].status = status
 				db.rows[i].recordJSON = recJSON
 			}

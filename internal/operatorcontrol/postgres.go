@@ -278,10 +278,10 @@ func (s *PostgresTaskStore) List(ctx context.Context, orgID, projectID string) (
 	var rows pgx.Rows
 	var err error
 	if projectID != "" {
-		q := fmt.Sprintf(`SELECT record_json FROM %s WHERE organization_id = $1 AND project_id = $2 ORDER BY seq DESC LIMIT 200`, s.table)
+		q := fmt.Sprintf(`SELECT record_json FROM %s WHERE organization_id = $1 AND project_id = $2 AND (record_json->>'galleryHidden') IS DISTINCT FROM 'true' ORDER BY seq DESC LIMIT 200`, s.table)
 		rows, err = s.db.Query(ctx, q, orgID, projectID)
 	} else {
-		q := fmt.Sprintf(`SELECT record_json FROM %s WHERE organization_id = $1 ORDER BY seq DESC LIMIT 200`, s.table)
+		q := fmt.Sprintf(`SELECT record_json FROM %s WHERE organization_id = $1 AND (record_json->>'galleryHidden') IS DISTINCT FROM 'true' ORDER BY seq DESC LIMIT 200`, s.table)
 		rows, err = s.db.Query(ctx, q, orgID)
 	}
 	if err != nil {
@@ -376,4 +376,3 @@ func (s *PostgresTaskStore) FailQueued(ctx context.Context, code, message string
 	}
 	return count, nil
 }
-
