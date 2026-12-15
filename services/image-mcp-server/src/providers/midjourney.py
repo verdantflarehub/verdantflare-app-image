@@ -1,4 +1,5 @@
 """Midjourney membership channel. Recovery never submits or changes channels."""
+import base64
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
@@ -55,18 +56,50 @@ def validation_config(raw=None):
 
 def normalize(params):
     p = dict(params)
-    if p.get("action") not in ("generate", "edit", "inpaint"):
+    if p.get("action") not in ("generate", "edit") or p.get("upscale") is not None:
         raise ValueError("capability_not_supported")
-    # T3.1 deliberately keeps unverified edit/inpaint/upscale adapters closed.
-    if p["action"] != "generate" or p.get("upscale") is not None:
-        raise ValueError("capability_not_supported")
-    allowed = {"model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "thinking", "seed", "stylize", "chaos", "stealth", "channel_account_id", "budget_limit", "budget_unit", "resubmit_of"}
+    allowed = {
+        "model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "thinking",
+        "seed", "stylize", "chaos", "weird", "sref", "sw", "negative_prompt",
+        "personalize", "stealth", "source_artifact_id", "reference_artifact_ids",
+        "resolution", "quality", "channel_account_id", "budget_limit", "budget_unit",
+        "resubmit_of",
+    }
     if any(k not in allowed and v not in (None, "", [], "auto") for k, v in p.items()):
         raise ValueError("unsupported_parameter")
     p = {k: v for k, v in p.items() if k in allowed and v is not None}
+    p.pop("resolution", None)
+    p.pop("quality", None)
+    if p.get("stealth") is not None and not isinstance(p["stealth"], bool):
+        raise ValueError("unsupported_parameter")
+    if "source_artifact_id" in p:
+        if not isinstance(p["source_artifact_id"], str):
+            raise ValueError("unsupported_parameter")
+        src_id = p["source_artifact_id"].strip()
+        if src_id:
+            p["source_artifact_id"] = src_id
+        else:
+            p.pop("source_artifact_id", None)
+    if "reference_artifact_ids" in p:
+        raw_refs = p["reference_artifact_ids"]
+        if not isinstance(raw_refs, (list, tuple)) or any(not isinstance(x, str) for x in raw_refs):
+            raise ValueError("unsupported_parameter")
+        clean_refs = [x.strip() for x in raw_refs if x.strip()]
+        if clean_refs:
+            p["reference_artifact_ids"] = clean_refs
+        else:
+            p.pop("reference_artifact_ids", None)
+    input_ids = list(dict.fromkeys(
+        x for x in [p.get("source_artifact_id"), *(p.get("reference_artifact_ids") or [])]
+        if isinstance(x, str) and x
+    ))
+    if len(input_ids) > 4:
+        raise ValueError("unsupported_parameter")
+    if p["action"] == "edit" and not input_ids:
+        raise ValueError("source_artifact_required")
     p.setdefault("speed", "relax")
     if not p.get("model"):
-        p["model"] = DEFAULT_MIDJOURNEY_MODEL
+        p["model"] = "midjourney-v8.2" if p["action"] == "edit" else DEFAULT_MIDJOURNEY_MODEL
     p = normalize_apimart_params(p)
     account = p.get("channel_account_id")
     if account is not None and (not isinstance(account, str) or not re.fullmatch(r"default|acct_[0-9a-f]{8}", account)):
@@ -149,13 +182,48 @@ class MidjourneyChannel(ImageChannel):
                 response = self.client.get(self.endpoint + "/v1/calls/by-idempotency/" + quote(job.task_id, safe=""), headers=headers)
             else:
                 params = dict(job.params)
+                raw_input_ids = [params.get("source_artifact_id"), *(params.get("reference_artifact_ids") or [])]
+                input_ids = list(dict.fromkeys(
+                    aid.strip() for aid in raw_input_ids if isinstance(aid, str) and aid.strip()
+                ))
+                if len(input_ids) > 4:
+                    raise ValueError("unsupported_parameter")
+                if params.get("action") == "edit" and not input_ids:
+                    raise ValueError("source_artifact_required")
+                inputs = []
+                for idx, artifact_id in enumerate(input_ids):
+                    art = manager.artifacts.get(artifact_id, job.project_id)
+                    data = manager.artifacts.content_path(art).read_bytes()
+                    if hashlib.sha256(data).hexdigest() != art.sha256:
+                        raise ValueError("source_integrity_failed")
+                    inputs.append({
+                        "role": "source" if (idx == 0 and params.get("action") == "edit") else "image_prompt",
+                        "ordinal": idx,
+                        "mime": art.media_type,
+                        "bytes": base64.b64encode(data).decode("ascii"),
+                    })
                 self.check(job.project_id, actor, params)
+                parameters = {
+                    k: params[k]
+                    for k in ("prompt", "speed", "stylize", "chaos", "weird", "seed", "hd", "raw", "thinking", "stealth")
+                    if params.get(k) is not None
+                }
+                for str_key in ("sref", "personalize"):
+                    val = params.get(str_key)
+                    if isinstance(val, str) and val:
+                        parameters[str_key] = val
+                if params.get("negative_prompt"):
+                    parameters["no"] = params["negative_prompt"]
+                if params.get("sw") is not None:
+                    parameters["sw"] = params["sw"]
+                if params.get("aspect_ratio"):
+                    parameters["ar"] = params["aspect_ratio"]
+                if params.get("action") == "edit":
+                    parameters["mode"] = "edit"
                 payload = dict(organization_id=actor["organization_id"], project_id=job.project_id,
                                user_id=actor["user_id"], domain_task_id=job.task_id, idempotency_key=job.task_id,
-                               capability_id=params["capability_id"], model_id=params["model"], inputs=[],
-                               parameters={k: params[k] for k in ("prompt", "speed", "stylize", "chaos", "seed", "hd", "raw", "thinking", "stealth") if params.get(k) is not None})
-                if params.get("aspect_ratio"):
-                    payload["parameters"]["ar"] = params["aspect_ratio"]
+                               capability_id=params["capability_id"], model_id=params["model"], inputs=inputs,
+                               parameters=parameters)
                 for key in ("channel_account_id", "budget_limit", "budget_unit", "validation_run", "first_validation_digest", "resubmit_of"):
                     if params.get(key) is not None:
                         payload[key] = params[key]

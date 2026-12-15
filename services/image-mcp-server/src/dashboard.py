@@ -65,7 +65,7 @@ def resolve_dashboard_app_version(
         cleaned = cleaned.split("-", 1)[0].split("+", 1)[0]
         if _STRICT_SEMVER_RE.fullmatch(cleaned):
             return cleaned
-    return "0.2.123"
+    return "0.2.124"
 
 
 def build_wujie_dashboard_bundle(
@@ -673,6 +673,42 @@ def _authorize_dashboard_project(
     return None
 
 
+def _is_project_auth_active() -> bool:
+    return bool(
+        os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
+        and os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
+    )
+
+
+def _infer_recent_writable_project(request: Request) -> str:
+    """When project_id is omitted or 'default' under active project auth, infer caller's recent writable project."""
+    if not _is_project_auth_active():
+        return "default"
+    if _authorize_dashboard_project(request, "default", require_write=True) is None:
+        return "default"
+    tasks_store = getattr(request.app.state, "tasks", None)
+    if tasks_store is None or not hasattr(tasks_store, "list_tasks"):
+        return "default"
+    try:
+        records, _ = tasks_store.list_tasks(limit=50, include_nsfw=True)
+    except TypeError:
+        records, _ = tasks_store.list_tasks(limit=50)
+    checked: set[tuple[str, str | None]] = set()
+    for rec in records:
+        cand_proj = str(getattr(rec, "project_id", "") or "").strip()
+        if not cand_proj or cand_proj == "default":
+            continue
+        key = (cand_proj, _saved_task_org(rec))
+        if key in checked:
+            continue
+        checked.add(key)
+        if _authorize_dashboard_project(
+            request, cand_proj, saved_org=key[1], require_write=True
+        ) is None:
+            return cand_proj
+    return "default"
+
+
 def _is_single_output_task(record: Any, tasks_store: Any = None, artifacts_store: Any = None) -> bool:
     if tasks_store is not None and hasattr(tasks_store, "list_task_outputs"):
         try:
@@ -1149,7 +1185,10 @@ async def api_create_task(request: Request) -> Response:
     except Exception:
         return JSONResponse({"error": "invalid_json"}, status_code=400)
 
-    project_id = str(body.get("project_id", "default")).strip() or "default"
+    raw_project = body.get("project_id")
+    project_id = str(raw_project if raw_project is not None else "").strip() or "default"
+    if project_id == "default" and _is_project_auth_active():
+        project_id = await asyncio.to_thread(_infer_recent_writable_project, request)
     prompt = str(body.get("prompt", "")).strip()
     if not prompt:
         return JSONResponse({"error": "prompt_is_required"}, status_code=400)
@@ -1224,7 +1263,7 @@ async def api_create_task(request: Request) -> Response:
         for key in (
             "speed", "stylize", "chaos", "weird", "seed", "negative_prompt",
             "sref", "sw", "cref", "cw", "personalize", "hd", "raw", "thinking",
-            "upscale", "upscale_index",
+            "stealth", "upscale", "upscale_index",
         ):
             if body.get(key) is not None:
                 params[key] = body[key]
@@ -1266,6 +1305,9 @@ async def api_create_task(request: Request) -> Response:
                   "apimart": queue_mgr.apimart_channel}.get(engine)
             if ch is not None:
                 params["budget_limit"] = os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1")
+        if engine == "midjourney" and "budget_limit" not in params:
+            params["budget_limit"] = os.environ.get("IMAGE_MIDJOURNEY_DEFAULT_BUDGET_LIMIT", "5")
+            params.setdefault("budget_unit", "gpu_minutes")
         if engine == "midjourney" and not body.get("resolution"):
             params.pop("resolution", None)
         params = queue_mgr.prepare(engine, project_id, params)
@@ -1594,23 +1636,89 @@ async def api_artifact_chunk_json(request: Request) -> Response:
         )
 
 
+UPLOAD_ARTIFACT_MAX_BYTES = 10 * 1024 * 1024
+
+
 async def api_upload_artifact(request: Request) -> Response:
     if not check_auth(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    is_json = content_type == "application/json" or content_type.endswith("+json")
     try:
-        form = await request.form()
-        project_id = str(form.get("project_id", "default")).strip() or "default"
-        upload_file = form.get("file")
-        if not upload_file:
-            return JSONResponse({"error": "file_is_required"}, status_code=400)
-        filename = getattr(upload_file, "filename", "upload.png") or "upload.png"
-        content = await upload_file.read()
+        if is_json:
+            try:
+                body = await request.json()
+            except Exception:
+                return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
+            if not isinstance(body, dict):
+                return JSONResponse({"code": "INVALID_JSON", "error": "invalid_json"}, status_code=400)
+            raw_project = body.get("project_id")
+            if raw_project is not None and not isinstance(raw_project, str):
+                return JSONResponse({"code": "INVALID_PROJECT_ID", "error": "invalid_project_id"}, status_code=400)
+            project_id = (raw_project or "").strip() or "default"
+            raw_filename = body.get("filename")
+            if raw_filename is not None and not isinstance(raw_filename, str):
+                return JSONResponse({"code": "INVALID_FILENAME", "error": "invalid_filename"}, status_code=400)
+            clean_name = Path((raw_filename or "").replace("\\", "/")).name.strip()
+            if clean_name in ("", ".", ".."):
+                clean_name = "upload.png"
+            filename = clean_name
+            raw_mime = body.get("mime_type")
+            if raw_mime is not None and not isinstance(raw_mime, str):
+                return JSONResponse({"code": "INVALID_MIME_TYPE", "error": "invalid_mime_type"}, status_code=400)
+            raw_b64 = body.get("data_b64")
+            if not isinstance(raw_b64, str) or not raw_b64.strip():
+                return JSONResponse({"code": "FILE_REQUIRED", "error": "data_b64_is_required"}, status_code=400)
+            b64_str = raw_b64.strip()
+            header_mime = ""
+            if b64_str.startswith("data:") and "," in b64_str:
+                prefix, rest = b64_str.split(",", 1)
+                if ";base64" in prefix.lower():
+                    header_part = prefix[5:].split(";", 1)[0].strip()
+                    if header_part:
+                        header_mime = header_part
+                    b64_str = rest.strip()
+            if len(b64_str) > 15 * 1024 * 1024:
+                return JSONResponse({"code": "PAYLOAD_TOO_LARGE", "error": "payload_too_large"}, status_code=413)
+            try:
+                content = base64.b64decode(b64_str, validate=True)
+            except Exception:
+                try:
+                    compact = re.sub(r"\s+", "", b64_str)
+                    content = base64.b64decode(compact, validate=True)
+                except Exception:
+                    return JSONResponse({"code": "INVALID_BASE64", "error": "invalid_base64"}, status_code=400)
+            if not content:
+                return JSONResponse({"code": "EMPTY_FILE", "error": "empty_file"}, status_code=400)
+            if len(content) > UPLOAD_ARTIFACT_MAX_BYTES:
+                return JSONResponse({"code": "PAYLOAD_TOO_LARGE", "error": "payload_too_large"}, status_code=413)
+            media_type = (raw_mime or "").strip() or header_mime or "image/png"
+        else:
+            form = await request.form()
+            project_id = str(form.get("project_id", "default")).strip() or "default"
+            upload_file = form.get("file")
+            if not upload_file:
+                return JSONResponse({"code": "FILE_REQUIRED", "error": "file_is_required"}, status_code=400)
+            filename = getattr(upload_file, "filename", "upload.png") or "upload.png"
+            content = await upload_file.read()
+            media_type = getattr(upload_file, "content_type", "image/png") or "image/png"
+
+        if _is_project_auth_active():
+            if project_id == "default":
+                project_id = await asyncio.to_thread(_infer_recent_writable_project, request)
+            else:
+                denied = await asyncio.to_thread(
+                    _authorize_dashboard_project, request, project_id, require_write=True
+                )
+                if denied is not None:
+                    return denied
+
         artifacts_store = request.app.state.artifacts
         rec = artifacts_store.create_from_bytes(
             project_id=project_id,
             filename=filename,
             data=content,
-            media_type=getattr(upload_file, "content_type", "image/png") or "image/png",
+            media_type=media_type,
         )
         return JSONResponse(
             {
@@ -1622,7 +1730,7 @@ async def api_upload_artifact(request: Request) -> Response:
             status_code=201,
         )
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        return JSONResponse({"code": "UPLOAD_FAILED", "error": str(exc)}, status_code=400)
 
 
 def _get_ratings_store(request: Request):

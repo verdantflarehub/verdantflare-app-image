@@ -488,6 +488,188 @@ class TestDashboardStaticHtml(unittest.TestCase):
                 self.assertEqual(total, 1)
                 self.assertEqual(remaining[0].task_id, newest.task_id)
 
+    def test_midjourney_default_budget_and_project_inference_and_json_upload(self):
+        import base64
+        import io
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import AsyncMock, Mock, patch
+        import httpx
+        from PIL import Image
+        from starlette.applications import Starlette
+        from starlette.routing import Route
+        from starlette.testclient import TestClient as DirectTestClient
+        from src.artifacts import ArtifactStore
+        from src.channel_authority import CALLER
+        from src.dashboard import api_create_task, api_upload_artifact
+        from src.providers.midjourney import MidjourneyChannel
+        from src.queue import TaskQueueManager
+        from src.tasks import TaskStore
+
+        buf = io.BytesIO()
+        Image.new("RGB", (12, 12), color=(40, 80, 120)).save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        png_b64 = base64.b64encode(png_bytes).decode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task_store = TaskStore(root / "tasks.db")
+            task_store.ensure_ready()
+            art_store = ArtifactStore(root / "artifacts")
+            art_store.ensure_ready()
+
+            actor_a = {"user_id": "user-a", "organization_id": "org-a"}
+
+            def mj_transport(req: httpx.Request) -> httpx.Response:
+                if req.url.path == "/v1/capabilities":
+                    return httpx.Response(200, json={
+                        "schema_version": 1,
+                        "channel_id": "midjourney",
+                        "capabilities": [
+                            {"capability_id": "mj.v8_2.edit", "model_id": "midjourney-v8.2", "execution_state": "enabled"},
+                            {"capability_id": "mj.v9.generate", "model_id": "midjourney-v9", "execution_state": "enabled"},
+                        ],
+                    })
+                return httpx.Response(500)
+
+            def auth_transport(req: httpx.Request) -> httpx.Response:
+                body = json.loads(req.content)
+                proj = body.get("project_id")
+                uid = req.headers.get("x-user-id")
+                oid = req.headers.get("x-organization-id")
+                if proj == "proj-authorized-a" and uid == "user-a" and oid == "org-a":
+                    return httpx.Response(200, json={"ok": True})
+                return httpx.Response(403, json={"error": "denied"})
+
+            mj_client = httpx.Client(transport=httpx.MockTransport(mj_transport))
+            auth_client = httpx.Client(transport=httpx.MockTransport(auth_transport))
+            self.addCleanup(mj_client.close)
+            self.addCleanup(auth_client.close)
+
+            mj_channel = MidjourneyChannel("https://midjourney.invalid", "t" * 32, mj_client)
+            qm = TaskQueueManager(
+                tasks=task_store,
+                artifacts=art_store,
+                codex_provider=Mock(),
+                gemini_provider=Mock(),
+                midjourney_channel=mj_channel,
+                google_authorize=lambda proj, auth=None, *, require_write=True: (
+                    actor_a if proj == "proj-authorized-a" else (_ for _ in ()).throw(ValueError("project_access_denied"))
+                ),
+            )
+            qm.enqueue = AsyncMock()
+
+            # Seed one task for org-b and one recent writable task for org-a
+            task_store.create(
+                project_id="proj-authorized-a",
+                idempotency_key="seed-a",
+                engine="codex",
+                model="gpt-image-2.6-sunburst",
+                request_params={"prompt": "seed a", "channel_authority": {"organization_id": "org-a"}},
+            )
+            task_store.create(
+                project_id="proj-other-b",
+                idempotency_key="seed-b",
+                engine="codex",
+                model="gpt-image-2.6-sunburst",
+                request_params={"prompt": "seed b", "channel_authority": {"organization_id": "org-b"}},
+            )
+
+            mini_app = Starlette(
+                routes=[
+                    Route("/api/tasks", api_create_task, methods=["POST"]),
+                    Route("/api/artifacts/upload", api_upload_artifact, methods=["POST"]),
+                ]
+            )
+            mini_app.state.tasks = task_store
+            mini_app.state.artifacts = art_store
+            mini_app.state.queue_manager = qm
+            mini_app.state.authority_client = auth_client
+
+            with patch.dict(os.environ, {
+                "IMAGE_MCP_BEARER_TOKEN": "dash-secret-token",
+                "IMAGE_PROJECT_SERVICE_URL": "https://project.invalid",
+                "IMAGE_PROJECT_SERVICE_TOKEN": "proj-service-token",
+                "IMAGE_MIDJOURNEY_DEFAULT_BUDGET_LIMIT": "7",
+            }):
+                tok = CALLER.set(actor_a)
+                try:
+                    with DirectTestClient(mini_app) as client:
+                        headers = {"Authorization": "Bearer dash-secret-token"}
+
+                        # 1. JSON upload with data:...;base64, prefix & omitted project_id infers proj-authorized-a
+                        up_resp = client.post(
+                            "/api/artifacts/upload",
+                            headers=headers,
+                            json={
+                                "filename": "ref.png",
+                                "mime_type": "image/png",
+                                "data_b64": f"data:image/png;base64,{png_b64}",
+                            },
+                        )
+                        self.assertEqual(up_resp.status_code, 201, up_resp.text)
+                        up_json = up_resp.json()
+                        self.assertEqual(up_json["status"], "completed")
+                        self.assertEqual(up_json["project_id"], "proj-authorized-a")
+                        uploaded_id = up_json["artifact"]["artifact_id"]
+                        self.assertEqual(art_store.get(uploaded_id, "proj-authorized-a").size_bytes, len(png_bytes))
+
+                        # 2. Explicit unauthorized project_id on JSON upload returns 403 with top-level code
+                        denied_up = client.post(
+                            "/api/artifacts/upload",
+                            headers=headers,
+                            json={
+                                "project_id": "proj-other-b",
+                                "filename": "ref.png",
+                                "data_b64": png_b64,
+                            },
+                        )
+                        self.assertEqual(denied_up.status_code, 403, denied_up.text)
+                        self.assertEqual(denied_up.json().get("code"), "ACCESS_DENIED")
+
+                        # 3. Empty / invalid JSON upload errors return >=400 with top-level code
+                        bad_b64 = client.post(
+                            "/api/artifacts/upload",
+                            headers=headers,
+                            json={"data_b64": "%%%not-base64%%%"},
+                        )
+                        self.assertEqual(bad_b64.status_code, 400)
+                        self.assertEqual(bad_b64.json().get("code"), "INVALID_BASE64")
+
+                        oversized_b64 = base64.b64encode(b"x" * (10 * 1024 * 1024 + 1)).decode("ascii")
+                        too_big = client.post(
+                            "/api/artifacts/upload",
+                            headers=headers,
+                            json={"data_b64": oversized_b64},
+                        )
+                        self.assertEqual(too_big.status_code, 413)
+                        self.assertEqual(too_big.json().get("code"), "PAYLOAD_TOO_LARGE")
+
+                        # 4. api_create_task for engine="midjourney" auto-infers project_id, defaults budget_limit & gpu_minutes, preserves stealth
+                        create_resp = client.post(
+                            "/api/tasks",
+                            headers=headers,
+                            json={
+                                "engine": "midjourney",
+                                "action": "edit",
+                                "model": "midjourney-v8.2",
+                                "prompt": "dramatic rim light",
+                                "speed": "fast",
+                                "stealth": True,
+                                "source_artifact_id": uploaded_id,
+                            },
+                        )
+                        self.assertEqual(create_resp.status_code, 201, create_resp.text)
+                        created = task_store.get(create_resp.json()["task_id"])
+                        self.assertEqual(created.project_id, "proj-authorized-a")
+                        self.assertEqual(created.request_params["budget_limit"], "7")
+                        self.assertEqual(created.request_params["budget_unit"], "gpu_minutes")
+                        self.assertTrue(created.request_params["stealth"])
+                        self.assertEqual(created.request_params["capability_id"], "mj.v8_2.edit")
+                finally:
+                    CALLER.reset(tok)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -277,3 +277,164 @@ class MidjourneyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "channel_account_mismatch"):
             manager.tasks.midjourney_account(job.task_id, "default")
         self.assertEqual(manager.tasks.get(job.task_id).request_params["account_id"], "acct_12345678")
+
+    def test_edit_normalization_and_extended_parameters(self):
+        v82_edit = normalize(dict(
+            prompt="cinematic edit",
+            action="edit",
+            model="midjourney-v8.2",
+            source_artifact_id="art-0123456789abcdef",
+            reference_artifact_ids=["art-fedcba9876543210"],
+            weird=250,
+            sref="https://example.com/style.png 12345",
+            sw=400,
+            negative_prompt="blurry watermark",
+            personalize="pcode123",
+            stealth=True,
+            resolution="2k",
+            quality="hd",
+        ))
+        self.assertEqual(v82_edit["capability_id"], "mj.v8_2.edit")
+        self.assertNotIn("resolution", v82_edit)
+        self.assertNotIn("quality", v82_edit)
+        self.assertEqual(v82_edit["weird"], 250)
+        self.assertEqual(v82_edit["sw"], 400)
+        self.assertEqual(v82_edit["negative_prompt"], "blurry watermark")
+        self.assertEqual(v82_edit["personalize"], "pcode123")
+        self.assertTrue(v82_edit["stealth"])
+
+        niji_edit = normalize(dict(
+            prompt="anime edit",
+            action="edit",
+            model="midjourney-niji-8",
+            reference_artifact_ids=["art-1111222233334444"],
+        ))
+        self.assertEqual(niji_edit["capability_id"], "mj.niji_8.edit")
+
+        with self.assertRaisesRegex(ValueError, "capability_not_supported"):
+            normalize(dict(
+                prompt="v9 edit forbidden",
+                action="edit",
+                model="midjourney-v9",
+                source_artifact_id="art-0123456789abcdef",
+            ))
+        with self.assertRaisesRegex(ValueError, "source_artifact_required"):
+            normalize(dict(prompt="missing source", action="edit", model="midjourney-v8.2"))
+        with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+            normalize(dict(
+                prompt="too many refs",
+                action="edit",
+                model="midjourney-v8.2",
+                source_artifact_id="art-0000000000000001",
+                reference_artifact_ids=[
+                    "art-0000000000000002",
+                    "art-0000000000000003",
+                    "art-0000000000000004",
+                    "art-0000000000000005",
+                ],
+            ))
+
+    def test_execute_sends_edit_inputs_roles_and_mj_parameters(self):
+        import base64
+        manager = self.manager()
+        src_art = manager.artifacts.create_from_bytes(self.project, "src.png", self.raw[0], "image/png")
+        ref_art = manager.artifacts.create_from_bytes(self.project, "ref.png", self.raw[1], "image/png")
+        captured = {}
+
+        def handle_edit(req):
+            if req.url.path == "/v1/capabilities":
+                return httpx.Response(200, json=dict(
+                    schema_version=1,
+                    channel_id="midjourney",
+                    first_validation_digest=self.remote_digest,
+                    capabilities=[
+                        dict(capability_id="mj.v8_2.edit", model_id="midjourney-v8.2", execution_state="enabled"),
+                        dict(capability_id="mj.niji_8.generate", model_id="midjourney-niji-8", execution_state="enabled"),
+                    ],
+                ))
+            if req.method == "POST" and req.url.path == "/v1/calls":
+                captured["payload"] = json.loads(req.content)
+                return httpx.Response(200, json=dict(
+                    schema_version=1, call_id="call_abcdef", account_id="default",
+                    accepted=True, state="running",
+                ))
+            return self.handle(req)
+
+        with httpx.Client(transport=httpx.MockTransport(handle_edit)) as client, patch.object(self.channel, "client", client):
+            params = manager.prepare("midjourney", self.project, dict(
+                prompt="relight portrait",
+                action="edit",
+                model="midjourney-v8.2",
+                aspect_ratio="16:9",
+                speed="fast",
+                budget_limit="5",
+                budget_unit="gpu_minutes",
+                source_artifact_id=src_art.artifact_id,
+                reference_artifact_ids=[src_art.artifact_id, ref_art.artifact_id],
+                weird=120,
+                sref="https://example.com/s.png",
+                sw=300,
+                negative_prompt="lowres text",
+                personalize="myprofile",
+                stealth=True,
+            ))
+            task = manager.tasks.create(self.project, "edit-key", "midjourney", params, model=params["model"])
+            manager.tasks.claim_task(task.task_id)
+            job = TaskJob(task.task_id, self.project, "midjourney", "edit", params)
+            manager._execute_channel(job)
+
+            payload = captured["payload"]
+            self.assertEqual(payload["capability_id"], "mj.v8_2.edit")
+            self.assertEqual(payload["model_id"], "midjourney-v8.2")
+            self.assertEqual(len(payload["inputs"]), 2)
+            self.assertEqual(payload["inputs"][0], {
+                "role": "source",
+                "ordinal": 0,
+                "mime": "image/png",
+                "bytes": base64.b64encode(self.raw[0]).decode("ascii"),
+            })
+            self.assertEqual(payload["inputs"][1], {
+                "role": "image_prompt",
+                "ordinal": 1,
+                "mime": "image/png",
+                "bytes": base64.b64encode(self.raw[1]).decode("ascii"),
+            })
+            self.assertEqual(payload["parameters"], {
+                "prompt": "relight portrait",
+                "speed": "fast",
+                "weird": 120,
+                "stealth": True,
+                "sref": "https://example.com/s.png",
+                "personalize": "myprofile",
+                "no": "lowres text",
+                "sw": 300,
+                "ar": "16:9",
+                "mode": "edit",
+            })
+
+            # Generate with reference_artifact_ids uses image_prompt role for ordinal 0 as well
+            gen_params = manager.prepare("midjourney", self.project, dict(
+                prompt="character sheet",
+                action="generate",
+                model="midjourney-niji-8",
+                reference_artifact_ids=[ref_art.artifact_id],
+                budget_limit="5",
+                budget_unit="gpu_minutes",
+            ))
+            gen_task = manager.tasks.create(self.project, "gen-ref-key", "midjourney", gen_params, model=gen_params["model"])
+            manager.tasks.claim_task(gen_task.task_id)
+            manager._execute_channel(TaskJob(gen_task.task_id, self.project, "midjourney", "generate", gen_params))
+            self.assertEqual(captured["payload"]["inputs"], [{
+                "role": "image_prompt",
+                "ordinal": 0,
+                "mime": "image/png",
+                "bytes": base64.b64encode(self.raw[1]).decode("ascii"),
+            }])
+            self.assertNotIn("mode", captured["payload"]["parameters"])
+
+            # Tampered artifact triggers source_integrity_failed
+            manager.artifacts.content_path(src_art).write_bytes(b"corrupted")
+            bad_task = manager.tasks.create(self.project, "tampered-key", "midjourney", params, model=params["model"])
+            manager.tasks.claim_task(bad_task.task_id)
+            with self.assertRaisesRegex(ValueError, "source_integrity_failed"):
+                manager._execute_channel(TaskJob(bad_task.task_id, self.project, "midjourney", "edit", params))
