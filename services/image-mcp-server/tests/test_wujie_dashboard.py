@@ -256,6 +256,18 @@ console.log('OPERATOR_MAPPING_OK');
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("OPERATOR_MAPPING_OK", proc.stdout)
 
+    def test_wujie_dashboard_has_no_inline_dom_event_handlers(self) -> None:
+        html = STATIC_HTML_PATH.read_text(encoding="utf-8")
+        inline_handlers = re.findall(r"\bon(?:click|change|input|submit|keydown|keyup|focus|blur)=", html, flags=re.I)
+        self.assertEqual(inline_handlers, [], f"Wujie Shadow DOM breaks inline event handlers: {inline_handlers}")
+        for required_binding in (
+            "getElementById('chkCleanUnknown')?.addEventListener?.('change', syncCleanupDialogState)",
+            "getElementById('chkCleanFailed')?.addEventListener?.('change', syncCleanupDialogState)",
+            "getElementById('btnCancelCleanup')?.addEventListener?.('click', closeCleanupModal)",
+            "getElementById('btnConfirmCleanup')?.addEventListener?.('click', executeCleanupTasks)",
+        ):
+            self.assertIn(required_binding, html)
+
 
 if __name__ == "__main__":
     unittest.main()

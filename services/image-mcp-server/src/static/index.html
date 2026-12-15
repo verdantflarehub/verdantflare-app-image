@@ -1773,7 +1773,7 @@
        ========================================================================== -->
   <main class="main" id="mainArea">
     <nav class="breadcrumb" id="imageBreadcrumb" aria-label="面包屑">
-      <a href="#tasks" onclick="switchView('tasks', true); return false;">Image MCP</a>
+      <a href="#tasks" id="breadcrumbHomeLink">Image MCP</a>
       <span aria-hidden="true">/</span>
       <span id="crumbCurrent" aria-current="page">任务</span>
     </nav>
@@ -1835,8 +1835,8 @@
         <span class="task-summary" id="taskSummary">正在读取任务…</span>
       </div>
       <div class="state-panel" id="taskActionStatus" role="status" aria-live="polite" hidden></div>
-      <dialog id="ratingClearDialog"><p>设为 SFW？确认后这张图片将作为普通内容显示。</p><button type="button" onclick="document.getElementById('ratingClearDialog').close('cancel')" class="btn">取消</button><button type="button" onclick="document.getElementById('ratingClearDialog').close('confirm')" class="btn primary">确认</button></dialog>
-      <dialog id="taskDeleteDialog" aria-label="删除任务"><p>删除这个任务？此操作不可恢复。</p><button type="button" onclick="document.getElementById('taskDeleteDialog').close('cancel')" class="btn">取消</button><button type="button" onclick="document.getElementById('taskDeleteDialog').close('confirm')" class="btn primary">确认删除</button></dialog>
+      <dialog id="ratingClearDialog"><p>设为 SFW？确认后这张图片将作为普通内容显示。</p><button type="button" data-dialog-close="cancel" class="btn">取消</button><button type="button" data-dialog-close="confirm" class="btn primary">确认</button></dialog>
+      <dialog id="taskDeleteDialog" aria-label="删除任务"><p>删除这个任务？此操作不可恢复。</p><button type="button" data-dialog-close="cancel" class="btn">取消</button><button type="button" data-dialog-close="confirm" class="btn primary">确认删除</button></dialog>
       <dialog id="zombieCleanupDialog" aria-labelledby="zombieDialogTitle">
         <div class="cleanup-dialog-head">
           <h3 id="zombieDialogTitle">清理任务</h3>
@@ -1844,7 +1844,7 @@
         <p class="cleanup-dialog-desc">请选择需要批量统一清理的任务类别：</p>
         <div class="cleanup-options">
           <label class="cleanup-check-card checked-amber" id="cardCheckUnknown">
-            <input type="checkbox" id="chkCleanUnknown" checked onchange="syncCleanupDialogState()"/>
+            <input type="checkbox" id="chkCleanUnknown" checked/>
             <div class="cleanup-check-body">
               <div class="cleanup-check-top">
                 <span class="cleanup-check-title">待核对任务 <span class="cleanup-default-pill">默认勾选</span></span>
@@ -1854,7 +1854,7 @@
             </div>
           </label>
           <label class="cleanup-check-card" id="cardCheckFailed">
-            <input type="checkbox" id="chkCleanFailed" onchange="syncCleanupDialogState()"/>
+            <input type="checkbox" id="chkCleanFailed"/>
             <div class="cleanup-check-body">
               <div class="cleanup-check-top">
                 <span class="cleanup-check-title">已失败任务</span>
@@ -1867,8 +1867,8 @@
         <div class="cleanup-dialog-foot">
           <span class="cleanup-dialog-hint num" id="dialogSelectedSummary">已选 1 类 · 共 0 项待清理</span>
           <div class="cleanup-dialog-btns">
-            <button type="button" class="btn" onclick="closeCleanupModal()">取消</button>
-            <button type="button" class="btn primary" id="btnConfirmCleanup" onclick="executeCleanupTasks()">确认</button>
+            <button type="button" class="btn" id="btnCancelCleanup">取消</button>
+            <button type="button" class="btn primary" id="btnConfirmCleanup">确认</button>
           </div>
         </div>
       </dialog>
@@ -2897,7 +2897,7 @@
       taskState.hidden = state === 'ready';
       galleryContainer.setAttribute('aria-busy', taskLoadState === 'loading' ? 'true' : 'false');
       if (state === 'loading') taskState.innerHTML = '<h3>正在加载图像任务…</h3><p>正在读取当前工作区的任务与模型能力。</p>';
-      if (state === 'error') taskState.innerHTML = `<h3>任务暂时无法刷新</h3><p>${escapeHtml(taskLoadError)}${allTasks.length ? ' · 下方保留上次读取的任务。' : ''}</p><button class="btn" onclick="syncBackendTasks()">重试</button>`;
+      if (state === 'error') taskState.innerHTML = `<h3>任务暂时无法刷新</h3><p>${escapeHtml(taskLoadError)}${allTasks.length ? ' · 下方保留上次读取的任务。' : ''}</p><button class="btn" type="button" data-action="retry-sync">重试</button>`;
       if (state === 'empty') taskState.innerHTML = `<h3>${allTasks.length || taskSearchQuery ? '没有匹配的任务' : '暂无图像任务'}</h3><p>${allTasks.length || taskSearchQuery ? '请调整状态、模型、渠道或搜索条件。' : '通过 Studio 或 Image MCP 工具提交图像任务后将在此实时显示。'}</p>`;
       galleryContainer.hidden = empty || taskView !== 'gallery';
       taskTableContainer.hidden = empty || taskView !== 'table';
@@ -3161,6 +3161,7 @@
           showTaskActionStatus(`已统一清理：${parts.join(' + ')}`);
         }
       } catch (err) {
+        closeCleanupModal();
         showTaskActionStatus(`清理失败：${err.message || err}`, true);
       } finally {
         if (btnConfirm) {
@@ -3171,6 +3172,24 @@
     }
 
     document.getElementById('btnCleanupZombies')?.addEventListener?.('click', openCleanupModal);
+    document.getElementById('chkCleanUnknown')?.addEventListener?.('change', syncCleanupDialogState);
+    document.getElementById('chkCleanFailed')?.addEventListener?.('change', syncCleanupDialogState);
+    document.getElementById('btnCancelCleanup')?.addEventListener?.('click', closeCleanupModal);
+    document.getElementById('btnConfirmCleanup')?.addEventListener?.('click', executeCleanupTasks);
+    document.getElementById('breadcrumbHomeLink')?.addEventListener?.('click', (e) => {
+      e.preventDefault();
+      switchView('tasks', true);
+    });
+    document.getElementById('taskState')?.addEventListener?.('click', (e) => {
+      if (e.target?.closest?.('[data-action="retry-sync"]')) syncBackendTasks();
+    });
+    for (const dialogId of ['ratingClearDialog', 'taskDeleteDialog']) {
+      const dlg = document.getElementById(dialogId);
+      dlg?.addEventListener?.('click', (e) => {
+        const btn = e.target?.closest?.('[data-dialog-close]');
+        if (btn) dlg.close(btn.dataset.dialogClose);
+      });
+    }
 
     function confirmTaskDelete() {
       const dialog = document.getElementById('taskDeleteDialog');
@@ -4586,6 +4605,7 @@
         }
         let removed = 0;
         if (cleanedIds.size > 0) {
+          cleanupCandidates = cleanupCandidates.filter(t => !cleanedIds.has(t.id));
           const beforeLen = allTasks.length;
           allTasks = allTasks.filter(t => !cleanedIds.has(t.id));
           removed = beforeLen - allTasks.length;
