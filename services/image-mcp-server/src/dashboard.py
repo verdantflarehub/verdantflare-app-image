@@ -65,7 +65,7 @@ def resolve_dashboard_app_version(
         cleaned = cleaned.split("-", 1)[0].split("+", 1)[0]
         if _STRICT_SEMVER_RE.fullmatch(cleaned):
             return cleaned
-    return "0.2.124"
+    return "0.2.125"
 
 
 def build_wujie_dashboard_bundle(
