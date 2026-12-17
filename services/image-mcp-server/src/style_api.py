@@ -1,0 +1,126 @@
+"""Shared service boundary for the internal web proxy and MCP tools."""
+import asyncio
+from mcp.server.mcpserver import MCPServer
+import json
+import os
+
+from mcp import types
+from starlette.responses import JSONResponse
+
+from .artifacts import ArtifactError, ArtifactNotFound
+from .channel_authority import CALLER, authorize
+from .style_library import OPERATIONS, StyleError, StyleLibrary
+from .tasks import TaskAdmissionClosed
+
+
+def enabled(key):
+    return os.getenv("IMAGE_STYLES_" + key, "").lower() in ("1", "true")
+
+
+class StyleAPI:
+    def __init__(self, tasks, artifacts, client):
+        self.tasks, self.artifacts, self.client = tasks, artifacts, client
+        self.library = StyleLibrary(tasks.db_path.with_name("styles.db"),
+                                    os.getenv("IMAGE_STYLES_CURSOR_SECRET", "").encode())
+        self.ui = enabled("UI")
+        self.mcp = enabled("MCP")
+        self.write = enabled("WRITE")
+
+    def execute(self, action, payload):
+        caller = CALLER.get()
+        if not caller or not all(str(caller.get(k) or "").strip() for k in ("user_id", "organization_id")):
+            raise StyleError("unauthorized", 401)
+        projects = {}
+        writing = action in ("create", "update")
+
+        def accessible(project, artifact):
+            if project not in projects:
+                try:
+                    authorize(self.client, project, caller, require_write=False)
+                    projects[project] = True
+                except ValueError as exc:
+                    if writing and str(exc) != "project_access_denied":
+                        raise StyleError("authorization_unavailable", 503) from None
+                    projects[project] = False
+            if not projects[project]:
+                return False
+            try:
+                record = self.artifacts.get(artifact, project)
+                return (record.project_id == project and record.artifact_id == artifact
+                        and record.media_type.startswith("image/")
+                        and self.artifacts.content_path(record).is_file())
+            except (ArtifactError, ArtifactNotFound, ValueError, OSError):
+                return False
+
+        activity = None
+        try:
+            if writing:
+                if not self.write:
+                    raise StyleError("style_library_write_disabled", 503)
+                activity = self.tasks.begin_activity("batch")
+            return self.library.call(action, caller, payload, accessible)
+        except TaskAdmissionClosed:
+            raise StyleError("style_library_write_disabled", 503) from None
+        finally:
+            if activity:
+                self.tasks.finish_activity(activity)
+
+    async def http(self, request):
+        if not self.ui:
+            return JSONResponse({"code": "not_found"}, 404)
+        if not CALLER.get() or "token" in request.query_params:
+            return JSONResponse({"code": "unauthorized"}, 401)
+        try:
+            raw = bytearray()
+            async for chunk in request.stream():
+                raw.extend(chunk)
+                if len(raw) > 65536:
+                    raise StyleError("validation_error", 413)
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                raise StyleError("validation_error") from None
+            data = await asyncio.to_thread(self.execute, request.path_params["action"], body)
+            return JSONResponse(data)
+        except StyleError as exc:
+            return JSONResponse(exc.body, exc.status)
+
+    def register(self, mcp, schemas):
+        if not self.mcp:
+            return
+        descriptions = {
+            "list": "Search your private styles by name, code, kind, tag or star.",
+            "get": "Read a private style by id, including its current version.",
+            "create": "Save a private profile, sref, image or combo. Does not generate images.",
+            "update": "Patch a private style at expected_version with a unique operation_id.",
+        }
+
+        mcp.styles = self
+        for action, model in OPERATIONS.items():
+            schema = {"name": "image.style_" + action, "description": descriptions[action],
+                      "inputSchema": model.model_json_schema()}
+            schemas.append(schema)
+            mcp.style_tools[schema["name"]] = types.Tool.model_validate(schema)
+
+
+class ImageServer(MCPServer):
+    """Pass original style arguments to the same strict validator used by HTTP."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.style_tools = {}
+
+    async def list_tools(self):
+        return [*await super().list_tools(), *self.style_tools.values()]
+
+    async def call_tool(self, name, arguments, context=None):
+        if name not in self.style_tools:
+            return await super().call_tool(name, arguments, context)
+        try:
+            data = await asyncio.to_thread(self.styles.execute, name.removeprefix("image.style_"), arguments)
+            error = False
+        except StyleError as exc:
+            data, error = exc.body, True
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
+            structured_content=data, is_error=error)

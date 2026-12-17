@@ -31,7 +31,7 @@ class TestServer(unittest.TestCase):
         with TestClient(app) as client:
             resp = client.post("/image", json={})
             self.assertEqual(resp.status_code, 401)
-            self.assertEqual(resp.json(), {"error": "unauthorized"})
+            self.assertEqual(resp.json(), {"code": "UNAUTHORIZED", "error": "unauthorized"})
 
             resp = client.post("/image", json={}, headers={"Authorization": "Bearer wrong-token"})
             self.assertEqual(resp.status_code, 401)

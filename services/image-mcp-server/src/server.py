@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 from mcp import types
-from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
@@ -78,6 +77,7 @@ from .queue import TaskQueueManager
 from .registry import EtcdRegistry
 from .tasks import TaskAdmissionClosed, TaskConflict, TaskNotFound, TaskStore
 from .upgrade_admission import internal_upgrade_drain
+from .style_api import ImageServer, StyleAPI
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
 from .providers.google_flow import FlowChannel
@@ -128,7 +128,7 @@ queue_manager = TaskQueueManager(
     ),
 )
 
-mcp = MCPServer("VerdantFlare Image")
+mcp = ImageServer("VerdantFlare Image")
 
 IMAGE_TOOLS_SCHEMA = [
     {
@@ -496,6 +496,8 @@ def resolve_service_version(
 
 
 SERVICE_VERSION = resolve_service_version()
+style_api = StyleAPI(tasks, artifacts, authority_client)
+style_api.register(mcp, IMAGE_TOOLS_SCHEMA)
 registry = EtcdRegistry(domain="image", tools=IMAGE_TOOLS_SCHEMA, version=SERVICE_VERSION)
 
 
@@ -2384,6 +2386,7 @@ mcp_app = mcp.streamable_http_app(
 )
 app = Starlette(
     routes=[
+        Route("/internal/styles/{action}", style_api.http, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
         Route("/image/health", health, methods=["GET"]),
         Route("/dashboard", dashboard_page, methods=["GET"]),

@@ -386,11 +386,15 @@ class TaskStore:
 
     @contextmanager
     def execution_owner(self):
-        import fcntl
-
         self.ensure_ready()
         with self.db_path.with_name("image-execution.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self._get_conn() as conn:
                 conn.execute("""
                     DELETE FROM image_execution_activity WHERE owner != ? AND (
