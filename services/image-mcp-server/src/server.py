@@ -180,7 +180,8 @@ IMAGE_TOOLS_SCHEMA = [
                 "stylize": {"type": "integer", "description": "Midjourney --stylize [0, 1000] (apimart)"},
                 "chaos": {"type": "integer", "description": "Midjourney --chaos [0, 100] (apimart)"},
                 "weird": {"type": "integer", "description": "Midjourney --weird [0, 3000] (apimart)"},
-                "sref": {"type": "string", "description": "Midjourney --sref HTTPS URL, numeric style code, or 'random' (apimart)"},
+                "style_references": {"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":False,"required":["artifact_id","weight"],"properties":{"artifact_id":{"type":"string","pattern":"^art-[0-9a-f]{16}$"},"weight":{"type":"integer","minimum":1,"maximum":100}}}},
+            "sref": {"type": "string", "description": "Midjourney --sref HTTPS URL, numeric style code, or 'random' (apimart)"},
                 "iw": {"type": "number", "minimum": 0, "maximum": 3, "description": "APIMart image weight, Niji 8 maximum 2"},
                 "sw": {"type": "integer", "description": "Midjourney --sw [0, 1000] style weight (apimart)"},
                 "cref": {"type": "string", "description": "Midjourney --cref HTTPS character reference URL (apimart, non-Niji 8)"},
@@ -225,7 +226,8 @@ IMAGE_TOOLS_SCHEMA = [
                 "stylize": {"type": "integer", "description": "Midjourney --stylize [0, 1000] (apimart)"},
                 "chaos": {"type": "integer", "description": "Midjourney --chaos [0, 100] (apimart)"},
                 "weird": {"type": "integer", "description": "Midjourney --weird [0, 3000] (apimart)"},
-                "sref": {"type": "string", "description": "Midjourney --sref URL, numeric code, or 'random' (apimart)"},
+                "style_references": {"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":False,"required":["artifact_id","weight"],"properties":{"artifact_id":{"type":"string","pattern":"^art-[0-9a-f]{16}$"},"weight":{"type":"integer","minimum":1,"maximum":100}}}},
+            "sref": {"type": "string", "description": "Midjourney --sref URL, numeric code, or 'random' (apimart)"},
                 "iw": {"type": "number", "minimum": 0, "maximum": 3, "description": "APIMart image weight, Niji 8 maximum 2"},
                 "sw": {"type": "integer", "description": "Midjourney --sw [0, 1000] style weight (apimart)"},
                 "cref": {"type": "string", "description": "Midjourney --cref HTTPS URL (apimart, non-Niji 8)"},
@@ -867,6 +869,7 @@ async def image_generate(
     stylize: int | None = None,
     chaos: int | None = None,
     weird: int | None = None,
+    style_references: list[dict] | None = None,
     sref: str | None = None,
     sw: int | None = None,
     iw: float | None = None,
@@ -921,7 +924,7 @@ async def image_generate(
         params["upscale"] = upscale
     for key, val in (
         ("speed", speed), ("stylize", stylize), ("chaos", chaos), ("weird", weird),
-        ("sref", sref), ("sw", sw), ("iw", iw), ("cref", cref), ("cw", cw),
+        ("style_references", style_references), ("sref", sref), ("sw", sw), ("iw", iw), ("cref", cref), ("cw", cw),
         ("personalize", personalize), ("hd", hd), ("raw", raw), ("thinking", thinking), ("upscale_index", upscale_index),
     ):
         if val is not None:
@@ -1067,6 +1070,7 @@ async def image_create(
     stylize: int | None = None,
     chaos: int | None = None,
     weird: int | None = None,
+    style_references: list[dict] | None = None,
     sref: str | None = None,
     sw: int | None = None,
     iw: float | None = None,
@@ -1138,6 +1142,7 @@ async def image_create(
         stylize=stylize,
         chaos=chaos,
         weird=weird,
+        style_references=style_references,
         sref=sref,
         sw=sw,
         iw=iw,
@@ -1288,6 +1293,7 @@ async def image_edit(
     stylize: int | None = None,
     chaos: int | None = None,
     weird: int | None = None,
+    style_references: list[dict] | None = None,
     sref: str | None = None,
     sw: int | None = None,
     iw: float | None = None,
@@ -1350,7 +1356,7 @@ async def image_edit(
     for key, val in (
         ("negative_prompt", negative_prompt), ("seed", seed), ("speed", speed),
         ("stylize", stylize), ("chaos", chaos), ("weird", weird),
-        ("sref", sref), ("sw", sw), ("iw", iw), ("cref", cref), ("cw", cw),
+        ("style_references", style_references), ("sref", sref), ("sw", sw), ("iw", iw), ("cref", cref), ("cw", cw),
         ("personalize", personalize), ("hd", hd), ("raw", raw), ("thinking", thinking), ("upscale_index", upscale_index),
     ):
         if val is not None:
