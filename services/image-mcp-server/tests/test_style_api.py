@@ -133,3 +133,50 @@ def test_switches(api, monkeypatch):
     assert result.structured_content["code"] == "style_library_write_disabled"
     assert invoke(mcp, "list").structured_content["items"] == []
 
+
+
+def test_snapshot_survives_changes_and_restart(api):
+    service, mcp, _ = api
+    combo = {"model":"midjourney-v9", "profile":"729ga9i", "sw":100}
+    created = invoke(mcp, "create", operation_id="save", item=dict(kind="combo", name="test", combo=combo))
+    key = created.structured_content["id"]
+    params = {"prompt":"cloud", "model":combo["model"], "personalize":combo["profile"]}
+    task = service.tasks.create("demo", "once", "midjourney", params, model=combo["model"])
+    assert not invoke(mcp, "update", id=key, operation_id="change", expected_version=1,
+                      patch={"combo":dict(combo, profile="new")}).is_error
+    restarted = StyleAPI(TaskStore(service.tasks.db_path), None, None)
+    fresh = ImageServer("test")
+    restarted.register(fresh, [])
+    assert invoke(fresh, "get", id=key).structured_content["combo"]["profile"] == "new"
+    assert restarted.tasks.get(task.task_id).request_params == params
+
+
+def test_http_mcp_transport(api):
+    service, mcp, _ = api
+    from starlette.applications import Starlette
+    from starlette.routing import Mount
+    import contextlib
+    import json
+    transport = mcp.streamable_http_app(json_response=True, stateless_http=True)
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        async with mcp.session_manager.run():
+            yield
+    app = Starlette(routes=[Mount("/", app=transport)], lifespan=lifespan)
+    app.add_middleware(server.BearerAuthMiddleware)
+    with TestClient(app, base_url="http://localhost:8000", headers={
+        "Authorization":"Bearer test-internal", "X-User-Id":"alice", "X-Organization-Id":"org",
+        "Accept":"application/json, text/event-stream"}) as client:
+        def rpc(method, params):
+            resp = client.post("/mcp", json=dict(jsonrpc="2.0", method=method, params=params, id=1))
+            assert resp.status_code == 200
+            return resp.json()["result"]
+        tools = rpc("tools/list", {})["tools"]
+        assert len(tools) == 4
+        size = len(json.dumps([t["description"] for t in tools]).encode())
+        assert size < 2048
+        print("description bytes", size, "tools bytes", len(json.dumps(tools).encode()))
+        result = rpc("tools/call", dict(name="image.style_list", arguments={}))
+        assert result["structuredContent"]["items"] == []
+        rejected = rpc("tools/call", dict(name="image.style_list", arguments={"user_id":"bob"}))
+        assert rejected["isError"]

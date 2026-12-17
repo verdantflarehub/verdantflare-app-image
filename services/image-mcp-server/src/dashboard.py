@@ -65,7 +65,7 @@ def resolve_dashboard_app_version(
         cleaned = cleaned.split("-", 1)[0].split("+", 1)[0]
         if _STRICT_SEMVER_RE.fullmatch(cleaned):
             return cleaned
-    return "0.2.125"
+    return "0.2.126"
 
 
 def build_wujie_dashboard_bundle(
@@ -1310,7 +1310,17 @@ async def api_create_task(request: Request) -> Response:
             params.setdefault("budget_unit", "gpu_minutes")
         if engine == "midjourney" and not body.get("resolution"):
             params.pop("resolution", None)
+        if engine in ("midjourney", "apimart"):
+            selected = body.get("selected_model", resolved_model)
+            if selected != resolved_model and not (
+                action == "edit" and selected == "midjourney-v9" and resolved_model == "midjourney-v8.2"
+            ):
+                raise ValueError("unsupported_parameter")
+            if any(key in body for key in ("styles", "style_weights", "executed_model")):
+                raise ValueError("unsupported_parameter")
         params = queue_mgr.prepare(engine, project_id, params)
+        if engine in ("midjourney", "apimart") and "selected_model" in body:
+            params.update(selected_model=selected, executed_model=resolved_model)
     except ValueError as exc:
         err_code = str(exc)
         status_code = 409 if err_code == "comfyui_worker_image_digest_mismatch" else 400

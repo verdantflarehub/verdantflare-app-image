@@ -55,6 +55,8 @@ def normalize_apimart_params(params: dict) -> dict:
     prompt = p.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("invalid_prompt")
+    if re.search(r"(?:^|\s)--(?:v|niji|iw)\b", prompt, re.I) or any(k in p for k in ("style_weights", "styles")):
+        raise ValueError("unsupported_parameter")
     if p.get("action") == "edit" and _INLINE_DRAFT.search(prompt):
         raise ValueError("unsupported_parameter")
     if model in ("midjourney-v9", "midjourney-v8.2") and _INLINE_STYLE_RAW.search(prompt):
