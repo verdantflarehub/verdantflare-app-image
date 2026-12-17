@@ -63,7 +63,7 @@ def normalize(params):
         "seed", "stylize", "chaos", "weird", "sref", "sw", "negative_prompt",
         "personalize", "stealth", "source_artifact_id", "reference_artifact_ids",
         "resolution", "quality", "channel_account_id", "budget_limit", "budget_unit",
-        "resubmit_of",
+        "resubmit_of", "style_references",
     }
     if any(k not in allowed and v not in (None, "", [], "auto") for k, v in p.items()):
         raise ValueError("unsupported_parameter")
@@ -202,12 +202,22 @@ class MidjourneyChannel(ImageChannel):
                         "mime": art.media_type,
                         "bytes": base64.b64encode(data).decode("ascii"),
                     })
+                styles = params.get("style_references", [])
+                for ref in styles:
+                    art = manager.artifacts.get(ref["artifact_id"], job.project_id)
+                    data = manager.artifacts.content_path(art).read_bytes()
+                    if hashlib.sha256(data).hexdigest() != art.sha256:
+                        raise ValueError("source_integrity_failed")
+                    inputs.append({"role": "style", "ordinal": len(inputs), "mime": art.media_type,
+                                   "bytes": base64.b64encode(data).decode("ascii")})
                 self.check(job.project_id, actor, params)
                 parameters = {
                     k: params[k]
                     for k in ("prompt", "speed", "stylize", "chaos", "weird", "seed", "hd", "raw", "thinking", "stealth")
                     if params.get(k) is not None
                 }
+                if styles:
+                    parameters["style_weights"] = [ref["weight"] for ref in styles]
                 for str_key in ("sref", "personalize"):
                     val = params.get(str_key)
                     if isinstance(val, str) and val:

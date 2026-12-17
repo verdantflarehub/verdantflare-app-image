@@ -93,6 +93,22 @@ def normalize_apimart_params(params: dict) -> dict:
         limit = 2 if model == "midjourney-niji-8" else 3
         if type(iw) not in (int, float) or not 0 <= iw <= limit:
             raise ValueError("unsupported_parameter")
+    if "style_references" in p:
+        refs = p["style_references"]
+        if not isinstance(refs, list) or not 1 <= len(refs) <= 4:
+            raise ValueError("invalid_style_references")
+        seen = set()
+        for ref in refs:
+            if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "weight"}
+                    or not isinstance(ref["artifact_id"], str)
+                    or not re.fullmatch(r"art-[0-9a-f]{16}", ref["artifact_id"])
+                    or ref["artifact_id"] in seen
+                    or type(ref["weight"]) is not int or not 1 <= ref["weight"] <= 100):
+                raise ValueError("invalid_style_references")
+            seen.add(ref["artifact_id"])
+        if re.search(r"(?:^|\s)--(?:sref|sw)\b", prompt, re.I):
+            raise ValueError("unsupported_parameter")
+        p.setdefault("sw", 100)
     sref = p.get("sref")
     if sref is not None and sref != "":
         if not isinstance(sref, str) or len(sref.strip()) > 4096:

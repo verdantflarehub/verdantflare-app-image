@@ -1093,7 +1093,7 @@ class TaskQueueManager:
                     else:
                         payload['aspect_ratio'] = job.params['aspect_ratio']
                 if runtime == 'apimart-channel-v1':
-                    effective_action = 'edit' if images else 'generate'
+                    effective_action = job.action
                     payload = {
                         'prompt': job.params['prompt'],
                         'action': effective_action,
@@ -1101,6 +1101,14 @@ class TaskQueueManager:
                         'speed': job.params.get('speed') or 'fast',
                         'images': images,
                     }
+                    for ref in job.params.get('style_references', []):
+                        artifact = self.artifacts.get(ref['artifact_id'], job.project_id)
+                        data = self.artifacts.content_path(artifact).read_bytes()
+                        if hashlib.sha256(data).hexdigest() != artifact.sha256:
+                            raise ValueError('source_integrity_failed')
+                        payload.setdefault('style_images', []).append({
+                            'weight': ref['weight'], 'mime_type': artifact.media_type,
+                            'data': base64.b64encode(data).decode()})
                     for key in (
                         'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
                         'sref', 'sw', 'iw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',

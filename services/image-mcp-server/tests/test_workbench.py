@@ -35,3 +35,17 @@ def test_workbench(channel, intent, version):
                   {"prompt":"cloud --v 9"}, {"prompt":"cloud --niji 8"}):
         with pytest.raises(ValueError):
             validate({**params, **extra})
+
+
+@pytest.mark.parametrize("normalize_request", [normalize, normalize_apimart_params])
+def test_weighted_styles(normalize_request):
+    refs = [dict(artifact_id="art-" + c * 16, weight=w) for c,w in [("a",30),("b",50)]]
+    p = dict(model="midjourney-v9", action="generate", prompt="cloud", thinking=True,
+             style_references=refs, sw=100, chaos=20, personalize="729ga9i")
+    v = normalize_request(p)
+    assert v["style_references"] == refs and v["sw"] == 100 and v["thinking"]
+    assert not v.get("reference_artifact_ids") and v["action"] == "generate"
+    for bad in [refs * 3, refs[:1]*2, [dict(refs[0], artifact_id="https://example.com")],
+                [dict(refs[0], weight=True)], [dict(refs[0], weight=101)], [dict(refs[0], weight=0)]]:
+        with pytest.raises(ValueError):
+            normalize_request(dict(p, style_references=bad))
