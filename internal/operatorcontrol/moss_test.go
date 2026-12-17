@@ -28,7 +28,7 @@ func (r *mossRuntime) Forward(_ context.Context, _, path string, b []byte) (int,
 	return 200, []byte("{}"), nil
 }
 func TestMossExecution(t *testing.T) {
-	for _, scenario := range []string{"create", "edit", "mismatch", "stopped", "busy", "bind-failed"} {
+	for _, scenario := range []string{"create", "edit", "mismatch", "stopped", "busy", "bind-failed", "dual-card-pinned", "topology-unsatisfiable"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			os.Mkdir(filepath.Join(root, ".moss-output"), 0700)
@@ -42,10 +42,21 @@ func TestMossExecution(t *testing.T) {
 			bound, released, generated := false, false, 0
 			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				lease := SchedulerLeaseDetail{LeaseID: "lease", FencingToken: 42, State: "leased", ExpiresAt: "2099-01-01T00:00:00Z"}
+				if scenario == "dual-card-pinned" {
+					lease.GPUUUID = "gpu-0"
+					lease.GPUUUIDs = []string{"gpu-0"}
+				} else if scenario == "topology-unsatisfiable" {
+					lease.GPUUUID = "gpu-missing"
+					lease.GPUUUIDs = []string{"gpu-missing"}
+				}
 				switch filepath.Base(r.URL.Path) {
 				case "health":
 					if !rt.warm {
 						w.WriteHeader(503)
+						return
+					}
+					if scenario == "dual-card-pinned" || scenario == "topology-unsatisfiable" {
+						fmt.Fprint(w, `{"status":"healthy","runtime_identity":{"pod_uid":"p","container_id":"c","boot_id":"b","visible_gpu_uuids":["gpu-0","gpu-1"]}}`)
 						return
 					}
 					fmt.Fprint(w, `{"status":"healthy","runtime_identity":{"pod_uid":"p","container_id":"c","boot_id":"b","visible_gpu_uuids":["gpu"]}}`)
@@ -60,6 +71,14 @@ func TestMossExecution(t *testing.T) {
 					}
 					json.NewEncoder(w).Encode(lease)
 				case "bind-target":
+					var bindReq map[string]any
+					json.NewDecoder(r.Body).Decode(&bindReq)
+					if scenario == "dual-card-pinned" {
+						actual, _ := bindReq["actual_gpu_uuids"].([]any)
+						if len(actual) != 1 || actual[0] != "gpu-0" {
+							t.Errorf("expected actual_gpu_uuids=[gpu-0], got %+v", bindReq["actual_gpu_uuids"])
+						}
+					}
 					if scenario == "bind-failed" {
 						w.WriteHeader(409)
 						return
@@ -77,10 +96,13 @@ func TestMossExecution(t *testing.T) {
 					if !bound || r.Header.Get("X-VF-GPU-Stage-ID") != "generate" {
 						t.Error("missing grant")
 					}
+					if scenario == "dual-card-pinned" && r.Header.Get("X-VF-GPU-UUID") != "gpu-0" {
+						t.Errorf("expected X-VF-GPU-UUID=gpu-0, got %q", r.Header.Get("X-VF-GPU-UUID"))
+					}
 					var payload map[string]any
 					json.NewDecoder(r.Body).Decode(&payload)
 					out := map[string]any{"image_base64": pic.Bytes()}
-					if scenario != "create" {
+					if scenario != "create" && scenario != "dual-card-pinned" {
 						if payload["edit"] != true || payload["reference_images_base64"] == nil {
 							t.Error("missing reference")
 						}
@@ -120,7 +142,7 @@ func TestMossExecution(t *testing.T) {
 				return srv.submitTask(context.Background(), "mcp", "u", "org", "project", "idem", params)
 			}
 			rec, _, _ := submit()
-			if scenario == "create" || scenario == "edit" {
+			if scenario == "create" || scenario == "edit" || scenario == "dual-card-pinned" {
 				if rec.Status != "succeeded" {
 					t.Fatalf("%+v", rec)
 				}
@@ -131,7 +153,7 @@ func TestMossExecution(t *testing.T) {
 				if err != nil || !replay || next.TaskID != rec.TaskID || generated != 1 {
 					t.Fatal("replay")
 				}
-			} else if rec.Status != "failed" || (scenario == "mismatch" && rec.ErrorCode != "EXECUTION_MODE_MISMATCH") || (scenario != "mismatch" && generated != 0) {
+			} else if rec.Status != "failed" || (scenario == "mismatch" && rec.ErrorCode != "EXECUTION_MODE_MISMATCH") || (scenario == "topology-unsatisfiable" && (rec.ErrorCode != "TOPOLOGY_UNSATISFIABLE" || bound)) || (scenario != "mismatch" && generated != 0) {
 				t.Fatalf("%+v", rec)
 			}
 			if scenario != "busy" && (!released || !rt.reclaimed) {

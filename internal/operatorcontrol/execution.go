@@ -1318,10 +1318,12 @@ func (c *HTTPSchedulerLeaseClient) BindTarget(ctx context.Context, cur Scheduler
 	updated.BootID = firstNonEmpty(updated.BootID, ident.BootID, cur.BootID)
 	updated.GPUUUID = firstNonEmpty(updated.GPUUUID, cur.GPUUUID)
 	if len(updated.GPUUUIDs) == 0 {
-		if len(ident.VisibleGPUUUIDs) > 0 {
-			updated.GPUUUIDs = ident.VisibleGPUUUIDs
-		} else {
+		if len(cur.GPUUUIDs) > 0 {
 			updated.GPUUUIDs = cur.GPUUUIDs
+		} else if cur.GPUUUID != "" {
+			updated.GPUUUIDs = []string{cur.GPUUUID}
+		} else if len(ident.VisibleGPUUUIDs) > 0 {
+			updated.GPUUUIDs = ident.VisibleGPUUUIDs
 		}
 	}
 	return updated, nil
@@ -1865,14 +1867,43 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 
 	// Bind :5056 lease to concrete PodUID / ContainerID / BootID / VisibleGPUUUIDs for 6-tuple guard enforcement.
 	if hasLease && e.Leases != nil && hd != nil && hd.RuntimeIdentity.PodUID != "" {
+		bindIdent := hd.RuntimeIdentity
+		if srv.Spec.Tool.Name == "imagemoss.generate" {
+			var assigned []string
+			for _, u := range lease.GPUUUIDs {
+				if u = strings.TrimSpace(u); u != "" {
+					assigned = append(assigned, u)
+				}
+			}
+			if len(assigned) == 0 && strings.TrimSpace(lease.GPUUUID) != "" {
+				assigned = []string{strings.TrimSpace(lease.GPUUUID)}
+			}
+			if len(assigned) > 0 {
+				visOK := len(assigned) == 1
+				if visOK {
+					found := false
+					for _, v := range hd.RuntimeIdentity.VisibleGPUUUIDs {
+						if strings.TrimSpace(v) == assigned[0] {
+							found = true
+							break
+						}
+					}
+					visOK = found
+				}
+				if !visOK {
+					return srv.markTaskFailed(execCtx, task, "TOPOLOGY_UNSATISFIABLE", "MOSS requires one visible leased GPU"), errors.New("MOSS requires one visible leased GPU")
+				}
+				bindIdent.VisibleGPUUUIDs = assigned
+			}
+		}
 		leaseMu.Lock()
 		// Serialize heartbeat and bind. A warm transition can also advance the scheduler revision.
-		bound, bErr := e.Leases.BindTarget(execCtx, lease, hd.RuntimeIdentity)
+		bound, bErr := e.Leases.BindTarget(execCtx, lease, bindIdent)
 		if _, code := ErrorCodeOf(bErr); bErr != nil && code == "LEASE_VERSION_CONFLICT" && srv.Spec.Tool.Name == "imagemoss.generate" {
 			fresh, readErr := e.Leases.GetDetailed(execCtx, lease.LeaseID)
 			if readErr == nil && fresh.Granted() && fresh.LeaseID == lease.LeaseID && fresh.FencingToken == lease.FencingToken && fresh.Version > lease.Version {
 				lease.Version = fresh.Version
-				bound, bErr = e.Leases.BindTarget(execCtx, lease, hd.RuntimeIdentity)
+				bound, bErr = e.Leases.BindTarget(execCtx, lease, bindIdent)
 			}
 		}
 		if bErr == nil {
