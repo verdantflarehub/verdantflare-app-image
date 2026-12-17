@@ -3,6 +3,7 @@ import asyncio
 from mcp.server.mcpserver import MCPServer
 import json
 import os
+import uuid
 
 from mcp import types
 from starlette.responses import JSONResponse
@@ -120,7 +121,8 @@ class ImageServer(MCPServer):
             data = await asyncio.to_thread(self.styles.execute, name.removeprefix("image.style_"), arguments)
             error = False
         except StyleError as exc:
-            data, error = exc.body, True
+            request_id = context.request_id if context is not None else uuid.uuid4().hex
+            data, error = {**exc.body, "request_id": request_id}, True
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
             structured_content=data, is_error=error)
