@@ -180,6 +180,7 @@ def test_http_mcp_transport(api):
         assert result["structuredContent"]["items"] == []
         rejected = rpc("tools/call", dict(name="image.style_list", arguments={"user_id":"bob"}))
         assert rejected["isError"]
+        assert rejected["structuredContent"]["request_id"] == "1"
 
 
 def test_market_registration_in_workspace(api):

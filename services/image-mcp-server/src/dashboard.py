@@ -65,7 +65,7 @@ def resolve_dashboard_app_version(
         cleaned = cleaned.split("-", 1)[0].split("+", 1)[0]
         if _STRICT_SEMVER_RE.fullmatch(cleaned):
             return cleaned
-    return "0.2.127"
+    return "0.2.128"
 
 
 def build_wujie_dashboard_bundle(
@@ -1231,6 +1231,8 @@ async def api_create_task(request: Request) -> Response:
     ref_ids = body.get("reference_artifact_ids") or []
     action = str(body.get("action", "generate")).strip().lower()
     if source_artifact_id and action == "generate":
+        if "action" in body and engine in ("midjourney", "apimart"):
+            return JSONResponse({"error": "source_conflicts_with_generate"}, status_code=400)
         action = "edit"
 
     params: dict[str, Any] = {

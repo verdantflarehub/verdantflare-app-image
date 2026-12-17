@@ -331,6 +331,7 @@ class TaskQueueManager:
                 raise ValueError("channel_not_configured")
             actor = self.google_authorize(project_id, None)
             normalized = midjourney.normalize(params)
+            normalized.update(selected_model=normalized["model"], executed_model=normalized["model"])
             self.midjourney_channel.check(project_id, actor, normalized)
             if self.channel_directory is not None:
                 origin = self.channel_directory.resolve("midjourney", normalized["capability_id"], allow_unverified=normalized.get("validation_run", False))
@@ -383,6 +384,7 @@ class TaskQueueManager:
             params = self.grok_provider.normalize(params, project_id, self.artifacts, channel=self.grok_channel is not None)
         if engine == 'apimart':
             params = normalize_apimart_params(params)
+            params.update(selected_model=params["model"], executed_model=params["model"])
         if engine == 'gemini':
             if params.get('action') == 'inpaint' or params.get('mask_artifact_id') is not None or params.get('mask') is not None:
                 raise ValueError('unsupported_parameter')
