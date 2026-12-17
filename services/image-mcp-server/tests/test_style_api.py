@@ -180,3 +180,14 @@ def test_http_mcp_transport(api):
         assert result["structuredContent"]["items"] == []
         rejected = rpc("tools/call", dict(name="image.style_list", arguments={"user_id":"bob"}))
         assert rejected["isError"]
+
+
+def test_market_registration_in_workspace(api):
+    import json
+    from pathlib import Path
+    release = Path(__file__).resolve().parents[4] / "verdantflare-market/charts/image-mcp/studio/registration.json"
+    if not release.exists():
+        pytest.skip("sibling Market checkout required")
+    _, mcp, _ = api
+    names = json.loads(release.read_text(encoding="utf-8"))["mcp"]["tools"]
+    assert {x for x in names if x.startswith("image.style_")} == {t.name for t in asyncio.run(mcp.list_tools())}
