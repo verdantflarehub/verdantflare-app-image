@@ -86,6 +86,11 @@ def normalize_apimart_params(params: dict) -> dict:
         if val is not None:
             if isinstance(val, bool) or not isinstance(val, int) or val < low or val > high:
                 raise ValueError("unsupported_parameter")
+    iw = p.get("iw")
+    if iw is not None:
+        limit = 2 if model == "midjourney-niji-8" else 3
+        if type(iw) not in (int, float) or not 0 <= iw <= limit:
+            raise ValueError("unsupported_parameter")
     sref = p.get("sref")
     if sref is not None and sref != "":
         if not isinstance(sref, str) or len(sref.strip()) > 4096:

@@ -10,6 +10,16 @@ from src.providers.apimart import (
 
 
 class ApimartProviderTests(unittest.TestCase):
+    def test_image_weight_bounds(self):
+        for model, maximum in (("midjourney-niji-8", 2), ("midjourney-v8.2", 3), ("midjourney-v9", 3)):
+            params = {"model": model, "prompt": "temple"}
+            self.assertNotIn("iw", normalize_apimart_params(params))
+            for value in (0, 1.25, maximum):
+                self.assertEqual(normalize_apimart_params({**params, "iw": value})["iw"], value)
+            for value in (-1, True, "1", maximum + 0.01, float("nan")):
+                with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+                    normalize_apimart_params({**params, "iw": value})
+
     def test_defaults_and_niji_normalization(self):
         norm = normalize_apimart_params({"action": "generate", "prompt": "a quiet mountain temple"})
         self.assertEqual(norm["model"], "midjourney-v8.2")

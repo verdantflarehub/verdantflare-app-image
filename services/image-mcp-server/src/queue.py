@@ -1101,7 +1101,7 @@ class TaskQueueManager:
                     }
                     for key in (
                         'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
-                        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',
+                        'sref', 'sw', 'iw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',
                         'upscale', 'upscale_index',
                     ):
                         if job.params.get(key) is not None:

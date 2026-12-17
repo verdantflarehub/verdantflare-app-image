@@ -1262,7 +1262,7 @@ async def api_create_task(request: Request) -> Response:
     if engine in ("apimart", "midjourney"):
         for key in (
             "speed", "stylize", "chaos", "weird", "seed", "negative_prompt",
-            "sref", "sw", "cref", "cw", "personalize", "hd", "raw", "thinking",
+            "sref", "sw", "iw", "cref", "cw", "personalize", "hd", "raw", "thinking",
             "stealth", "upscale", "upscale_index",
         ):
             if body.get(key) is not None:
