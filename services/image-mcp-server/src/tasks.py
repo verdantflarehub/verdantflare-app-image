@@ -155,6 +155,12 @@ CREATE TABLE IF NOT EXISTS task_outputs (
 );
 CREATE INDEX IF NOT EXISTS idx_task_outputs_artifact ON task_outputs(artifact_id);
 CREATE INDEX IF NOT EXISTS idx_task_outputs_project ON task_outputs(project_id);
+CREATE TABLE IF NOT EXISTS moss_video_archives (
+    organization_id TEXT NOT NULL, user_id TEXT NOT NULL, project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL, artifact_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+    write_id TEXT NOT NULL UNIQUE, content_ref TEXT,
+    PRIMARY KEY(organization_id, user_id, project_id, task_id)
+);
 CREATE TABLE IF NOT EXISTS channel_output_receipts (
     task_id TEXT NOT NULL,
     candidate_index INTEGER NOT NULL CHECK(candidate_index BETWEEN 0 AND 3),
@@ -680,6 +686,31 @@ class TaskStore:
             params["account_id"] = account_id
             params["account_locked"] = bool(params.get("account_locked") or locked)
             conn.execute("UPDATE tasks SET request_params=? WHERE task_id=?", (json.dumps(params), task_id))
+
+    def moss_archive_write_id(self, actor, task, sha256):
+        # Station deduplicates writes by tenant, subject and write_id.
+        from .providers.comfyui import new_uuid7
+        self.ensure_ready()
+        key = (actor["organization_id"], actor["user_id"], task.project_id, task.task_id)
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT OR IGNORE INTO moss_video_archives VALUES (?,?,?,?,?,?,?,NULL)",
+                         (*key, task.artifact_id, sha256, new_uuid7()))
+            row = conn.execute("SELECT * FROM moss_video_archives WHERE organization_id=? "
+                               "AND user_id=? AND project_id=? AND task_id=?", key).fetchone()
+            if not row or row["artifact_id"] != task.artifact_id or row["sha256"] != sha256:
+                raise ValueError("image_archive_mismatch")
+            return row["write_id"]
+
+    def commit_moss_archive(self, write_id, ref):
+        # Commit can succeed even when its response is lost. A later response
+        # must still resolve to the same immutable version.
+        encoded = json.dumps(ref, sort_keys=True, separators=(",", ":"))
+        with self._get_conn() as conn:
+            updated = conn.execute("UPDATE moss_video_archives SET content_ref=? WHERE write_id=? "
+                                   "AND (content_ref IS NULL OR content_ref=?)", (encoded, write_id, encoded))
+            if updated.rowcount != 1:
+                raise ValueError("image_archive_mismatch")
 
     def channel_outputs_prepare(self, task_id, call_id, outputs):
         from .providers.comfyui import new_uuid7

@@ -337,6 +337,16 @@ IMAGE_TOOLS_SCHEMA = [
         },
     },
     {
+        "name": "image.archive_for_video",
+        "description": "Archive one selected MOSS result for same-project video.import_prepare. Requires write access.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": False,
+            "properties": {"project_id": {"type": "string"}, "task_id": {"type": "string"},
+                           "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}},
+            "required": ["project_id", "task_id", "expected_sha256"],
+        },
+    },
+    {
         "name": "image.result",
         "description": "Retrieve final generated image artifact and download path for a completed task.",
         "inputSchema": {
@@ -2096,6 +2106,52 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
         task.task_id, "canceled", error="canceled_by_caller", phase="canceled", expected_status="running",
     )
     return _result({"task_id": updated.task_id, "status": updated.status, "canceled": updated.status == "canceled"})
+
+
+@mcp.tool(name="image.archive_for_video")
+def image_archive_for_video(project_id: str, task_id: str, expected_sha256: str) -> types.CallToolResult:
+    """Archive only an authorized, visible, completed MOSS output. Never enqueue generation."""
+    from .video_archive import publish
+
+    def check_task(current):
+        if (current.project_id != project_id or current.artifact_id != task.artifact_id
+                or current.engine != task.engine):
+            raise ValueError("project_access_denied")
+        saved = (current.request_params.get("channel_authority") or {}).get("organization_id")
+        if saved and saved != actor["organization_id"]:
+            raise ValueError("project_access_denied")
+        if current.status != "completed" or _is_task_nsfw(task_id, current.artifact_id, task=current):
+            raise ValueError("image_archive_not_available")
+
+    def recheck():
+        if authorize(authority_client, project_id, require_write=True) != actor:
+            raise ValueError("project_access_denied")
+        check_task(tasks.get(task_id))
+
+    activity = None
+    try:
+        actor = authorize(authority_client, project_id, require_write=True)
+        task = tasks.get(task_id)
+        check_task(task)
+        # Short synchronous writes use the batch guard. Worker entries require
+        # a queued task owner and would survive an interrupted archive.
+        activity = tasks.begin_activity("batch")
+        return _result(publish(authority_client, tasks, artifacts, task, expected_sha256, actor, recheck))
+    except (TaskNotFound, ArtifactNotFound):
+        code = "image_archive_not_available"
+    except (httpx.HTTPError, OSError, sqlite3.Error, ArtifactError):
+        code = "image_archive_unavailable"
+    except ValueError as exc:
+        known = {"project_access_denied", "project_authorization_unavailable",
+                 "project_authorization_not_configured", "verified_studio_identity_required",
+                 "image_archive_mismatch", "image_archive_not_available", "image_archive_unavailable",
+                 "image_archive_requires_completed_moss", "image_upgrade_draining"}
+        code = str(exc) if str(exc) in known else "image_archive_unavailable"
+    finally:
+        if activity is not None:
+            tasks.finish_activity(activity)
+    return _result({"error": {"code": code, "retryable": code in {
+        "image_archive_unavailable", "project_authorization_unavailable", "image_upgrade_draining"}}}, is_error=True)
 
 
 @mcp.tool(name="image.result")

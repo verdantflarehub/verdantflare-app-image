@@ -1,0 +1,153 @@
+"""Local contract tests. No provider, real Studio or real media."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import httpx
+from PIL import Image
+
+from src import server
+from src.artifacts import ArtifactStore
+from src.channel_authority import CALLER
+from src.tasks import TaskStore
+
+PROJECT = "019ac000-1111-7000-8000-000000000001"
+ACTOR = dict(organization_id="019ac000-1111-7000-8000-000000000002",
+             user_id="019ac000-1111-7000-8000-000000000003")
+REF = dict(store_id="019ac000-1111-7000-8000-000000000004", artifact_id="019ac000-1111-7000-8000-000000000005",
+           version_id="019ac000-1111-7000-8000-000000000006")
+
+
+class ArchiveTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.tasks = TaskStore(root / "tasks.db")
+        self.assets = ArtifactStore(root)
+        task = self.tasks.create(PROJECT, "offline-image", "moss-image", {"channel_authority": ACTOR})
+        self.buffer = io.BytesIO()
+        Image.new("RGB", (1344, 768), (33, 66, 80)).save(self.buffer, "PNG")
+        self.img = self.assets.create_from_bytes(
+            project_id=PROJECT, filename="moss-image.png", data=self.buffer.getvalue(),
+            metadata=dict(task_id=task.task_id, engine="moss-image"))
+        self.tasks.update_status(task.task_id, "completed", artifact_id=self.img.artifact_id)
+        self.args = dict(project_id=PROJECT, task_id=task.task_id, expected_sha256=self.img.sha256)
+        self.requests = []
+        self.prepares = []
+        self.stored = None
+        self.committed = False
+        self.lose_response = False
+        self.deny = False
+        self.mismatch = False
+        self.hidden = False
+        self.actor = CALLER.set(ACTOR)
+        self.addCleanup(CALLER.reset, self.actor)
+        self.client = httpx.Client(transport=httpx.MockTransport(self.station))
+        self.addCleanup(self.client.close)
+        for mock in (patch.dict(os.environ, IMAGE_PROJECT_SERVICE_URL="https://project.test",
+                                IMAGE_PROJECT_SERVICE_TOKEN="test", IMAGE_ARTIFACT_SERVICE_URL="https://store.test",
+                                IMAGE_ARTIFACT_SERVICE_TOKEN="test"),
+                     patch.multiple(server, tasks=self.tasks, artifacts=self.assets, authority_client=self.client),
+                     patch.object(server, "_is_task_nsfw", side_effect=lambda *a, **kw: self.hidden)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def station(self, request):
+        self.assertEqual(request.headers["X-User-Id"], ACTOR["user_id"])
+        self.assertEqual(request.headers["X-Organization-Id"], ACTOR["organization_id"])
+        if request.url.host == "project.test":
+            self.assertTrue(json.loads(request.content)["require_write"])
+            return httpx.Response(403 if self.deny else 200, json={})
+        self.assertEqual(request.url.host, "store.test")
+        self.requests.append(request)
+        if request.url.path == "/v2/artifacts/uploads":
+            self.prepares.append(json.loads(request.content))
+            self.assertEqual(self.prepares[-1], self.prepares[0])
+            return httpx.Response(200, json=dict(upload_id="019ac000-1111-7000-8000-000000000007",
+                 state="committed" if self.committed else "prepared", version_id=REF["version_id"],
+                 artifact_id=REF["artifact_id"]))
+        if request.method == "PUT":
+            self.assertEqual(hashlib.sha256(request.content).hexdigest(), self.prepares[0]["sha256"])
+            self.stored = request.content
+            return httpx.Response(200)
+        self.assertTrue(request.url.path.endswith("/commit"))
+        self.assertEqual(self.stored, self.buffer.getvalue())
+        self.version = dict(self.prepares[0], **REF, created_by=ACTOR["user_id"],
+                            organization_id=ACTOR["organization_id"])
+        self.version.pop("write_id")
+        self.committed = True
+        if self.lose_response:
+            raise httpx.ReadTimeout("commit response lost")
+        if self.mismatch:
+            self.version["sha256"] = "0" * 64
+        return httpx.Response(200, json=self.version)
+
+    def archive(self, **change):
+        return server.image_archive_for_video(**{**self.args, **change}).structured_content
+
+    def test_visible_selected_result_only(self):
+        self.assertIn("image.archive_for_video", {t["name"] for t in server.IMAGE_TOOLS_SCHEMA})
+        self.assertIn("error", self.archive(project_id=REF["store_id"]))
+        self.assertEqual(self.archive(expected_sha256="7"*64)["error"]["code"], "image_archive_mismatch")
+        self.hidden = True
+        self.assertIn("error", self.archive())
+        self.hidden = False
+        self.deny = True
+        self.assertIn("error", self.archive())
+        self.deny = False
+        self.tasks.update_status(self.args["task_id"], "running")
+        self.assertIn("error", self.archive())
+        self.assertEqual(self.requests, [])
+
+    def test_recover_after_lost_commit_and_recheck_access(self):
+        self.lose_response = True
+        self.assertTrue(self.archive()["error"]["retryable"])
+        self.lose_response = False
+        with patch.object(server, "tasks", TaskStore(self.tasks.db_path)):
+            receipt = self.archive()
+        self.assertEqual(receipt["source_content_ref"], REF)
+        self.assertEqual(receipt["sha256"], self.img.sha256)
+        self.assertEqual(self.version["source"], dict(project_id=PROJECT, service_id="image",
+                                                     run_id=self.args["task_id"], kind="task_output"))
+        self.assertEqual([r.method for r in self.requests].count("PUT"), 1)
+        self.assertEqual(len(self.prepares), 2)
+        self.deny = True
+        self.assertIn("error", self.archive())
+        self.assertEqual(len(self.prepares), 2)
+
+    def test_corrupt_original_or_wrong_station_receipt(self):
+        self.mismatch = True
+        self.assertEqual(self.archive()["error"]["code"], "image_archive_mismatch")
+        self.assets.content_path(self.img).write_bytes(b"x"*self.img.size_bytes)
+        self.assertEqual(self.archive()["error"]["code"], "image_archive_mismatch")
+        self.assertEqual(len(self.prepares), 1)
+
+    def test_durable_ref_cannot_change_on_retry(self):
+        self.assertEqual(self.archive()["source_content_ref"], REF)
+        with self.tasks._get_conn() as db:
+            row = db.execute("SELECT * FROM moss_video_archives").fetchone()
+        self.assertEqual(json.loads(row["content_ref"]), REF)
+        with self.assertRaisesRegex(ValueError, "image_archive_mismatch"):
+            self.tasks.commit_moss_archive(row["write_id"], dict(REF, version_id=REF["store_id"]))
+        self.assertEqual(self.archive()["source_content_ref"], REF)
+
+    def test_revocation_before_commit_keeps_image(self):
+        previous = self.station
+        def revoke_after_upload(request):
+            response = previous(request)
+            if request.method == "PUT":
+                self.deny = True
+            return response
+        with httpx.Client(transport=httpx.MockTransport(revoke_after_upload)) as client:
+            with patch.object(server, "authority_client", client):
+                self.assertIn("error", self.archive())
+        self.assertFalse(self.committed)
+        self.assertTrue(self.assets.content_path(self.img).exists())
+        self.deny = False
+        self.assertEqual(self.archive()["source_content_ref"], REF)
