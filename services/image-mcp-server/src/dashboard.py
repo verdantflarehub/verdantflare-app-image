@@ -962,6 +962,37 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
             return denied
 
     def _query_and_build() -> dict[str, Any]:
+        if params.get("view") == "orders":
+            from .order_view import summarize
+            records, _ = tasks_store.list_tasks(project_id=project_id, engine=engine, limit=-1,
+                                                 include_nsfw=False)
+            groups = {}
+            access = {}
+            for rec in records:
+                if not rec.order_id:
+                    continue
+                key = rec.project_id, _saved_task_org(rec)
+                if key not in access:
+                    access[key] = _authorize_dashboard_project(request, key[0], saved_org=key[1],
+                                                               require_write=False) is None
+                if access[key]:
+                    groups.setdefault(rec.order_id, []).append(rec)
+            orders = []
+            for members in groups.values():
+                first = members[0]
+                if q and not any(q.casefold() in (r.task_id + " " + str(r.request_params.get("prompt") or "")).casefold()
+                                 for r in members):
+                    continue
+                order = summarize(members, artifacts_store, tasks_store, ratings_store)
+                order["recoverable"] = sum(bool(row["can_recover"]) for row in order["outputs"])
+                if status and not order.get({"partial":"partial", "mismatch":"mismatch_count",
+                                             "failed":"collection_failed"}.get(status, "")):
+                    continue
+                order.update(engine=first.engine, created_at=first.to_dict().get("created_at"),
+                             title=str(first.request_params.get("prompt") or first.model or "图片订单")[:120])
+                orders.append(order)
+            return {"orders": orders[offset:offset+limit], "total": len(orders)}
+
         if parsed_cursor is not None:
             records, total = tasks_store.list_tasks(
                 project_id=project_id,

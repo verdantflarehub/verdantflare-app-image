@@ -1744,6 +1744,15 @@
     .cleanup-dialog-btns { display: flex; gap: 8px; }
     #taskActionStatus { position: fixed; top: 16px; right: 20px; z-index: 1000; width: min(400px, calc(100vw - 40px)); padding: 12px 16px; margin: 0; box-shadow: 0 4px 20px #0002; pointer-events: none; }
   </style>
+  <style>
+    #ordersDialog {width:min(840px,92vw);max-height:82vh;padding:24px;border:1px solid #8896a54d;border-radius:16px;color:inherit;background:var(--bg-card,Canvas)}
+    #ordersDialog::backdrop {background:#0c152b66}
+    #ordersDialog summary {cursor:pointer;font-weight:600;overflow-wrap:anywhere}
+    #ordersDialog details {border-block-start:1px solid #8896a54d;padding:18px 0;line-height:1.7}
+    #ordersDialog p {font-size:13px;opacity:.8}
+    .order-heading,.order-line {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin:10px 0}
+    .order-line {padding:12px;background:#8796a514;border-radius:10px;font-size:13px}
+  </style>
 </head>
 <body>
 
@@ -1817,6 +1826,7 @@
           <label class="toolbar-filter">项目<select class="select-dropdown" id="filterProject"><option value="">全部项目</option></select></label>
         </div>
         <div class="toolbar-right">
+          <button type="button" class="btn" id="viewOrders">生成订单</button>
           <div class="view-switch" role="group" aria-label="任务视图">
             <button type="button" data-view="gallery" aria-pressed="true">画廊</button>
             <button type="button" data-view="table" aria-pressed="false">表格</button>
@@ -1835,6 +1845,15 @@
         <span class="task-summary" id="taskSummary">正在读取任务…</span>
       </div>
       <div class="state-panel" id="taskActionStatus" role="status" aria-live="polite" hidden></div>
+      <dialog id="ordersDialog" aria-labelledby="ordersTitle">
+        <div class="order-heading"><h2 id="ordersTitle">图片订单</h2><button class="btn" id="closeOrders">关闭</button></div>
+        <div class="order-heading">
+          <select class="select-dropdown" id="orderFilter" aria-label="筛选订单"><option value="">全部订单</option><option value="partial">部分可取</option><option value="failed">取件异常</option><option value="mismatch">规格偏差</option></select>
+          <button id="refreshOrders" class="btn">刷新订单</button>
+        </div>
+        <p id="orderNotice" role="status"></p><div id="orderRows"></div>
+        <div class="order-heading"><button class="btn" id="prevOrders">上一页</button><button class="btn" id="nextOrders">下一页</button></div>
+      </dialog>
       <dialog id="ratingClearDialog"><p>设为 SFW？确认后这张图片将作为普通内容显示。</p><button type="button" data-dialog-close="cancel" class="btn">取消</button><button type="button" data-dialog-close="confirm" class="btn primary">确认</button></dialog>
       <dialog id="taskDeleteDialog" aria-label="删除任务"><p>删除这个任务？此操作不可恢复。</p><button type="button" data-dialog-close="cancel" class="btn">取消</button><button type="button" data-dialog-close="confirm" class="btn primary">确认删除</button></dialog>
       <dialog id="zombieCleanupDialog" aria-labelledby="zombieDialogTitle">
@@ -2265,6 +2284,53 @@
     }
 
     // Universal API Request Wrapper
+    const orderEl = id => document.getElementById(id);
+    const orderState = key => ({completed:'已生成',succeeded:'已生成',pending:'处理中',failed:'失败',running:'生成中',queued:'排队中',stored:'已保存',missing:'缺失',expired:'已过期',not_started:'未开始',not_submitted:'未提交',passed:'合格',mismatch:'规格偏差',canceled:'已取消'})[key] || '待核对';
+    let orderOffset = 0, orderRev = 0, ordersUpdated = '';
+    const orderPageSize = 12;
+    async function readOrders(keepOpen = '') {
+      const rev = ++orderRev;
+      const notice = orderEl('orderNotice');
+      notice.textContent = '正在查询订单…';
+      orderEl('orderRows').replaceChildren();
+      orderEl('prevOrders').disabled = orderEl('nextOrders').disabled = true;
+      try {
+        const result = await requestApi('/api/tasks/query', {method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({view:'orders', status:orderEl('orderFilter').value, project_id:orderEl('filterProject').value,
+            q:orderEl('inputSearch').value.trim(), limit:orderPageSize, offset:orderOffset})});
+        if (rev !== orderRev) return;
+        if (!Array.isArray(result.orders)) throw Error();
+        ordersUpdated = new Date().toLocaleTimeString();
+        notice.textContent = result.orders.length ? `共 ${result.total} 单 · ${ordersUpdated} 更新` : '暂无匹配订单，请清除筛选。';
+        orderEl('prevOrders').disabled = orderOffset === 0;
+        orderEl('nextOrders').disabled = orderOffset + orderPageSize >= result.total;
+        for (const order of result.orders) {
+          const card = document.createElement('details');
+          card.open = order.order_id === keepOpen;
+          card.innerHTML = `<summary>${escapeHtml(order.title)} · ${escapeHtml(order.engine)} · 可取 ${Number(order.readable_count)}/${Number(order.output_count)} · 待恢复 ${Number(order.recoverable)} · 偏差 ${Number(order.mismatch_count)}</summary>
+            <p>${escapeHtml(order.created_at)} · 报价、上限、实扣与退款未确认</p>`;
+          for (const row of order.outputs) {
+            const line = document.createElement('div');
+            line.className = 'order-line';
+            const label = document.createElement('span');
+            label.textContent = `第 ${row.turn} 张 · 输出 ${row.index+1} · ${orderState(row.generation)} · 取件${orderState(row.collection)} · ${orderState(row.validation)} · 目标 ${row.expected_aspect_ratio || '未记录'} · 实测 ${row.width || '—'} × ${row.height || '—'}`;
+            line.append(label);
+            card.append(line);
+          }
+          orderEl('orderRows').append(card);
+        }
+      } catch {
+        if (rev === orderRev) notice.textContent = '订单读取失败，请刷新重试。' + (ordersUpdated ? '上次更新 '+ordersUpdated : '');
+      }
+    }
+    orderEl('viewOrders').onclick = () => { orderOffset=0; orderEl('ordersDialog').showModal(); readOrders(); };
+    orderEl('ordersDialog').onclose = () => { ++orderRev; orderEl('orderRows').replaceChildren(); };
+    orderEl('closeOrders').onclick = () => orderEl('ordersDialog').close();
+    orderEl('refreshOrders').onclick = () => readOrders();
+    orderEl('orderFilter').onchange = () => { orderOffset=0; readOrders(); };
+    orderEl('prevOrders').onclick = () => { orderOffset=Math.max(0,orderOffset-orderPageSize); readOrders(); };
+    orderEl('nextOrders').onclick = () => { orderOffset+=orderPageSize; readOrders(); };
+
     async function requestApi(path, options = {}) {
       if (isWujie) {
         const method = String(options.method || 'GET').toUpperCase();

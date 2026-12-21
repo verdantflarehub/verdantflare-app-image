@@ -117,6 +117,23 @@ class ImageOrderTest(unittest.TestCase):
             self.assertTrue(summary["outputs"][1]["can_recover"])
             page = server.image_list(view="orders", order_filter="partial", limit=1).structured_content
             self.assertEqual(page["orders"], [summary])
+            from src.dashboard import _list_tasks_from_params
+            from types import SimpleNamespace
+            import json
+            state = SimpleNamespace(tasks=self.store, artifacts=self.queue.artifacts,
+                                    queue_manager=self.queue, ratings=None)
+            request = SimpleNamespace(headers={}, app=SimpleNamespace(state=state))
+            with patch("src.dashboard.check_auth", return_value=True), patch(
+                    "src.dashboard._authorize_dashboard_project", return_value=None) as access:
+                async def orders():
+                    response = await _list_tasks_from_params(request, dict(view="orders", status="partial"))
+                    return json.loads(response.body)
+                visible = asyncio.run(orders())
+                self.assertEqual(visible["total"], 1)
+                self.assertEqual(visible["orders"][0]["recoverable"], 1)
+                self.assertEqual(visible["orders"][0]["outputs"], summary["outputs"])
+                access.return_value = object()
+                self.assertEqual(asyncio.run(orders())["total"], 0)
             self.assertEqual(server.image_list(view="orders", limit=1, offset=1).structured_content["orders"], [])
             third = server.image_result(second, turn=3, output_index=0).structured_content
             self.assertEqual(third["artifact_id"], first["items"][2]["artifact_id"])
