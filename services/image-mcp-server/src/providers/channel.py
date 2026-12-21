@@ -75,7 +75,7 @@ class ImageChannel:
                 content = bytearray()
                 for chunk in response.iter_bytes():
                     content.extend(chunk)
-                    if len(content) > 48 * 1024 * 1024:
+                    if len(content) > 96 * 1024 * 1024:
                         raise ChannelUnavailable('channel_response_too_large')
                 # Do not trust arbitrary HTTP failures as proof of non-acceptance.
                 if response.status_code != 200:
@@ -168,6 +168,10 @@ class ImageChannel:
             raise ChannelUnavailable('result_not_available')
         try:
             raw_list = value.get('images')
+            if (not isinstance(raw_list, list) or not raw_list) and isinstance(value.get('image'), dict):
+                nested_list = value['image'].get('images')
+                if isinstance(nested_list, list) and nested_list:
+                    raw_list = nested_list
             if isinstance(raw_list, list):
                 if not raw_list:
                     if value.get('image'):

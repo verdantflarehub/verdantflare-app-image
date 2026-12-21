@@ -176,6 +176,44 @@ class ApimartProviderTests(unittest.TestCase):
                 })
             self.assertEqual(str(ctx_think.exception), "unsupported_parameter")
 
+    def test_image_channel_results_decodes_four_images_top_level_and_legacy_nested(self):
+        import base64
+        import io
+        import httpx
+        from PIL import Image
+        from src.providers.channel import ImageChannel
+
+        def _make_png(color):
+            buf = io.BytesIO()
+            Image.new("RGB", (8, 8), color=color).save(buf, format="PNG")
+            return buf.getvalue()
+
+        raws = [_make_png((10 * i, 20 * i, 30 * i)) for i in range(1, 5)]
+        entries = [{"mime_type": "image/png", "data": base64.b64encode(raw).decode("ascii")} for raw in raws]
+
+        for mode in ("top_level", "legacy_nested"):
+            def handler(request: httpx.Request, _mode=mode) -> httpx.Response:
+                base_payload = {
+                    "schema_version": 1,
+                    "task_id": "task-mj-4",
+                    "call_id": "call-mj-4",
+                    "state": "completed",
+                    "accepted": True,
+                }
+                if _mode == "top_level":
+                    base_payload["image"] = entries[0]
+                    base_payload["images"] = entries
+                else:
+                    base_payload["image"] = {**entries[0], "images": entries}
+                return httpx.Response(200, json=base_payload)
+
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                ch = ImageChannel("http://apimart.local", "t" * 40, client)
+                decoded, _ = ch.results("org-1", "task-mj-4", "call-mj-4")
+                self.assertEqual(len(decoded), 4)
+                self.assertEqual([data for data, _ in decoded], raws)
+                self.assertTrue(all(mime == "image/png" for _, mime in decoded))
+
 
 if __name__ == "__main__":
     unittest.main()
