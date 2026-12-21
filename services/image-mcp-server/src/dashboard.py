@@ -1923,6 +1923,10 @@ async def api_recover_order(request: Request) -> Response:
                                          saved_org=_saved_task_org(rec), require_write=True)
         if denied is not None:
             return denied
+        ratings = _get_ratings_store(request)
+        if ratings.is_nsfw(rec.task_id, allow_task_fallback=False) or (
+                rec.artifact_id and ratings.is_nsfw(rec.artifact_id, allow_task_fallback=False)):
+            raise TaskNotFound("not_found")
         result = await asyncio.to_thread(request.app.state.queue_manager.recover_original,
                                          task_id, caller, operation)
         return JSONResponse(dict(task_id=task_id, order_id=result.order_id, status=result.status,

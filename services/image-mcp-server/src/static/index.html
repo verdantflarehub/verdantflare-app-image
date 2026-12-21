@@ -2288,6 +2288,37 @@
     const orderState = key => ({completed:'已生成',succeeded:'已生成',pending:'处理中',failed:'失败',running:'生成中',queued:'排队中',stored:'已保存',missing:'缺失',expired:'已过期',not_started:'未开始',not_submitted:'未提交',passed:'合格',mismatch:'规格偏差',canceled:'已取消'})[key] || '待核对';
     let orderOffset = 0, orderRev = 0, ordersUpdated = '';
     const orderPageSize = 12;
+    const orderBusy = new Set();
+    function orderButton(line, title, run) {
+      const button = document.createElement('button');
+      button.className='btn'; button.type='button'; button.textContent=title;
+      button.onclick = () => run(button);
+      line.append(button);
+      return button;
+    }
+    async function recoverImage(order, row, button) {
+      if (orderBusy.has(row.task_id)) return;
+      const rev=orderRev;
+      orderBusy.add(row.task_id);
+      button.disabled=true;
+      button.textContent='正在取件…';
+      try {
+        const answer=await requestApi('/api/tasks/'+encodeURIComponent(row.task_id)+'/order/recover', {
+          method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({operation_id:crypto.randomUUID().replaceAll('-','')})
+        });
+        if (rev !== orderRev) return;
+        orderBusy.delete(row.task_id);
+        await readOrders(order.order_id);
+        if (orderRev===rev+1) orderEl('orderNotice').textContent =
+          answer.status==='completed' ? '已取回原图，未重新生成。' : '本次取件未完成，其他图片已保留。';
+      } catch {
+        if (rev===orderRev) orderEl('orderNotice').textContent='操作未确认，请刷新订单核对。不会自动重试。';
+      } finally {
+        orderBusy.delete(row.task_id);
+        button.disabled=false; button.textContent='按原单恢复';
+      }
+    }
     async function readOrders(keepOpen = '') {
       const rev = ++orderRev;
       const notice = orderEl('orderNotice');
@@ -2315,6 +2346,11 @@
             const label = document.createElement('span');
             label.textContent = `第 ${row.turn} 张 · 输出 ${row.index+1} · ${orderState(row.generation)} · 取件${orderState(row.collection)} · ${orderState(row.validation)} · 目标 ${row.expected_aspect_ratio || '未记录'} · 实测 ${row.width || '—'} × ${row.height || '—'}`;
             line.append(label);
+            if (row.can_recover) {
+              const button=orderButton(line,'按原单恢复', b=>recoverImage(order,row,b));
+              button.disabled=orderBusy.has(row.task_id);
+              line.append('仅取回已有成果，不重新生成');
+            }
             card.append(line);
           }
           orderEl('orderRows').append(card);
