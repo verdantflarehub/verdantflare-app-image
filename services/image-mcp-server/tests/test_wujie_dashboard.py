@@ -259,7 +259,11 @@ console.log('OPERATOR_MAPPING_OK');
 
     def test_wujie_dashboard_has_no_inline_dom_event_handlers(self) -> None:
         html = STATIC_HTML_PATH.read_text(encoding="utf-8")
-        inline_handlers = re.findall(r"\bon(?:click|change|input|submit|keydown|keyup|focus|blur)=", html, flags=re.I)
+        # Include markup in JS templates, but exclude DOM property assignments.
+        handler = re.compile(r"(?<!\.)\bon(?:click|change|input|submit|keydown|keyup|focus|blur)\s*=", re.I)
+        self.assertIsNotNone(handler.search('<select onChange = "change()">'))
+        self.assertIsNone(handler.search("choice.onchange=change;"))
+        inline_handlers = handler.findall(html)
         self.assertEqual(inline_handlers, [], f"Wujie Shadow DOM breaks inline event handlers: {inline_handlers}")
         for required_binding in (
             "getElementById('chkCleanUnknown')?.addEventListener?.('change', syncCleanupDialogState)",
