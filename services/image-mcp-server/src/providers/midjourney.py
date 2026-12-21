@@ -275,29 +275,37 @@ class MidjourneyChannel(ImageChannel):
                 receipt = tasks.channel_output_prepare(job.task_id, value["call_id"], index, output)
                 if receipt["state"] == "committed":
                     continue
-                with self.client.stream("GET", self.endpoint + "/v1/calls/" + value["call_id"] + "/result", params={"index": index + 1}, headers=headers) as result:
-                    if result.status_code != 200:
-                        result.read()
-                        try:
-                            reason = result.json().get("error", {}).get("reason")
-                        except ValueError:
-                            reason = None
-                        if reason in ("output_missing", "output_expired"):
-                            rows = tasks.channel_outputs(job.task_id)
-                            tasks.update_status(job.task_id, "failed", phase="failed", error="artifact_partial:" + json.dumps({"committed": [r["candidate_index"] for r in rows if r["state"] == "committed"], "missing": [i for i in range(4) if not any(r["candidate_index"] == i and r["state"] == "committed" for r in rows)]}))
-                            return
-                        result.raise_for_status()
-                    raw = bytearray()
-                    for chunk in result.iter_bytes():
-                        raw.extend(chunk)
-                        if len(raw) > 20 << 20:
-                            raise ValueError("invalid_image")
-                    data = bytes(raw)
-                    if result.headers.get("X-Content-SHA256") != output["sha256"]:
-                        raise ValueError("artifact_identity_mismatch")
-                    width, height = image_info(data, output["mime"], output["sha256"])
-                    if (width, height) != (output["width"], output["height"]):
-                        raise ValueError("artifact_identity_mismatch")
+                from ..order_media import cached, preserve
+                saved = cached(tasks, job.task_id, value["call_id"], index) if rec.order_id else []
+                if saved:
+                    data, mime = saved[0]
+                    width, height = image_info(data, mime, output["sha256"])
+                else:
+                    with self.client.stream("GET", self.endpoint + "/v1/calls/" + value["call_id"] + "/result", params={"index": index + 1}, headers=headers) as result:
+                        if result.status_code != 200:
+                            result.read()
+                            try:
+                                reason = result.json().get("error", {}).get("reason")
+                            except ValueError:
+                                reason = None
+                            if reason in ("output_missing", "output_expired"):
+                                rows = tasks.channel_outputs(job.task_id)
+                                tasks.update_status(job.task_id, "failed", phase="failed", error="artifact_partial:" + json.dumps({"committed": [r["candidate_index"] for r in rows if r["state"] == "committed"], "missing": [i for i in range(4) if not any(r["candidate_index"] == i and r["state"] == "committed" for r in rows)]}))
+                                return
+                            result.raise_for_status()
+                        raw = bytearray()
+                        for chunk in result.iter_bytes():
+                            raw.extend(chunk)
+                            if len(raw) > 20 << 20:
+                                raise ValueError("invalid_image")
+                        data = bytes(raw)
+                        if result.headers.get("X-Content-SHA256") != output["sha256"]:
+                            raise ValueError("artifact_identity_mismatch")
+                        width, height = image_info(data, output["mime"], output["sha256"])
+                        if (width, height) != (output["width"], output["height"]):
+                            raise ValueError("artifact_identity_mismatch")
+                    if rec.order_id:
+                        preserve(tasks, job.task_id, value["call_id"], index, 4, data, output["mime"])
                 ref = self.publish(tasks, job, actor, receipt, data)
                 aid = "art-" + hashlib.sha256((job.task_id + ":" + str(index)).encode()).hexdigest()[:16]
                 from ..order_media import derivative
@@ -319,7 +327,7 @@ class MidjourneyChannel(ImageChannel):
         from uuid import UUID
         headers = {"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"]}
         source = dict(kind="task_output", service_id="image", project_id=job.project_id,
-                      run_id=job.task_id, task_id=receipt["write_id"])
+                      run_id=tasks.get(job.task_id).order_id or job.task_id, task_id=receipt["write_id"])
         def request(method, path, **kwargs):
             return self.client.request(method, url + path, headers=headers | {"X-Request-Id": new_uuid7()} | kwargs.pop("headers", {}), follow_redirects=False, **kwargs)
         upload = receipt["upload_id"]
@@ -330,8 +338,11 @@ class MidjourneyChannel(ImageChannel):
             else:
                 state.raise_for_status()
         if not upload:
-            prepared = request("POST", "/v2/artifacts/uploads", json=dict(write_id=receipt["write_id"], source=source,
-                sha256=receipt["sha256"], size=len(data), mime=receipt["mime"])).raise_for_status().json()
+            from ..order_media import prepare_original
+            path, body = prepare_original(tasks.get(job.task_id), receipt["candidate_index"],
+                dict(write_id=receipt["write_id"], source=source, sha256=receipt["sha256"],
+                     size=len(data), mime=receipt["mime"]))
+            prepared = request("POST", path, json=body).raise_for_status().json()
             upload = str(UUID(prepared["upload_id"]))
             tasks.channel_output_uploaded(job.task_id, receipt["candidate_index"], upload)
         path = "/v2/artifacts/uploads/" + upload

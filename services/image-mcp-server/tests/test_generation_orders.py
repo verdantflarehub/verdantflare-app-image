@@ -111,6 +111,23 @@ class ImageOrderTest(unittest.TestCase):
             self.assertEqual(first["failed"], 1)
             self.assertEqual([e["index"] for e in first["items"]], [1, 2, 3])
             second = first["items"][1]["task_id"]
+            summary = server.image_status(second).structured_content["order"]
+            self.assertEqual((summary["readable_count"], summary["missing_count"]), (2, 1))
+            self.assertEqual(summary["outputs"][1]["generation"], "completed")
+            self.assertTrue(summary["outputs"][1]["can_recover"])
+            page = server.image_list(view="orders", order_filter="partial", limit=1).structured_content
+            self.assertEqual(page["orders"], [summary])
+            self.assertEqual(server.image_list(view="orders", limit=1, offset=1).structured_content["orders"], [])
+            third = server.image_result(second, turn=3, output_index=0).structured_content
+            self.assertEqual(third["artifact_id"], first["items"][2]["artifact_id"])
+            with patch.object(server, "_authorize_task_operation", side_effect=PermissionError):
+                self.assertEqual(server.image_list(view="orders").structured_content["total"], 0)
+            again = asyncio.run(server.image_wait(second, 1)).structured_content
+            self.assertTrue(again["needs_attention"])
+            self.assertFalse(again["timed_out"])
+            with patch.object(server, "authorize", return_value=self.authorize.return_value):
+                evidence = server.image_result(second, execution_proof_only=True).structured_content
+                self.assertEqual(evidence["execution_proof"]["order_id"], first["order_id"])
             self.assertEqual(first["items"][1]["phase"], "collection_failed")
             for item in first["items"]:
                 self.assertEqual(self.store.get(item["task_id"]).order_id, first["order_id"])
@@ -167,3 +184,99 @@ class ImageOrderTest(unittest.TestCase):
         evidence = dict(order_inputs=refs, scale=2)
         self.assertFalse(derivative(evidence, 23, 18)["derivation"]["scale_matches"])
         self.assertTrue(derivative(evidence, 24, 18)["derivation"]["scale_matches"])
+
+    def test_group_cancel_keeps_completed_and_blocks_future_turns(self):
+        actor = self.authorize.return_value
+        intent = dict(prompts=["a", "b", "c"], actor=actor)
+        group = self.store.open_set("project-test", "group", intent, None)
+        def member(index):
+            params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate", budget_limit="1"))
+            params.update(order_set=dict(order_id=group["order_id"], index=index, total=3), session_id=group["session_id"])
+            return self.store.create("project-test", f"group-{index:02d}", "codex", params)
+        started = member(1)
+        self.assertTrue(self.store.claim_task(started.task_id))
+        self.assertTrue(self.store.channel_intent(started.task_id))
+        pending = member(2)
+        with patch.object(server, "tasks", self.store), patch.object(server, "artifacts", self.queue.artifacts), \
+             patch.object(server, "_authorize_task_operation"), patch.object(server, "_is_task_nsfw", return_value=False), \
+             patch.object(server, "_active_ratings"):
+            reply = server.image_cancel(started.task_id).structured_content
+            self.assertFalse(reply["canceled"])
+            self.assertEqual(reply["cancellation"], "unsupported")
+            self.assertEqual(self.store.get(pending.task_id).status, "canceled")
+            with self.assertRaises(TaskConflict):
+                member(3)
+            self.store.update_status(started.task_id, "completed", phase="completed")
+            self.assertEqual(server.image_cancel(started.task_id).structured_content["status"], "completed")
+
+    def test_original_explicit_and_protected_by_digest(self):
+        from src.queue import TaskJob
+        stream = io.BytesIO()
+        Image.new("RGB", (12, 12), "red").save(stream, "PNG")
+        raw = stream.getvalue()
+        params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate",
+                                    aspect_ratio="16:9", budget_limit="1"))
+        task = self.store.create("project-test", "original", "codex", params)
+        self.store.claim_task(task.task_id)
+        self.channel.submit.return_value = dict(accepted=True, state="completed", call_id="call")
+        self.channel.result.return_value = (raw, "image/png")
+        self.queue._execute_channel(TaskJob(task.task_id, task.project_id, task.engine, "generate", params))
+        with patch.object(server, "tasks", self.store), patch.object(server, "artifacts", self.queue.artifacts), \
+             patch.object(server, "_authorize_task_operation"), patch.object(server, "_is_task_nsfw", return_value=False), \
+             patch.object(server, "_active_ratings") as ratings:
+            ratings.return_value.is_nsfw.return_value = False
+            default = server.image_result(task.task_id).structured_content
+            self.assertEqual(default["outputs"], [])
+            self.assertNotIn("download_path", default)
+            original = server.image_result(task.task_id, original=True, output_index=0).structured_content
+            self.assertEqual(original["validation"], "mismatch")
+            asset = self.queue.artifacts.get(original["artifact_id"], task.project_id)
+            self.assertEqual(self.queue.artifacts.content_path(asset).read_bytes(), raw)
+            self.queue.artifacts.content_path(asset).write_bytes(b"x"*len(raw))
+            with self.assertRaisesRegex(ValueError, "output_integrity_failed"):
+                server.image_result(task.task_id, original=True)
+            self.channel.result.assert_called_once()
+
+    def test_interrupted_central_handoff_uses_same_original_and_receipt(self):
+        import httpx
+        import json
+        import os
+        import uuid
+        from src.queue import TaskJob
+        stream = io.BytesIO()
+        Image.new("RGB", (16, 9), "green").save(stream, "PNG")
+        raw = stream.getvalue()
+        params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate", budget_limit="1"))
+        task = self.store.create("project-test", "handoff", "codex", params)
+        self.store.claim_task(task.task_id)
+        self.channel.submit.return_value = dict(accepted=True, state="completed", call_id="fixed")
+        self.channel.result.return_value = (raw, "image/png")
+        version = dict(store_id=str(uuid.uuid4()), artifact_id=str(uuid.uuid4()), version_id=str(uuid.uuid4()),
+                       created_by="user", organization_id="org")
+        uploaded = []
+        def station(request):
+            if request.url.path == "/v2/artifacts/generation-originals":
+                body = json.loads(request.content)
+                self.assertEqual(body["output_id"], "0")
+                self.assertEqual(body["upload"]["source"]["run_id"], task.order_id)
+                version.update(body["upload"])
+                return httpx.Response(200, json=dict(upload_id=str(uuid.uuid4())))
+            if request.method == "PUT":
+                uploaded.append(request.read())
+                raise httpx.ReadError("lost acknowledgement")
+            if request.method == "GET":
+                return httpx.Response(200, json=dict(state="prepared"))
+            self.assertTrue(request.url.path.endswith("/commit"))
+            return httpx.Response(200, json=version)
+        with patch.dict(os.environ, IMAGE_ARTIFACT_SERVICE_URL="https://artifact.test",
+                        IMAGE_ARTIFACT_SERVICE_TOKEN="t"*40), patch("src.channel_authority.create_client",
+                        side_effect=lambda timeout: httpx.Client(transport=httpx.MockTransport(station))):
+            self.queue._execute_channel(TaskJob(task.task_id, task.project_id, task.engine, "generate", params))
+            self.assertEqual(self.store.get(task.task_id).phase, "collection_failed")
+            result = self.queue.recover_original(task.task_id, self.authorize.return_value, "e"*32)
+            self.assertEqual(result.status, "completed")
+            art = self.queue.artifacts.get(result.artifact_id, task.project_id)
+            self.assertEqual(art.metadata["content_ref"]["version_id"], version["version_id"])
+            self.assertEqual(uploaded, [raw])
+            self.channel.result.assert_called_once()
+            self.channel.submit.assert_called_once()

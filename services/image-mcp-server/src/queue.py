@@ -502,7 +502,7 @@ class TaskQueueManager:
                 if self.channel_directory.resolve(name, capability) != adapter.endpoint:
                     continue
             operations[action] = dict(track_original_request=True, cancel_before_submit=True,
-                                      cancel=False, recover_per_output=action == "create_set", read_original=False)
+                                      cancel=False, recover_per_output=action == "create_set", read_original=True)
         return operations
 
     def _build_capabilities(self, *, probe_remote: bool = True):
@@ -1101,10 +1101,16 @@ class TaskQueueManager:
             from .order_media import pin_inputs
             if pin_inputs(self.artifacts, job.project_id, job.params) != record.request_params["order_inputs"]:
                 raise ValueError("source_integrity_failed")
-        if job.engine == "midjourney":
-            return self.midjourney_channel.execute(self, job, recovery)
-        if job.engine == "google-flow":
-            return self.flow_channel.execute(self, job, recovery)
+        if job.engine in {"midjourney", "google-flow"}:
+            adapter = self.midjourney_channel if job.engine == "midjourney" else self.flow_channel
+            try:
+                return adapter.execute(self, job, recovery)
+            except Exception:
+                current = self.tasks.get(job.task_id)
+                if current.order_id and current.status == "running" and current.phase == "collecting":
+                    self.tasks.update_status(job.task_id, "failed", error="result_collection_failed",
+                                             phase="collection_failed", expected_status="running")
+                raise
         # Channel concurrency is governed asynchronously on the event loop;
         # execution threads only hold per-task locks to serialize submit/recover.
         runtime = job.params.get('channel_runtime')
@@ -1299,7 +1305,7 @@ class TaskQueueManager:
             runtime = record.request_params.get('channel_runtime')
             if runtime not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME, midjourney.RUNTIME}:
                 continue
-            if not record.phase:
+            if not record.phase or (record.order_id and record.phase == "collecting"):
                 continue
             if self._is_low_freq_reconcile_task(record, epoch):
                 if run_low_freq:
@@ -1375,7 +1381,7 @@ class TaskQueueManager:
                                                  rec.request_params["action"], rec.request_params), True)
         with self._task_lock(rec.task_id):
             current = self.tasks.get(rec.task_id)
-            if current.phase == "collection_failed":
+            if current.phase == "collection_failed" or (current.order_id and current.phase == "collecting"):
                 return
             self._reconcile_original(current, runtime)
 
@@ -1457,7 +1463,7 @@ class TaskQueueManager:
     def recover_original(self, task_id, actor, operation_id):
         """User-only recovery reads a fixed call. There is no submission branch."""
         from .tasks import TaskConflict
-        with self._task_lock(task_id):
+        with self._task_lock("recover:" + task_id):
             rec = self.tasks.get(task_id)
             params = rec.request_params
             saved = params.get("channel_authority") or {}
@@ -1477,6 +1483,16 @@ class TaskQueueManager:
             call_id = (params.get("channel_result_meta") or {}).get("channel_call_id")
             if not self.google_authorize or self.google_authorize(rec.project_id, actor) != actor:
                 raise PermissionError("order_scope_mismatch")
+            if rec.engine in {"midjourney", "google-flow"}:
+                if not self.tasks.start_collection_recovery(task_id, operation_id):
+                    return rec
+                job = TaskJob(rec.task_id, rec.project_id, rec.engine, params["action"], params)
+                try:
+                    self._execute_channel(job, recovery=True)
+                except Exception:
+                    if self.tasks.get(task_id).phase != "collection_failed":
+                        raise
+                return self.tasks.get(task_id)
             if not channel or not call_id:
                 raise TaskConflict("recovery_unavailable")
             if not self.tasks.start_collection_recovery(task_id, operation_id):
@@ -1560,11 +1576,20 @@ class TaskQueueManager:
     ):
         ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
         fetched_meta: dict[str, Any] = {}
-        if isinstance(channel, ImageChannel) or getattr(channel, "supports_multi_results", False) is True:
-            images_out, fetched_meta = channel.results(organization, task_id, call_id)
+        from .order_media import cached, preserve
+        task = self.tasks.get(task_id)
+        images_out = cached(self.tasks, task_id, call_id) if task.order_id else []
+        if images_out:
+            fetched_meta = task.request_params.get("channel_result_meta") or {}
         else:
-            data, media_type = channel.result(organization, task_id, call_id)
-            images_out = [(data, media_type)]
+            if isinstance(channel, ImageChannel) or getattr(channel, "supports_multi_results", False) is True:
+                images_out, fetched_meta = channel.results(organization, task_id, call_id)
+            else:
+                data, media_type = channel.result(organization, task_id, call_id)
+                images_out = [(data, media_type)]
+            if task.order_id:
+                for index, (data, mime) in enumerate(images_out):
+                    preserve(self.tasks, task_id, call_id, index, len(images_out), data, mime)
         if not images_out:
             raise ChannelEmptyResult("missing_final_image")
 
@@ -1626,13 +1651,17 @@ class TaskQueueManager:
                         "task_id": task_id,
                         **channel_meta,
                     }
-                    from .order_media import derivative
+                    from .order_media import derivative, publish_original
                     from PIL import Image
                     import io
                     with Image.open(io.BytesIO(img_data)) as image:
                         image.load()
                         art_meta.update(width=image.width, height=image.height)
-                        art_meta.update(derivative(self.tasks.get(task_id).request_params, image.width, image.height))
+                        record = self.tasks.get(task_id)
+                        art_meta.update(derivative(record.request_params, image.width, image.height))
+                    ref = publish_original(self.tasks, record, idx, img_data, img_mime, img_sha)
+                    if ref:
+                        art_meta["content_ref"] = ref
                     if idx == 0:
                         if extra_artifact_ids:
                             art_meta["extra_artifact_ids"] = list(extra_artifact_ids)

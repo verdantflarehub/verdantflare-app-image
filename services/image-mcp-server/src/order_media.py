@@ -59,3 +59,119 @@ def derivative(params, width, height):
             if scale:
                 result["scale_matches"] = width == source["width"]*scale and height == source["height"]*scale
     return {"derivation": result}
+
+
+def prepare_original(task, index, body):
+    if not task.order_id:
+        return "/v2/artifacts/uploads", body
+    turn = (task.request_params.get("order_set") or {}).get("index")
+    output_id = f"{turn}:{index}" if turn else str(index)
+    body["source"]["run_id"] = task.order_id
+    return "/v2/artifacts/generation-originals", {"upload": body, "output_id": output_id}
+
+
+def publish_original(tasks, task, index, data, mime, digest):
+    """Preserve the exact provider bytes under the order and output designation."""
+    import os
+    import uuid
+    from .channel_authority import create_client
+    from .providers.comfyui import new_uuid7
+    url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
+    token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
+    if not task.order_id or not (url or token):
+        return None
+    if not url or not token:
+        raise ValueError("artifact_service_unavailable")
+    actor = task.request_params["channel_authority"]
+    with tasks._get_conn() as db:
+        db.execute("INSERT OR IGNORE INTO image_originals(task_id,idx,sha256,write_id) VALUES(?,?,?,?)",
+                   (task.task_id, index, digest, new_uuid7()))
+        row = db.execute("SELECT * FROM image_originals WHERE task_id=? AND idx=?", (task.task_id, index)).fetchone()
+    if row["sha256"] != digest or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("original_conflict")
+    source = dict(kind="task_output", service_id="image", project_id=task.project_id,
+                  run_id=task.order_id, task_id=row["write_id"])
+    headers = {"Authorization": "Bearer "+token, "X-User-Id": actor["user_id"],
+               "X-Organization-Id": actor["organization_id"]}
+    with create_client(120) as client:
+        def request(method, path, **kwargs):
+            return client.request(method, url+path, headers={**headers, "X-Request-Id": new_uuid7(),
+                                  **kwargs.pop("headers", {})}, follow_redirects=False, **kwargs)
+        upload_id = row["upload_id"]
+        if not upload_id:
+            path, body = prepare_original(task, index, dict(write_id=row["write_id"], source=source,
+                                                         sha256=digest, size=len(data), mime=mime))
+            upload_id = str(uuid.UUID(request("POST", path, json=body).raise_for_status().json()["upload_id"]))
+            with tasks._get_conn() as db:
+                db.execute("UPDATE image_originals SET upload_id=? WHERE task_id=? AND idx=?",
+                           (upload_id, task.task_id, index))
+        path = "/v2/artifacts/uploads/" + upload_id
+        state = request("GET", path).raise_for_status().json()["state"]
+        if state not in {"prepared", "committed"}:
+            raise ValueError("invalid_upload_state")
+        committed = None
+        if state == "prepared" and row["put_started"]:
+            reply = request("POST", path+"/commit")
+            if reply.status_code != 409 or reply.json().get("code") != "CONTENT_NOT_READY":
+                committed = reply.raise_for_status()
+        if state == "prepared" and committed is None:
+            with tasks._get_conn() as db:
+                db.execute("UPDATE image_originals SET put_started=1 WHERE task_id=? AND idx=?", (task.task_id, index))
+            request("PUT", path+"/content", content=data, headers={"Content-Type": mime}).raise_for_status()
+        version = (committed or request("POST", path+"/commit")).raise_for_status().json()
+        expected = dict(source=source, size=len(data), sha256=digest, mime=mime,
+                        organization_id=actor["organization_id"], created_by=actor["user_id"])
+        if any(version.get(k) != v for k, v in expected.items()):
+            raise ValueError("artifact_receipt_mismatch")
+        return {k: str(uuid.UUID(version[k])) for k in ("store_id", "artifact_id", "version_id")}
+
+
+def original_path(tasks, task_id, index, digest):
+    directory = tasks.db_path.parent / "image-originals"
+    if directory.is_symlink():
+        raise ValueError("invalid_original_path")
+    key = hashlib.sha256(f"{task_id}:{index}:{digest}".encode()).hexdigest()
+    return directory / key
+
+
+def preserve(tasks, task_id, call_id, index, total, data, mime):
+    import os
+    import tempfile
+    digest = hashlib.sha256(data).hexdigest()
+    path = original_path(tasks, task_id, index, digest)
+    path.parent.mkdir(exist_ok=True)
+    if not path.exists():
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temp = stream.name
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError("invalid_original")
+    with tasks._get_conn() as db:
+        db.execute("INSERT OR IGNORE INTO image_original_cache VALUES(?,?,?,?,?,?)",
+                   (task_id, index, call_id, digest, mime, total))
+        row = db.execute("SELECT * FROM image_original_cache WHERE task_id=? AND idx=?",
+                         (task_id, index)).fetchone()
+        if tuple(row) != (task_id, index, call_id, digest, mime, total):
+            raise ValueError("original_conflict")
+
+
+def cached(tasks, task_id, call_id, index=None):
+    with tasks._get_conn() as db:
+        rows = db.execute("SELECT * FROM image_original_cache WHERE task_id=? ORDER BY idx", (task_id,)).fetchall()
+    if not rows or (index is None and len(rows) != rows[0]["total"]):
+        return []
+    result = []
+    for row in rows:
+        if index is not None and row["idx"] != index:
+            continue
+        path = original_path(tasks, task_id, row["idx"], row["sha256"])
+        if row["call_id"] != call_id or path.is_symlink():
+            raise ValueError("original_conflict")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != row["sha256"]:
+            raise ValueError("original_integrity_failed")
+        result.append((data, row["mime"]))
+    return result

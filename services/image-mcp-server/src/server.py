@@ -362,7 +362,12 @@ IMAGE_TOOLS_SCHEMA = [
 
 for tool in IMAGE_TOOLS_SCHEMA:
     if tool['name'] == 'image.result':
-        tool['inputSchema']['properties']['execution_proof_only'] = {'type': 'boolean', 'default': False}
+        tool["inputSchema"]["properties"].update({
+            "execution_proof_only": {"type": "boolean", "default": False},
+            "original": {"type": "boolean", "default": False},
+            "output_index": {"type": "integer", "minimum": 0},
+            "turn": {"type": "integer", "minimum": 1},
+        })
     if tool['name'] in {'image.create', 'image.generate', 'image.edit', 'image.inpaint'}:
         tool['inputSchema']['properties'].update({
             'channel_account_id': {'type': 'string', 'description': 'Channel account for the selected engine; omitted uses explicit default'},
@@ -446,6 +451,16 @@ IMAGE_TOOLS_SCHEMA.append(
         },
     }
 )
+IMAGE_TOOLS_SCHEMA.append({
+    "name": "image.list",
+    "description": "List authorized tasks or grouped orders. Filter on the complete order before pagination.",
+    "inputSchema": {"type": "object", "properties": {
+        "project_id": {"type": "string"}, "engine": {"type": "string"}, "status": {"type": "string"},
+        "view": {"type": "string", "enum": ["tasks", "orders"], "default": "tasks"},
+        "order_filter": {"type": "string", "enum": ["partial", "collection_failed", "mismatch"]},
+        "limit": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0},
+    }},
+})
 _IMPORT_TOOLS = [
     ("image.import", "Import one PNG/JPEG/WebP of up to 3 MiB as a native project image artifact; never fetches URLs.",
      {"project_id": {"type": "string"}, "filename": {"type": "string"},
@@ -1235,6 +1250,8 @@ async def image_create_set(
     completed_count = 0
     failed_count = 0
     for idx, item_prompt in enumerate(cleaned_prompts, start=1):
+        if group and await asyncio.to_thread(tasks.set_canceled, group["order_id"]):
+            break
         turn_idem = f"{base_idem}-{idx:02d}"
         turn_refs = list(reference_artifact_ids) if (idx == 1 and reference_artifact_ids) else None
         token = _order_turn.set(dict(order_id=group["order_id"], index=idx, total=len(cleaned_prompts),
@@ -1879,6 +1896,9 @@ def _is_partial_persistence_task(task) -> bool:
 
 
 def _build_result_payload(task, *, include_nsfw: bool = False) -> dict[str, Any]:
+    if getattr(task, "order_id", None):
+        from .order_view import result
+        return result(task, artifacts, tasks, _active_ratings(), original=False, index=None)
     if _is_partial_persistence_task(task):
         visible_outputs, _, _, merged_meta = build_task_outputs(
             task,
@@ -1945,13 +1965,19 @@ def _build_result_payload(task, *, include_nsfw: bool = False) -> dict[str, Any]
     return res_payload
 
 
+def _order_summary(task):
+    from .order_view import summarize
+    records = tasks.order_members(task) if task.request_params.get("order_set") else [task]
+    return summarize(records, artifacts, tasks, _active_ratings())
+
+
 def _order_identity(task):
     if not getattr(task, "order_id", None):
         return {}
     group = task.request_params.get("order_set") or {}
-    return {"order_id": task.order_id, "output_index": group.get("index", 1),
-            "output_count": group.get("total", 1), "reconciliation_required": task.phase in {
-        "submitting", "submission_unknown"}}
+    return {"order_id": task.order_id, "turn": group.get("index", 1),
+            "turn_count": group.get("total", 1),
+            "reconciliation_required": task.phase in {"submitting", "submission_unknown"}}
 
 
 def _build_status_payload(task, *, include_result: bool = False) -> dict[str, Any]:
@@ -1972,7 +1998,7 @@ def _build_status_payload(task, *, include_result: bool = False) -> dict[str, An
             result_obj = _build_result_payload(task, include_nsfw=False)
             payload["result"] = result_obj
             payload["received_count"] = result_obj["received_count"]
-            payload["artifact_id"] = result_obj["artifact_id"]
+            payload["artifact_id"] = result_obj.get("artifact_id")
         else:
             specs, _, merged_meta = collect_ordered_output_specs(task, artifacts, tasks, strict_primary=False)
             store = _active_ratings()
@@ -1998,6 +2024,16 @@ def _build_status_payload(task, *, include_result: bool = False) -> dict[str, An
         payload["received_count"] = result_obj["received_count"]
         if include_result:
             payload["result"] = result_obj
+    if getattr(task, "order_id", None):
+        payload["order"] = _order_summary(task)
+        if payload["order"]["mismatch_count"]:
+            payload["needs_attention"] = True
+            if not any(item.get("task_id") == task.task_id and item["delivery"] == "validated"
+                       for item in payload["order"]["outputs"]):
+                payload["artifact_id"] = None
+        payload["needs_attention"] |= payload["order"]["collection_failed"]
+        if payload["order"]["collection_failed"]:
+            payload["recovery"] = "dashboard" if any(row["can_recover"] for row in payload["order"]["outputs"]) else "unavailable"
     return payload
 
 
@@ -2088,6 +2124,13 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
     _authorize_task_operation(task, require_write=True)
     if _is_task_nsfw(task.task_id, task.artifact_id):
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
+    if getattr(task, "order_id", None):
+        current = tasks.cancel_order(task)
+        outcome = ("confirmed" if current.status == "canceled" else "already_terminal"
+                   if current.status in {"completed", "failed"} else "unsupported")
+        return _result(dict(task_id=task_id, order_id=current.order_id, status=current.status,
+                            cancellation=outcome, canceled=current.status == "canceled",
+                            order=_order_summary(current)))
     if task.status in {"completed", "failed", "canceled"}:
         return _result({"task_id": task.task_id, "status": task.status, "canceled": task.status == "canceled"})
     if task.status == "queued":
@@ -2195,15 +2238,37 @@ def image_archive_for_video(project_id: str, task_id: str, expected_sha256: str)
 
 
 @mcp.tool(name="image.result")
-def image_result(task_id: str, execution_proof_only: bool = False) -> types.CallToolResult:
+def image_result(task_id: str, execution_proof_only: bool = False, original: bool = False,
+                 output_index: int | None = None, turn: int | None = None) -> types.CallToolResult:
+    if execution_proof_only and (original or output_index is not None or turn is not None):
+        raise ValueError("conflicting_result_mode")
+    if output_index is not None and (type(output_index) is not int or output_index < 0):
+        raise ValueError("invalid_output_index")
     task = tasks.get(task_id)
     _authorize_task_operation(task, require_write=False)
+    if turn is not None:
+        if type(turn) is not int or turn < 1 or not task.order_id:
+            raise ValueError("invalid_turn")
+        matches = [r for r in tasks.order_members(task)
+                   if (r.request_params.get("order_set") or {}).get("index") == turn]
+        if not matches:
+            raise TaskNotFound("turn_unavailable")
+        task = matches[0]
+        _authorize_task_operation(task, require_write=False)
     if _is_task_nsfw(task.task_id, task.artifact_id, task=task):
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
     if execution_proof_only:
         from .execution_proof import proof
         authorize(authority_client, task.project_id, require_write=False)
+        if task.order_id and (task.status != "completed" or task.engine not in {"codex", "google-flow", "midjourney"}):
+            return _result({"execution_proof": dict(order_id=task.order_id, task_id=task.task_id,
+                                                     status=task.status, phase=task.phase)})
         return _result({'execution_proof': proof(task, artifacts, tasks_store=tasks)})
+    if original or output_index is not None:
+        if not getattr(task, "order_id", None):
+            raise ValueError("original_not_available")
+        from .order_view import result
+        return _result(result(task, artifacts, tasks, _active_ratings(), original=original, index=output_index))
     return _result(_build_result_payload(task, include_nsfw=False))
 
 
@@ -2214,15 +2279,44 @@ def image_list(
     status: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    view: str = "tasks",
+    order_filter: str | None = None,
 ) -> types.CallToolResult:
-    records, total = tasks.list_tasks(
-        project_id=project_id,
-        engine=engine,
-        status=status,
-        limit=limit,
-        offset=offset,
-        include_nsfw=False,
-    )
+    if (view not in {"tasks", "orders"} or order_filter not in {None, "partial", "collection_failed", "mismatch"}
+            or (view != "orders" and order_filter) or limit < 1 or offset < 0):
+        raise ValueError("invalid_order_query")
+    records, _ = tasks.list_tasks(project_id=project_id, engine=engine,
+                                  status=status if view == "tasks" else None,
+                                  limit=-1, offset=0, include_nsfw=False)
+    allowed = []
+    checked = {}
+    for record in records:
+        key = (record.project_id, record.engine, (record.request_params.get("channel_authority") or {}).get("organization_id"))
+        if key not in checked:
+            try:
+                _authorize_task_operation(record, require_write=False)
+                checked[key] = True
+            except (PermissionError, ValueError, TaskNotFound):
+                checked[key] = False
+        if checked[key] and not _is_task_nsfw(record.task_id, record.artifact_id, task=record):
+            allowed.append(record)
+    if view == "orders":
+        from .order_view import summarize
+        groups = {}
+        for record in allowed:
+            if record.order_id:
+                groups.setdefault(record.order_id, []).append(record)
+        orders = []
+        for members in groups.values():
+            if status and not any(r.status == status for r in members):
+                continue
+            order = summarize(members, artifacts, tasks, _active_ratings())
+            if order_filter and not order["mismatch_count" if order_filter == "mismatch" else order_filter]:
+                continue
+            orders.append(order)
+        return _result(dict(orders=orders[offset:offset+limit], total=len(orders), limit=limit, offset=offset))
+    total = len(allowed)
+    records = allowed[offset:offset+limit]
     return _result(
         {
             "tasks": [r.to_dict() for r in records],

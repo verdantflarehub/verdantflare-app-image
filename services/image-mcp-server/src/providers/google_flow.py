@@ -151,19 +151,27 @@ class FlowChannel(ImageChannel):
                 tasks.update_status(job.task_id,"running",phase=phase)
                 return
             tasks.update_status(job.task_id,"running",phase="collecting")
-            with self.client.stream("GET",self.endpoint+"/v1/calls/"+cid+"/result",headers=headers) as resp:
-                resp.raise_for_status()
-                mime = resp.headers.get("content-type","").split(";")[0]
-                digest = resp.headers.get("X-Content-SHA256")
-                raw = bytearray()
-                for chunk in resp.iter_bytes():
-                    if len(raw)+len(chunk)>MAX_BYTES:
-                        raise ValueError("invalid_image")
-                    raw.extend(chunk)
-            data = bytes(raw)
+            from ..order_media import cached, preserve
+            saved_images = cached(tasks, job.task_id, cid) if rec.order_id else []
+            if saved_images:
+                data, mime = saved_images[0]
+                digest = hashlib.sha256(data).hexdigest()
+            else:
+                with self.client.stream("GET",self.endpoint+"/v1/calls/"+cid+"/result",headers=headers) as resp:
+                    resp.raise_for_status()
+                    mime = resp.headers.get("content-type","").split(";")[0]
+                    digest = resp.headers.get("X-Content-SHA256")
+                    raw = bytearray()
+                    for chunk in resp.iter_bytes():
+                        if len(raw)+len(chunk)>MAX_BYTES:
+                            raise ValueError("invalid_image")
+                        raw.extend(chunk)
+                data = bytes(raw)
             width,height = image_info(data,mime,digest)
+            if rec.order_id and not saved_images:
+                preserve(tasks, job.task_id, cid, 0, 1, data, mime)
             a,b = map(int,job.params["aspect_ratio"].split(":"))
-            if abs((width / height) - (a / b)) / (a / b) > 0.05:
+            if not rec.order_id and abs((width / height) - (a / b)) / (a / b) > 0.05:
                 raise ValueError("image_aspect_mismatch")
             ref = self.publish(tasks,job,cid,actor,data,mime,digest)
             meta = {"engine":"google-flow","channel_call_id":cid,"content_ref":ref,"task_id":job.task_id,
@@ -189,10 +197,14 @@ class FlowChannel(ImageChannel):
             return self.client.request(method,url+path,headers=headers | {"X-Request-Id":new_uuid7()} |
                 kwargs.pop("headers",{}),follow_redirects=False,**kwargs).raise_for_status()
         source = dict(kind="task_output",service_id="image",project_id=job.project_id,run_id=job.task_id,task_id=str(UUID(cid)))
+        task = tasks.get(job.task_id)
+        source["run_id"] = task.order_id or job.task_id
         write_id, upload_id = tasks.flow_upload(job.task_id,cid,digest)
         if not upload_id:
-            receipt = request("POST","/v2/artifacts/uploads",json=dict(write_id=write_id,source=source,
-                              sha256=digest,size=len(data),mime=mime)).json()
+            from ..order_media import prepare_original
+            path, body = prepare_original(task, 0, dict(write_id=write_id, source=source,
+                                         sha256=digest, size=len(data), mime=mime))
+            receipt = request("POST", path, json=body).json()
             upload_id = str(UUID(receipt["upload_id"]))
             tasks.flow_upload(job.task_id,cid,digest,upload_id)
         path = "/v2/artifacts/uploads/"+upload_id

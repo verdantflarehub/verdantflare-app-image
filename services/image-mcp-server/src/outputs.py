@@ -113,6 +113,11 @@ def collect_ordered_output_specs(
         primary_row = next((r for r in db_rows if _clean_artifact_id(r.get("artifact_id")) == primary_id), None)
         _add(primary_id, hint=primary_row or {}, stable_index=0)
 
+    if getattr(task, "order_id", None) and task.engine == "midjourney" and tasks_store:
+        for receipt in tasks_store.channel_outputs(task.task_id):
+            if receipt["state"] == "committed":
+                _add(receipt["artifact_id"], hint=receipt, stable_index=receipt["candidate_index"])
+
     # 2. Legacy metadata.candidates sorted by candidate_index (primary already deduplicated if present).
     for cand in _extract_candidate_entries(req_meta):
         _add(_clean_artifact_id(cand.get("artifact_id")), hint=cand)

@@ -70,11 +70,13 @@ class FlowTests(unittest.TestCase):
             return httpx.Response(200, json=dict(call_id=self.call, request_id=self.key, accepted=True, state="succeeded"))
         if path.endswith("/result"):
             return httpx.Response(200, content=self.raw, headers={"content-type":"image/png","x-content-sha256":self.digest})
-        if path == "/v2/artifacts/uploads":
+        if path == "/v2/artifacts/generation-originals":
             step = "prepare"
-            body = json.loads(req.content)
+            request = json.loads(req.content)
+            self.assertEqual(request["output_id"], "0")
+            body = request["upload"]
             self.assertEqual(body["source"], dict(kind="task_output", service_id="image", project_id=self.project,
-                                                   run_id=self.key, task_id=str(UUID(self.call))))
+                                                   run_id=self.manager().tasks.get(self.key).order_id, task_id=str(UUID(self.call))))
             upload = self.uploads.setdefault(body["write_id"], str(uuid4()))
             self.source = body["source"]
             value = dict(upload_id=upload)
@@ -117,6 +119,9 @@ class FlowTests(unittest.TestCase):
         manager.tasks.recover_hanging_tasks()
         self.assertFalse(manager.tasks.get_queued_tasks())
         manager._recover_channel_unknown(manager.tasks.get(task.task_id))
+        if step != "submit":
+            self.assertEqual(manager.tasks.get(task.task_id).phase, "collection_failed")
+            manager.recover_original(task.task_id, self.actor, "a"*32)
         result = proof(manager.tasks.get(task.task_id),manager.artifacts)
         self.assertEqual(result["call_id"], self.call)
         self.assertEqual(result["outputs"][0]["sha256"], self.digest)

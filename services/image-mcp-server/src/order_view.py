@@ -1,0 +1,126 @@
+"""Order projections are read-only. Do not call a provider or change a receipt."""
+import hashlib
+from fractions import Fraction
+
+from .artifacts import ArtifactNotFound
+from .outputs import build_task_outputs
+from .tasks import TaskNotFound
+
+
+def classify(task, output):
+    width, height = output.get("width"), output.get("height")
+    expected = task.request_params.get("aspect_ratio")
+    if not expected or expected in {"auto", "adaptive"}:
+        return "passed"
+    if not width or not height:
+        return "pending"
+    try:
+        target = Fraction(expected.replace(":", "/"))
+        if target <= 0:
+            return "pending"
+        return "passed" if abs(width / height / float(target) - 1) <= .05 else "mismatch"
+    except (AttributeError, ValueError, ZeroDivisionError):
+        return "pending"
+
+
+def visible_outputs(task, artifacts, tasks, ratings, *, verify=False, selected=None):
+    items, _, _, _ = build_task_outputs(task, artifacts, tasks, ratings,
+                                         strict=False, include_nsfw=False)
+    if selected is not None:
+        items = [item for item in items if item["index"] == selected]
+    pinned = {entry["artifact_id"]: entry["sha256"] for entry in tasks.list_task_outputs(task.task_id)}
+    if task.engine == "midjourney":
+        pinned.update({row["artifact_id"]: row["sha256"] for row in tasks.channel_outputs(task.task_id)
+                       if row["state"] == "committed"})
+    for item in items:
+        asset = artifacts.get(item["artifact_id"], task.project_id)
+        if (asset.project_id != task.project_id or asset.sha256 != item["sha256"]
+                or pinned.get(asset.artifact_id, asset.sha256) != asset.sha256):
+            raise TaskNotFound("output_identity_mismatch")
+        if verify:
+            path = artifacts.content_path(asset)
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != asset.size_bytes:
+                raise ValueError("output_integrity_failed")
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != asset.sha256:
+                    raise ValueError("output_integrity_failed")
+        item["validation"] = classify(task, item)
+        item["delivery"] = "validated" if item["validation"] == "passed" else "original_only"
+        if asset.metadata.get("content_ref"):
+            item["content_ref"] = asset.metadata["content_ref"]
+    return items
+
+
+def summarize(records, artifacts, tasks, ratings):
+    first = records[0]
+    group = first.request_params.get("order_set")
+    canceled = bool(group and tasks.set_canceled(first.order_id))
+    rows = []
+    for task in records:
+        params = task.request_params
+        turn = (params.get("order_set") or {}).get("index", 1)
+        state = task.phase
+        collected = task.status == "completed"
+        expired = task.engine == "midjourney" and (task.error or "").startswith("artifact_partial:")
+        failed = state == "collection_failed" or expired
+        generated = failed or collected or state == "collecting"
+        generation = ("completed" if generated else "unknown" if state in {"submitting", "submission_unknown"}
+                      else task.status)
+        outputs = []
+        if collected or failed or task.artifact_id:
+            try:
+                outputs = visible_outputs(task, artifacts, tasks, ratings)
+            except (ArtifactNotFound, OSError, ValueError):
+                outputs = []
+        by_index = {o["index"]: o for o in outputs}
+        total = max((params.get("channel_result_meta") or {}).get("expected_output_count") or 1,
+                    max(by_index, default=0) + 1, 4 if task.engine == "midjourney" else 1)
+        for index in range(total):
+            item = by_index.get(index)
+            collection = ("stored" if item else "expired" if expired else "failed" if failed else "missing" if collected
+                          else "pending" if generated else "not_started")
+            rows.append(dict(task_id=task.task_id, turn=turn, index=index, generation=generation,
+                             collection=collection, validation=item["validation"] if item else "pending",
+                             delivery=item["delivery"] if item else "unavailable",
+                             expected_aspect_ratio=params.get("aspect_ratio"),
+                             width=item.get("width") if item else None, height=item.get("height") if item else None,
+                             can_recover=failed and not expired and not item))
+    if group:
+        present = {entry["turn"] for entry in rows}
+        for turn in range(1, group["total"] + 1):
+            if turn not in present:
+                rows.append(dict(turn=turn, index=0, generation="canceled" if canceled else "not_submitted",
+                                 collection="not_started", delivery="unavailable", validation="pending",
+                                 can_recover=False))
+    rows.sort(key=lambda item: (item["turn"], item["index"]))
+    count = sum(item["delivery"] != "unavailable" for item in rows)
+    return dict(order_id=first.order_id, outputs=rows, output_count=len(rows), readable_count=count,
+                missing_count=len(rows)-count, partial=0 < count < len(rows),
+                mismatch_count=sum(item["validation"] == "mismatch" for item in rows),
+                collection_failed=any(item["collection"] in {"failed", "expired"} for item in rows),
+                cancellation_requested=canceled)
+
+
+def result(task, artifacts, tasks, ratings, *, original, index):
+    items = visible_outputs(task, artifacts, tasks, ratings, verify=True, selected=index)
+    if index is not None and not items:
+        raise TaskNotFound("output_not_found")
+    available = [item for item in items if original or item["delivery"] == "validated"]
+    payload = dict(task_id=task.task_id, order_id=task.order_id, status=task.status,
+                   result_kind="original" if original else "validated", outputs=available,
+                   received_count=len(available), available_count=len(available))
+    if not available:
+        payload["error"] = "original_only" if items else (task.error or "result_unavailable")
+        return payload
+    lead = available[0]
+    asset = artifacts.get(lead["artifact_id"], task.project_id)
+    metadata = dict(asset.metadata)
+    metadata.pop("candidates", None)
+    metadata["extra_artifact_ids"] = [item["artifact_id"] for item in available[1:]]
+    payload.update(lead, project_id=task.project_id, metadata=metadata, duration_seconds=task.duration_seconds)
+    for key in ("channel_call_id", "upstream_request_count", "provider_response_id"):
+        if key in metadata:
+            payload[key] = metadata[key]
+    if task.error == "partial_persistence":
+        payload.update(error=dict(code=task.error, message=task.error), error_code=task.error)
+    return payload

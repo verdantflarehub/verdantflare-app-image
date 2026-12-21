@@ -1,4 +1,6 @@
 import concurrent.futures
+import io
+from PIL import Image
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +11,12 @@ from unittest.mock import Mock, patch
 from src.artifacts import ArtifactStore
 from src.queue import TaskJob, TaskQueueManager
 from src.tasks import SCHEMA_SQL, TaskStore
+
+
+def sample_png():
+    png = io.BytesIO()
+    Image.new("RGB", (4, 4)).save(png, "PNG")
+    return png.getvalue()
 
 
 class TaskTimingTests(unittest.TestCase):
@@ -32,7 +40,7 @@ class TaskTimingTests(unittest.TestCase):
             with self.subTest(channel=name):
                 channel = Mock()
                 channel.submit.return_value = {'accepted': True, 'state': 'completed', 'call_id': 'call'}
-                channel.result.return_value = (b'transport-validated-image', 'image/png')
+                channel.result.return_value = (sample_png(), 'image/png')
                 params = {'action': 'generate', 'prompt': 'test', 'resolution': '1k', 'aspect_ratio': '1:1',
                           'channel_runtime': name + '-channel-v1',
                           'channel_authority': {'organization_id': 'org'}}
@@ -64,7 +72,7 @@ class TaskTimingTests(unittest.TestCase):
             self.assertFalse(self.store.claim_task(task.task_id))
         channel = Mock()
         channel.recover.return_value = {'accepted': True, 'state': 'completed', 'call_id': 'original-call'}
-        channel.result.return_value = (b'transport-validated-image', 'image/png')
+        channel.result.return_value = (sample_png(), 'image/png')
         queue = TaskQueueManager(self.store, ArtifactStore(self.root / 'artifacts'), Mock(), Mock(),
             google_channel=channel, google_authorize=Mock(return_value={'organization_id': 'org'}))
         job = TaskJob(task.task_id, task.project_id, task.engine, 'generate', params)

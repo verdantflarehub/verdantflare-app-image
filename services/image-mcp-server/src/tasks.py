@@ -138,6 +138,18 @@ class TaskRecord:
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS image_original_cache (
+    task_id TEXT NOT NULL, idx INTEGER NOT NULL, call_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL, mime TEXT NOT NULL, total INTEGER NOT NULL,
+    PRIMARY KEY(task_id, idx)
+);
+
+CREATE TABLE IF NOT EXISTS image_originals (
+    task_id TEXT NOT NULL, idx INTEGER NOT NULL, sha256 TEXT NOT NULL,
+    write_id TEXT NOT NULL, upload_id TEXT, put_started INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(task_id, idx)
+);
+
 CREATE TABLE IF NOT EXISTS image_order_sets (
     project_id TEXT NOT NULL, request_key TEXT NOT NULL, order_id TEXT UNIQUE NOT NULL,
     digest TEXT NOT NULL, session_id TEXT NOT NULL, total INTEGER NOT NULL,
@@ -354,6 +366,7 @@ class TaskStore:
                         if column not in columns:
                             conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
                     conn.commit()
+                conn.execute("CREATE INDEX IF NOT EXISTS tasks_order ON tasks(project_id, order_id)")
                 with _INIT_LOCKS_GUARD:
                     _READY_DB_PATHS.add(key)
                     _DDL_INIT_COUNT += 1
@@ -578,6 +591,29 @@ class TaskStore:
             conn.execute("INSERT INTO image_order_sets(project_id,request_key,order_id,digest,session_id,total) "
                          "VALUES(?,?,?,?,?,?)", (project_id, key, order, digest, session, total))
             return dict(order_id=order, session_id=session, total=total, cancel_requested=0)
+
+    def order_members(self, record):
+        with self._get_conn() as conn:
+            rows = conn.execute("SELECT * FROM tasks WHERE project_id=? AND order_id=?",
+                                (record.project_id, record.order_id)).fetchall()
+            return [TaskRecord.from_row(row) for row in rows]
+
+    def cancel_order(self, record):
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            key = (record.project_id, record.order_id)
+            conn.execute("UPDATE image_order_sets SET cancel_requested=1 WHERE project_id=? AND order_id=?", key)
+            canceled = conn.execute("UPDATE tasks SET status='canceled', phase='canceled', updated_at=? "
+                                    "WHERE project_id=? AND order_id=? AND status='queued' AND phase IS NULL "
+                                    "RETURNING task_id", (datetime.now(timezone.utc).isoformat(), *key)).fetchall()
+        for row in canceled:
+            self.notify_task_updated(row["task_id"])
+        return self.get(record.task_id)
+
+    def set_canceled(self, order_id):
+        with self._get_conn() as conn:
+            return bool(conn.execute("SELECT 1 FROM image_order_sets WHERE order_id=? AND cancel_requested=1",
+                                     (order_id,)).fetchone())
 
     def start_collection_recovery(self, task_id, operation_id):
         with self._get_conn() as conn:
@@ -1565,6 +1601,9 @@ class TaskStore:
         self.ensure_ready()
         now = datetime.now(timezone.utc).isoformat()
         with self._get_conn() as conn:
+            conn.execute("UPDATE tasks SET status='failed', phase='collection_failed', "
+                         "error='result_collection_failed', updated_at=? "
+                         "WHERE order_id IS NOT NULL AND status='running' AND phase='collecting'", (now,))
             conn.execute(
                 """
                 UPDATE tasks
@@ -1576,6 +1615,8 @@ class TaskStore:
                 """,
                 (now,),
             )
+            conn.execute("UPDATE tasks SET phase='submission_unknown', error='submission_unknown', "
+                         "updated_at=? WHERE status='running' AND order_id IS NOT NULL AND phase='submitting'", (now,))
             cur = conn.execute(
                 """
                 UPDATE tasks

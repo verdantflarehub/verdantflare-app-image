@@ -97,10 +97,12 @@ class MidjourneyTests(unittest.TestCase):
                 before = self.posts
                 with self.assertRaises(httpx.ReadError):
                     manager._execute_channel(job)
-                self.assertEqual(manager.tasks.get(job.task_id).status, "running")
+                self.assertEqual(manager.tasks.get(job.task_id).phase, "collection_failed")
                 manager = self.manager()
                 manager.tasks.recover_hanging_tasks()
                 manager._recover_channel_unknown(manager.tasks.get(job.task_id))
+                self.assertEqual(len(self.commits), count)
+                manager.recover_original(job.task_id, self.actor, "a"*32)
                 task = manager.tasks.get(job.task_id)
                 rows = manager.tasks.channel_outputs(job.task_id)
                 self.assertEqual(task.status, "completed")
@@ -217,13 +219,13 @@ class MidjourneyTests(unittest.TestCase):
         expire = False
         writes, puts = [], []
         version = dict(artifact_id=str(uuid4()), store_id=str(uuid4()), version_id=str(uuid4()),
-            source=dict(kind="task_output", service_id="image", project_id=job.project_id, run_id=job.task_id, task_id=receipt["write_id"]),
+            source=dict(kind="task_output", service_id="image", project_id=job.project_id, run_id=manager.tasks.get(job.task_id).order_id, task_id=receipt["write_id"]),
             sha256=receipt["sha256"], size=len(self.raw[0]), mime=receipt["mime"],
             organization_id=self.actor["organization_id"], created_by=self.actor["user_id"])
         def handle(req):
             nonlocal committed, expire
-            if req.method == "POST" and req.url.path.endswith("/uploads"):
-                writes.append(json.loads(req.content)["write_id"])
+            if req.method == "POST" and req.url.path.endswith("/generation-originals"):
+                writes.append(json.loads(req.content)["upload"]["write_id"])
                 return httpx.Response(200, json=dict(upload_id=upload))
             if req.method == "GET":
                 if expire:
