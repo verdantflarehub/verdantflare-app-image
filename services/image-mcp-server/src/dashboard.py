@@ -1885,15 +1885,18 @@ async def api_cleanup_tasks(request: Request) -> Response:
     tasks_store: TaskStore = request.app.state.tasks
     cleaned_unknown_ids: list[str] = []
     cleaned_failed_ids: list[str] = []
+    retained_order_ids: list[str] = []
     if clean_failed:
         failed_records, _ = tasks_store.list_tasks(status="failed", engine=engine, limit=10000, include_nsfw=True)
         for rec in failed_records:
             if selection and rec.task_id not in selection["task_ids"]:
                 continue
-            if rec.order_id:
-                continue
-            tasks_store.delete_task(rec.task_id)
-            cleaned_failed_ids.append(rec.task_id)
+            try:
+                tasks_store.delete_task(rec.task_id)
+                cleaned_failed_ids.append(rec.task_id)
+            except TaskConflict as exc:
+                if str(exc) == "generation_order_retained":
+                    retained_order_ids.append(rec.task_id)
     return JSONResponse({
         "ok": True,
         "recovered_count": 0,
@@ -1902,6 +1905,8 @@ async def api_cleanup_tasks(request: Request) -> Response:
         "recovered_task_ids": [],
         "cleaned_unknown_task_ids": cleaned_unknown_ids,
         "cleaned_failed_task_ids": cleaned_failed_ids,
+        "retained_order_count": len(retained_order_ids),
+        "retained_order_task_ids": retained_order_ids,
     })
 
 

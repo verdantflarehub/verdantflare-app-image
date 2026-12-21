@@ -317,3 +317,32 @@ class ImageOrderTest(unittest.TestCase):
             self.assertEqual(uploaded, [raw])
             self.channel.result.assert_called_once()
             self.channel.submit.assert_called_once()
+
+    def test_cleanup_failed_deletes_pure_order_failures_and_retains_recoverable_orders(self):
+        from src.tasks import TaskNotFound
+
+        pure_params = self.queue.prepare("codex", "project-test", dict(prompt="Pure fail", action="generate", budget_limit="1"))
+        pure_fail = self.store.create("project-test", "pure-fail-key", "codex", pure_params)
+        self.store.update_status(pure_fail.task_id, "failed", error="upstream_failed", phase="failed")
+
+        collect_params = self.queue.prepare("codex", "project-test", dict(prompt="Collect fail", action="generate", budget_limit="1"))
+        collect_fail = self.store.create("project-test", "collect-fail-key", "codex", collect_params)
+        self.store.update_status(collect_fail.task_id, "failed", error="download_timeout", phase="collection_failed")
+
+        artifact_params = self.queue.prepare("codex", "project-test", dict(prompt="Has artifact", action="generate", budget_limit="1"))
+        artifact_fail = self.store.create("project-test", "artifact-fail-key", "codex", artifact_params)
+        self.store.update_status(
+            artifact_fail.task_id, "failed", artifact_id="art_retained_1", error="partial_persistence", phase="failed"
+        )
+
+        res = self.queue.cleanup_tasks(clean_unknown=False, clean_failed=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cleaned_failed_task_ids"], [pure_fail.task_id])
+        self.assertEqual(res["cleaned_failed_count"], 1)
+        self.assertEqual(set(res["retained_order_task_ids"]), {collect_fail.task_id, artifact_fail.task_id})
+        self.assertEqual(res["retained_order_count"], 2)
+
+        with self.assertRaises(TaskNotFound):
+            self.store.get(pure_fail.task_id)
+        self.assertEqual(self.store.get(collect_fail.task_id).status, "failed")
+        self.assertEqual(self.store.get(artifact_fail.task_id).status, "failed")

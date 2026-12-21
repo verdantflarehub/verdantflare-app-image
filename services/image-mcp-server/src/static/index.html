@@ -3348,8 +3348,12 @@
           parts.push(`${Number(result.cleaned_failed_count || 0)} 项已失败任务`);
         }
         const retained = chkUnknown ? Number(result.retained_unknown_count || 0) : 0;
-        if (retained > 0) {
-          showTaskActionStatus(`已清理：${parts.join(' + ')}；另有 ${retained} 项渠道未确认终止，已保留，请稍后重试或联系管理员核对渠道。`, true);
+        const retainedOrders = chkFailed ? Number(result.retained_order_count || 0) : 0;
+        if (retained > 0 || retainedOrders > 0) {
+          const notes = [];
+          if (retained > 0) notes.push(`另有 ${retained} 项渠道未确认终止，已保留`);
+          if (retainedOrders > 0) notes.push(`保留 ${retainedOrders} 项含原件或可恢复的失败订单`);
+          showTaskActionStatus(`已清理：${parts.join(' + ')}；${notes.join('，')}。`, true);
         } else {
           showTaskActionStatus(`已统一清理：${parts.join(' + ')}`);
         }

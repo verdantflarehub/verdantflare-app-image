@@ -1752,12 +1752,14 @@ class TaskQueueManager:
         cleaned_unknown_ids: list[str] = []
         cleaned_failed_ids: list[str] = []
         retained_unknown_ids: list[str] = []
+        retained_order_ids: list[str] = []
 
-        def records_for(status):
+        def records_for(status, *, include_orders: bool = False):
             records, _ = self.tasks.list_tasks(status=status, engine=engine,
                                               limit=-1 if task_ids is not None else 10000, include_nsfw=True)
-            # Never send an order to destructive legacy cleanup endpoints.
-            records = [rec for rec in records if not rec.order_id]
+            if not include_orders:
+                # Never send an active/unknown order to destructive legacy cleanup endpoints.
+                records = [rec for rec in records if not rec.order_id]
             if task_ids is None:
                 return records
             return [rec for rec in records if rec.task_id in task_ids]
@@ -1931,11 +1933,15 @@ class TaskQueueManager:
                     pass
 
         if clean_failed:
-            failed_records = records_for("failed")
+            from .tasks import TaskConflict
+            failed_records = records_for("failed", include_orders=True)
             for rec in failed_records:
                 try:
                     self.tasks.delete_task(rec.task_id)
                     cleaned_failed_ids.append(rec.task_id)
+                except TaskConflict as exc:
+                    if str(exc) == "generation_order_retained":
+                        retained_order_ids.append(rec.task_id)
                 except Exception:
                     pass
 
@@ -1949,6 +1955,8 @@ class TaskQueueManager:
             "cleaned_failed_task_ids": cleaned_failed_ids,
             "retained_unknown_count": len(retained_unknown_ids),
             "retained_unknown_task_ids": retained_unknown_ids,
+            "retained_order_count": len(retained_order_ids),
+            "retained_order_task_ids": retained_order_ids,
         }
 
     CLEANUP_ABSENT_GRACE_SECONDS = 900

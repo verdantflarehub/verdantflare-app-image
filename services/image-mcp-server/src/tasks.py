@@ -295,6 +295,46 @@ def reset_ready_cache(db_path: Path | None = None) -> None:
             _READY_DB_PATHS.discard(str(db_path.resolve()))
 
 
+_RETAINED_FAILED_ORDER_PHASES = frozenset({
+    "collection_failed",
+    "collecting",
+    "submitting",
+    "submission_unknown",
+})
+
+
+def is_generation_order_retained(
+    *,
+    order_id: str | None,
+    status: str | None,
+    phase: str | None = None,
+    error: str | None = None,
+    artifact_id: str | None = None,
+    request_params: dict[str, Any] | None = None,
+    has_outputs: bool = False,
+    has_receipts: bool = False,
+) -> bool:
+    """Return True when an image task's generation order must be retained against deletion.
+
+    Pure generation failures (status == 'failed' with no stored output/receipt and
+    not in a recoverable/collection-failed/submission-unknown phase) may be deleted cleanly.
+    """
+    if not order_id:
+        return False
+    if status != "failed":
+        return True
+    if artifact_id or has_outputs or has_receipts:
+        return True
+    if phase in _RETAINED_FAILED_ORDER_PHASES:
+        return True
+    err = str(error or "")
+    if err.startswith("artifact_partial:") or err == "partial_persistence":
+        return True
+    if isinstance(request_params, dict) and request_params.get("order_set"):
+        return True
+    return False
+
+
 class TaskStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -1680,11 +1720,33 @@ class TaskStore:
         self.ensure_ready()
         with self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute("SELECT status, artifact_id, request_params, order_id FROM tasks WHERE task_id = ?", (task_id,))
+            cur = conn.execute(
+                "SELECT status, phase, error, artifact_id, request_params, order_id FROM tasks WHERE task_id = ?",
+                (task_id,),
+            )
             row = cur.fetchone()
             if not row:
                 raise TaskNotFound(f"任务未找到: {task_id}")
-            if row["order_id"]:
+            try:
+                req_params = json.loads(row["request_params"] or "{}")
+            except Exception:
+                req_params = {}
+            task_output_rows = conn.execute(
+                "SELECT artifact_id FROM task_outputs WHERE task_id = ?", (task_id,)
+            ).fetchall()
+            receipt_rows = conn.execute(
+                "SELECT artifact_id FROM channel_output_receipts WHERE task_id = ?", (task_id,)
+            ).fetchall()
+            if is_generation_order_retained(
+                order_id=row["order_id"],
+                status=row["status"],
+                phase=row["phase"],
+                error=row["error"],
+                artifact_id=row["artifact_id"],
+                request_params=req_params if isinstance(req_params, dict) else {},
+                has_outputs=bool(task_output_rows),
+                has_receipts=bool(receipt_rows),
+            ):
                 raise TaskConflict("generation_order_retained")
             if (row["status"] == "running" and not confirmed_terminal) or conn.execute(
                 "SELECT 1 FROM image_execution_activity WHERE task_id = ?", (task_id,)
@@ -1693,16 +1755,12 @@ class TaskStore:
             version_ids: set[str] = {task_id}
             if row["artifact_id"]:
                 version_ids.add(row["artifact_id"])
-            for r in conn.execute("SELECT artifact_id FROM task_outputs WHERE task_id = ?", (task_id,)).fetchall():
+            for r in task_output_rows:
                 if r["artifact_id"]:
                     version_ids.add(r["artifact_id"])
-            for r in conn.execute("SELECT artifact_id FROM channel_output_receipts WHERE task_id = ?", (task_id,)).fetchall():
+            for r in receipt_rows:
                 if r["artifact_id"]:
                     version_ids.add(r["artifact_id"])
-            try:
-                req_params = json.loads(row["request_params"] or "{}")
-            except Exception:
-                req_params = {}
             req_meta = req_params.get("metadata") if isinstance(req_params.get("metadata"), dict) else {}
             for eid in req_meta.get("extra_artifact_ids") or []:
                 if isinstance(eid, str) and eid.strip():
