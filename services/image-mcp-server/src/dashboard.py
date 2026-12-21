@@ -979,7 +979,7 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
                     groups.setdefault(rec.order_id, []).append(rec)
             orders = []
             for members in groups.values():
-                first = members[0]
+                first = members[-1]
                 if q and not any(q.casefold() in (r.task_id + " " + str(r.request_params.get("prompt") or "")).casefold()
                                  for r in members):
                     continue
@@ -988,8 +988,9 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
                 if status and not order.get({"partial":"partial", "mismatch":"mismatch_count",
                                              "failed":"collection_failed"}.get(status, "")):
                     continue
-                order.update(engine=first.engine, created_at=first.to_dict().get("created_at"),
-                             title=str(first.request_params.get("prompt") or first.model or "图片订单")[:120])
+                order.update(engine=first.engine, created_at=first.created_at,
+                             title=str(first.to_dict().get("title") or first.request_params.get("prompt")
+                                       or first.model or "图片订单")[:120])
                 orders.append(order)
             return {"orders": orders[offset:offset+limit], "total": len(orders)}
 
@@ -1902,6 +1903,34 @@ async def api_cleanup_tasks(request: Request) -> Response:
         "cleaned_unknown_task_ids": cleaned_unknown_ids,
         "cleaned_failed_task_ids": cleaned_failed_ids,
     })
+
+
+async def api_order_delivery(request: Request) -> Response:
+    from .order_delivery import deliver
+    if not check_auth(request):
+        return _unauthorized_json()
+    kind = request.url.path.rsplit("/", 1)[1]
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("invalid_action")
+        task = await asyncio.to_thread(request.app.state.tasks.get, request.path_params["task_id"])
+        if _saved_task_org(task) and not _is_project_auth_active():
+            return JSONResponse({"code":"AUTHORITY_UNAVAILABLE"}, status_code=503)
+        denied = await asyncio.to_thread(_authorize_dashboard_project, request, task.project_id,
+                                         saved_org=_saved_task_org(task), require_write=kind != "read")
+        if denied is not None:
+            return denied
+        ratings = _get_ratings_store(request)
+        if ratings.is_nsfw(task.task_id, allow_task_fallback=False):
+            raise TaskNotFound("not_found")
+        value = await asyncio.to_thread(deliver, request.app.state.tasks, request.app.state.artifacts,
+                                        ratings, task, kind, body)
+        return JSONResponse(value, headers={"Cache-Control":"private, no-store"})
+    except (PermissionError, TaskNotFound, ArtifactNotFound):
+        return JSONResponse({"code":"NOT_FOUND"}, status_code=404)
+    except (TaskConflict, ArtifactError, ValueError, OSError):
+        return JSONResponse({"code":"ORDER_ACTION_FAILED"}, status_code=409)
 
 
 async def api_recover_order(request: Request) -> Response:

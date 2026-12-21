@@ -52,6 +52,7 @@ def visible_outputs(task, artifacts, tasks, ratings, *, verify=False, selected=N
 
 
 def summarize(records, artifacts, tasks, ratings):
+    from .order_delivery import details
     first = records[0]
     group = first.request_params.get("order_set")
     canceled = bool(group and tasks.set_canceled(first.order_id))
@@ -85,6 +86,8 @@ def summarize(records, artifacts, tasks, ratings):
                              expected_aspect_ratio=params.get("aspect_ratio"),
                              width=item.get("width") if item else None, height=item.get("height") if item else None,
                              can_recover=failed and not expired and not item))
+            if item:
+                rows[-1].update(details(tasks, task, item))
     if group:
         present = {entry["turn"] for entry in rows}
         for turn in range(1, group["total"] + 1):

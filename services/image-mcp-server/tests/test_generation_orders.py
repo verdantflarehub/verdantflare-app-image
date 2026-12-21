@@ -249,7 +249,27 @@ class ImageOrderTest(unittest.TestCase):
             self.assertEqual(original["validation"], "mismatch")
             asset = self.queue.artifacts.get(original["artifact_id"], task.project_id)
             self.assertEqual(self.queue.artifacts.content_path(asset).read_bytes(), raw)
+            from src.order_delivery import deliver, details
+            import base64
+            saved = self.store.get(task.task_id)
+            def run(kind, **kwargs):
+                return deliver(self.store, self.queue.artifacts, ratings.return_value, saved, kind,
+                               dict(source_sha256=asset.sha256, output_index=0, **kwargs))
+            check = run("revalidate", operation_id="c"*32)
+            self.assertEqual(check["validation"], "mismatch")
+            self.assertEqual(run("revalidate", operation_id="c"*32), check)
+            derived = run("correct", method="pad", operation_id="b"*32)
+            self.assertEqual(derived["validation"], "passed")
+            self.assertEqual(run("correct", method="pad", operation_id="b"*32), derived)
+            self.assertEqual(len(details(self.store, saved, original)["checks"]), 2)
+            self.assertEqual(base64.b64decode(run("read", version="original", index=0)["data_b64"]), raw)
+            image = Image.open(io.BytesIO(base64.b64decode(run("read", version="corrected", index=0)["data_b64"])))
+            self.assertEqual(image.size, (21, 12))
+            with self.assertRaises(TaskConflict):
+                run("correct", method="stretch", operation_id="a"*32)
             self.queue.artifacts.content_path(asset).write_bytes(b"x"*len(raw))
+            with self.assertRaises(ValueError):
+                run("read", version="original", index=0)
             with self.assertRaisesRegex(ValueError, "output_integrity_failed"):
                 server.image_result(task.task_id, original=True)
             self.channel.result.assert_called_once()

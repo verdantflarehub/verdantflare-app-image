@@ -39,6 +39,7 @@ from .dashboard import (
     api_cleanup_tasks,
     api_create_task,
     api_delete_task,
+    api_order_delivery,
     api_recover_order,
     api_get_task,
     api_list_tasks,
@@ -2629,6 +2630,8 @@ app = Starlette(
         Route("/image/api/tasks/cleanup", api_cleanup_tasks, methods=["POST"]),
         Route("/api/tasks/{task_id}/title", api_update_task_title, methods=["POST"]),
         Route("/image/api/tasks/{task_id}/title", api_update_task_title, methods=["POST"]),
+        *[Route(prefix + "/tasks/{task_id}/order/" + kind, api_order_delivery, methods=["POST"])
+          for prefix in ("/api", "/image/api") for kind in ("read", "revalidate", "correct")],
         Route("/api/tasks/{task_id}/order/recover", api_recover_order, methods=["POST"]),
         Route("/image/api/tasks/{task_id}/order/recover", api_recover_order, methods=["POST"]),
         Route("/api/tasks/{task_id}/delete", api_delete_task, methods=["POST"]),

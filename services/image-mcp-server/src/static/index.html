@@ -1751,6 +1751,9 @@
     #ordersDialog details {border-block-start:1px solid #8896a54d;padding:18px 0;line-height:1.7}
     #ordersDialog p {font-size:13px;opacity:.8}
     .order-heading,.order-line {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin:10px 0}
+    .order-line>span {flex:1 0 100%}
+    .order-line fieldset {border:1px solid #8796a54d;border-radius:10px;max-width:100%;min-width:0}
+    .order-line fieldset>* {margin:4px;max-width:100%}
     .order-line {padding:12px;background:#8796a514;border-radius:10px;font-size:13px}
   </style>
 </head>
@@ -2319,6 +2322,91 @@
         button.disabled=false; button.textContent='按原单恢复';
       }
     }
+    async function imageVersionAction(order, row, kind, version, button, method) {
+      if (orderBusy.has(row.task_id)) return;
+      const rev = orderRev, notice = orderEl('orderNotice');
+      const payload = {output_index:row.index, source_sha256:row.sha256};
+      const send = body => requestApi('/api/tasks/'+encodeURIComponent(row.task_id)+'/order/'+kind,
+        {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({...payload,...body})});
+      orderBusy.add(row.task_id);
+      button.disabled=true;
+      try {
+        if (kind==='read') {
+          const sha = version==='original' ? row.sha256 : row.correction.sha256;
+          const parts=[];
+          let total=1, mime;
+          for (let index=0; index<total; index++) {
+            notice.textContent='正在读取并校验第 '+(index+1)+' 块…';
+            const chunk=await send({index,version});
+            if (rev!==orderRev) return;
+            if (chunk.sha256!==sha || chunk.chunk_index!==index || !Number.isSafeInteger(chunk.total_chunks) ||
+                chunk.total_chunks<1 || (index && chunk.total_chunks!==total)) throw Error();
+            total=chunk.total_chunks;
+            mime=chunk.media_type;
+            parts.push(decodeBase64ToBytes(chunk.data_b64));
+          }
+          const ext=({'image/png':'png','image/webp':'webp','image/jpeg':'jpg','image/gif':'gif','image/avif':'avif'})[mime];
+          if (!ext) throw Error();
+          const blob=new Blob(parts,{type:mime});
+          const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()));
+          if (Array.from(hash,x=>x.toString(16).padStart(2,'0')).join('')!==sha) throw Error();
+          if (rev!==orderRev) return;
+          const url=URL.createObjectURL(blob), a=document.createElement('a');
+          a.href=url;
+          a.download=(version==='original'?'原图':'校正版')+'-'+row.turn+'-'+(row.index+1)+'.'+ext;
+          a.click();
+          setTimeout(()=>URL.revokeObjectURL(url),30000);
+          notice.textContent='摘要校验通过，已发起下载。';
+        } else {
+          notice.textContent=kind==='correct'?'正在另存校正版…':'正在复验已保存原图…';
+          await send({operation_id:crypto.randomUUID().replaceAll('-',''),method});
+          if (rev!==orderRev) return;
+          await readOrders(order.order_id);
+          if (orderRev===rev+1) notice.textContent=kind==='correct'?'校正版已独立保存，原图保持不变。':'复验已记录。';
+        }
+      } catch {
+        if (rev===orderRev) notice.textContent='操作未完成，请核对权限与文件完整性，刷新订单后重试。';
+      } finally {
+        orderBusy.delete(row.task_id);
+        button.disabled=false;
+      }
+    }
+    function imageVersionButtons(line, order, row) {
+      orderButton(line,'下载原图',b=>imageVersionAction(order,row,'read','original',b));
+      orderButton(line,'复验原图',b=>imageVersionAction(order,row,'revalidate','original',b));
+      if (row.checks?.length) {
+        const log=document.createElement('details');
+        log.innerHTML='<summary>验收历史</summary>';
+        for (const event of row.checks) {
+          const p=document.createElement('p');
+          p.textContent=[new Date(event.at).toLocaleString(),event.kind==='correct'?'校正版':'原图复验',event.rule,
+            event.width+' × '+event.height,orderState(event.validation)].join(' · ');
+          log.append(p);
+        }
+        line.append(log);
+      }
+      if (row.correction) {
+        line.append('校正版 · '+(row.correction.method==='pad'?'补边':'横向拉伸')+' · '+row.correction.width+' × '+row.correction.height+' · 已验收');
+        orderButton(line,'下载校正版',b=>imageVersionAction(order,row,'read','corrected',b));
+      } else if (row.target_width) {
+        const panel=document.createElement('fieldset');
+        panel.hidden=true;
+        const legend=document.createElement('legend');
+        legend.textContent='另存为 '+row.target_width+' × '+row.height+' · 本地处理 0 积分';
+        panel.append(legend);
+        orderButton(line,'制作校正版',()=>{panel.hidden=false;});
+        const choice=document.createElement('select');
+        choice.setAttribute('aria-label','校正方式');
+        choice.className='select-dropdown';
+        choice.innerHTML='<option value="">请选择处理方式</option><option value="pad">两侧补黑边，保留完整画面</option><option value="stretch">横向拉伸，画面比例会改变</option>';
+        panel.append(choice);
+        const confirm=orderButton(panel,'确认制作',b=>imageVersionAction(order,row,'correct','original',b,choice.value));
+        confirm.disabled=true;
+        choice.onchange=()=>{confirm.disabled=!choice.value;};
+        orderButton(panel,'取消',()=>{panel.hidden=true;choice.value='';confirm.disabled=true;});
+        line.append(panel);
+      }
+    }
     async function readOrders(keepOpen = '') {
       const rev = ++orderRev;
       const notice = orderEl('orderNotice');
@@ -2339,13 +2427,15 @@
           const card = document.createElement('details');
           card.open = order.order_id === keepOpen;
           card.innerHTML = `<summary>${escapeHtml(order.title)} · ${escapeHtml(order.engine)} · 可取 ${Number(order.readable_count)}/${Number(order.output_count)} · 待恢复 ${Number(order.recoverable)} · 偏差 ${Number(order.mismatch_count)}</summary>
-            <p>${escapeHtml(order.created_at)} · 报价、上限、实扣与退款未确认</p>`;
+            <p>${order.created_at ? escapeHtml(new Date(order.created_at).toLocaleString())+" · " : ""}报价、上限、实扣与退款未确认</p>`;
           for (const row of order.outputs) {
             const line = document.createElement('div');
             line.className = 'order-line';
             const label = document.createElement('span');
-            label.textContent = `第 ${row.turn} 张 · 输出 ${row.index+1} · ${orderState(row.generation)} · 取件${orderState(row.collection)} · ${orderState(row.validation)} · 目标 ${row.expected_aspect_ratio || '未记录'} · 实测 ${row.width || '—'} × ${row.height || '—'}`;
+            label.textContent = `第 ${row.turn} 张 · 输出 ${row.index+1} · ${orderState(row.generation)} · 取件${orderState(row.collection)} · ${row.validation==='pending'?'待验收':orderState(row.validation)} · 目标 ${row.expected_aspect_ratio || '未记录'} · 实测 ${row.width || '—'} × ${row.height || '—'}`;
+            if (row.sha256) label.textContent+=' · '+(row.delivery==='validated'?'合格可取':'仅原图可取')+' · 下载时校验完整性';
             line.append(label);
+            if (row.sha256 && row.delivery!=='unavailable') imageVersionButtons(line,order,row);
             if (row.can_recover) {
               const button=orderButton(line,'按原单恢复', b=>recoverImage(order,row,b));
               button.disabled=orderBusy.has(row.task_id);

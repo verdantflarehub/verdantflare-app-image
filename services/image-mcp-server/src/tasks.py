@@ -156,6 +156,12 @@ CREATE TABLE IF NOT EXISTS image_order_sets (
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (project_id, request_key)
 );
+CREATE TABLE IF NOT EXISTS image_order_checks (
+    task_id TEXT NOT NULL, output_index INTEGER NOT NULL, digest TEXT NOT NULL,
+    operation_id TEXT NOT NULL, event TEXT NOT NULL,
+    PRIMARY KEY (task_id, operation_id)
+);
+
 CREATE TABLE IF NOT EXISTS image_order_actions (
     task_id TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL,
     PRIMARY KEY (task_id, operation_id)
