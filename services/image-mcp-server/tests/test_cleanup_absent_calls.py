@@ -83,7 +83,7 @@ class TestCleanupAbsentCalls(unittest.TestCase):
         store.update_status(rec.task_id, "running", phase="submission_unknown", error="submission_unknown")
         created = (datetime.now(timezone.utc) - age).isoformat()
         with sqlite3.connect(store.db_path) as conn:
-            conn.execute("UPDATE tasks SET created_at=? WHERE task_id=?", (created, rec.task_id))
+            conn.execute("UPDATE tasks SET created_at=?, order_id=NULL, order_digest=NULL WHERE task_id=?", (created, rec.task_id))
         return rec.task_id
 
     def test_absent_old_calls_are_cleaned_and_others_retained(self):

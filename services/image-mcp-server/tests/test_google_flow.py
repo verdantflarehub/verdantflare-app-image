@@ -49,6 +49,10 @@ class FlowTests(unittest.TestCase):
 
     def handle(self, req):
         path = req.url.path
+        if path == "/v1/capabilities":
+            self.assertEqual(req.method, "GET")
+            return httpx.Response(200, json={"schema_version": 1, "channel_id": "google-flow",
+                "capabilities": [{"capability_id": "image", "execution_state": "enabled"}]})
         self.assertEqual(req.headers["x-organization-id"], self.actor["organization_id"])
         self.assertEqual(req.headers["x-user-id"], self.actor["user_id"])
         if path == "/v1/models":
@@ -190,6 +194,9 @@ class FlowTests(unittest.TestCase):
 
         def _handler(req):
             path = req.url.path
+            if path == "/v1/capabilities":
+                return httpx.Response(200, json={"schema_version": 1, "channel_id": "google-flow",
+                    "capabilities": [{"capability_id": "image", "execution_state": "enabled"}]})
             if path == "/v1/models":
                 return httpx.Response(200, json={"models": {"image": ["nano2"]}})
             if path.startswith("/v1/calls/by-idempotency/"):
@@ -233,6 +240,12 @@ class FlowTests(unittest.TestCase):
             )
         state_by_key[t_stale_running.task_id] = {"accepted": None, "state": "submission_unknown"}
 
+        protected = manager.cleanup_tasks(clean_unknown=True, clean_failed=False)
+        self.assertEqual(protected["cleaned_unknown_count"], 0)
+        self.assertEqual(cleaned_requests, [])
+        # Rows predating the order migration still use the legacy cleanup path.
+        with manager.tasks._get_conn() as conn:
+            conn.execute("UPDATE tasks SET order_id=NULL, order_digest=NULL")
         res = manager.cleanup_tasks(clean_unknown=True, clean_failed=False)
         self.assertEqual(res["cleaned_unknown_count"], 2)
         self.assertEqual(set(res["cleaned_unknown_task_ids"]), {t_unknown.task_id, t_stale_running.task_id})

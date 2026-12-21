@@ -1858,6 +1858,8 @@ async def api_cleanup_tasks(request: Request) -> Response:
         for rec in failed_records:
             if selection and rec.task_id not in selection["task_ids"]:
                 continue
+            if rec.order_id:
+                continue
             tasks_store.delete_task(rec.task_id)
             cleaned_failed_ids.append(rec.task_id)
     return JSONResponse({
@@ -1889,6 +1891,8 @@ async def api_delete_task(request: Request) -> Response:
         )
         if denied is not None:
             return denied
+        if rec.order_id:
+            return JSONResponse({"code": "GENERATION_ORDER_RETAINED"}, status_code=409)
         queue_mgr = getattr(request.app.state, "queue_manager", None)
         confirmed_terminal = False
         if rec.engine == "google-flow" and rec.status == "running":

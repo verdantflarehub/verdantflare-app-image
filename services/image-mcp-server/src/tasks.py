@@ -87,6 +87,7 @@ class TaskRecord:
     error: str | None = None
     phase: str | None = None
     execution_started_at: str | None = field(default=None, repr=False, compare=False)
+    order_id: str | None = None
     sort_rowid: int | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -131,6 +132,7 @@ class TaskRecord:
             error=row["error"],
             phase=row["phase"] if "phase" in row_keys else None,
             execution_started_at=row["execution_started_at"] if "execution_started_at" in row_keys else None,
+            order_id=row["order_id"] if "order_id" in row_keys else None,
             sort_rowid=int(raw_rowid) if raw_rowid is not None else None,
         )
 
@@ -331,12 +333,13 @@ class TaskStore:
                     write_id TEXT, upload_id TEXT)""")
                 conn.executescript(CONTENT_RATING_SCHEMA_SQL)
                 columns = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
-                if not {"phase", "execution_started_at"}.issubset(columns):
+                required = ("phase", "execution_started_at", "order_id", "order_digest")
+                if not set(required).issubset(columns):
                     conn.execute("BEGIN IMMEDIATE")
                     # Recheck after acquiring the lock: another initializer may
                     # have migrated already. Ordinary reads need no write lock.
                     columns = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
-                    for column in ("phase", "execution_started_at"):
+                    for column in required:
                         if column not in columns:
                             conn.execute(f"ALTER TABLE tasks ADD COLUMN {column} TEXT")
                     conn.commit()
@@ -576,14 +579,20 @@ class TaskStore:
 
             task_id = f"imgtask-{uuid.uuid4().hex[:16]}"
             params_json = json.dumps(request_params, ensure_ascii=False)
+            order_id = order_digest = None
+            if request_params.get("channel_runtime"):
+                if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+                    raise ValueError("idempotency_key_required")
+                order_id = "image_order_" + uuid.uuid4().hex
+                order_digest = self._intent_digest(request_params)
             try:
                 conn.execute(
                     """
                     INSERT INTO tasks (
                         task_id, project_id, idempotency_key, engine, model,
                         prompt_preview, status, created_at, updated_at,
-                        duration_seconds, request_params, artifact_id, error
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0.0, ?, NULL, NULL)
+                        duration_seconds, request_params, artifact_id, error, order_id, order_digest
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, 0.0, ?, NULL, NULL, ?, ?)
                     """,
                     (
                         task_id,
@@ -594,7 +603,7 @@ class TaskStore:
                         prompt_preview,
                         now,
                         now,
-                        params_json,
+                        params_json, order_id, order_digest,
                     ),
                 )
                 conn.commit()
@@ -613,8 +622,16 @@ class TaskStore:
         return self.get(task_id)
 
     @staticmethod
+    def _intent_digest(params):
+        raw = json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    @staticmethod
     def _check_request_conflict(row, engine, params, model):
-        if (engine != row["engine"] or json.loads(row["request_params"]) != params
+        # Runtime metadata and user-edited titles must not change the original intent.
+        same = (row["order_digest"] == TaskStore._intent_digest(params) if row["order_digest"]
+                else json.loads(row["request_params"]) == params)
+        if (engine != row["engine"] or not same
                 or row["model"] != (model or params.get("model"))):
             raise TaskConflict("idempotency_conflict")
 
@@ -646,6 +663,13 @@ class TaskStore:
             )
         self.notify_task_updated(task_id)
         return self.get(task_id)
+
+    def channel_intent(self, task_id):
+        """Fence concurrent workers before the first outbound generation POST."""
+        with self._get_conn() as conn:
+            return conn.execute("UPDATE tasks SET phase='submitting' WHERE task_id=? "
+                                "AND status='running' AND phase IS NULL",
+                                (task_id,)).rowcount == 1
 
     def flow_intent(self, task_id):
         with self._get_conn() as conn:
@@ -858,6 +882,9 @@ class TaskStore:
             except Exception:
                 params = {}
             existing = params.get("channel_result_meta") if isinstance(params.get("channel_result_meta"), dict) else {}
+            if (existing.get("channel_call_id") and channel_meta.get("channel_call_id")
+                    and existing["channel_call_id"] != channel_meta["channel_call_id"]):
+                raise ValueError("channel_call_mismatch")
             merged = dict(existing)
             for k, v in channel_meta.items():
                 if v is not None:
@@ -1531,10 +1558,12 @@ class TaskStore:
         self.ensure_ready()
         with self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute("SELECT status, artifact_id, request_params FROM tasks WHERE task_id = ?", (task_id,))
+            cur = conn.execute("SELECT status, artifact_id, request_params, order_id FROM tasks WHERE task_id = ?", (task_id,))
             row = cur.fetchone()
             if not row:
                 raise TaskNotFound(f"任务未找到: {task_id}")
+            if row["order_id"]:
+                raise TaskConflict("generation_order_retained")
             if (row["status"] == "running" and not confirmed_terminal) or conn.execute(
                 "SELECT 1 FROM image_execution_activity WHERE task_id = ?", (task_id,)
             ).fetchone():

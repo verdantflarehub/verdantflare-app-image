@@ -194,6 +194,13 @@ class MidjourneyTests(unittest.TestCase):
             return httpx.Response(404)
         rows = manager.tasks.channel_outputs(task.task_id)
         with httpx.Client(transport=httpx.MockTransport(remove)) as client, patch.object(self.channel, "client", client), patch.dict(os.environ, IMAGE_ARTIFACT_SERVICE_URL="https://artifact.invalid", IMAGE_ARTIFACT_SERVICE_TOKEN="x"*32):
+            with self.assertRaisesRegex(ValueError, "generation_order_retained"):
+                self.channel.delete_outputs(manager, task)
+            self.assertEqual(deleted, [])
+            # Simulate a pre-migration task without a generation order.
+            with manager.tasks._get_conn() as conn:
+                conn.execute("UPDATE tasks SET order_id=NULL, order_digest=NULL WHERE task_id=?", (task.task_id,))
+            task = manager.tasks.get(task.task_id)
             self.channel.delete_outputs(manager, task)
             self.channel.delete_outputs(manager, task)
         expected = [json.loads(r["content_ref"])["version_id"] for r in reversed(rows)]

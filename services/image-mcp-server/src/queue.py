@@ -318,12 +318,32 @@ class TaskQueueManager:
             target_queue = self._queue
         await target_queue.put(job)
 
+    def _endpoint_digest(self, engine):
+        adapter = {"codex": self.chatgpt_channel, "gemini": self.google_channel,
+                   "grok": self.grok_channel, "apimart": self.apimart_channel,
+                   "midjourney": self.midjourney_channel, "google-flow": self.flow_channel}.get(engine)
+        endpoint = getattr(adapter, "endpoint", None)
+        if isinstance(endpoint, str) and endpoint:
+            return hashlib.sha256(endpoint.rstrip("/").encode()).hexdigest()
+        return None
+
+    def _check_binding(self, record):
+        saved = record.request_params.get("order_endpoint")
+        if saved and saved != self._endpoint_digest(record.engine):
+            raise ChannelUnavailable("channel_binding_changed")
+
     def prepare(self, engine, project_id, params):
+        normalized = self._prepare_request(engine, project_id, params)
+        if normalized.get("channel_runtime") and (digest := self._endpoint_digest(engine)):
+            normalized["order_endpoint"] = digest
+        return normalized
+
+    def _prepare_request(self, engine, project_id, params):
         if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow", "image-sr", "midjourney"}:
             raise ValueError("unsupported_engine")
         params = dict(params)
         # Internal route/authority cannot be supplied in generation parameters.
-        for internal in ('channel_runtime', 'channel_authority', 'comfyui_authority', 'comfyui_workflow'):
+        for internal in ('order_endpoint', 'channel_runtime', 'channel_authority', 'comfyui_authority', 'comfyui_workflow'):
             if internal in params:
                 raise ValueError('reserved_channel_parameter')
         if engine == "midjourney":
@@ -447,6 +467,36 @@ class TaskQueueManager:
                 matched = [c for c in cap_list if isinstance(c, dict) and c.get('capability_id') in (want_cap, 'image')]
                 if matched and not any(c.get('execution_state') in ('enabled', 'adapter_connected_unverified') for c in matched):
                     raise ValueError('channel_unavailable')
+
+    def _order_capabilities(self, item):
+        """Only expose implemented actions on the selected, enabled adapter."""
+        engine = item.get("engine")
+        name, adapter = {
+            "codex": ("chatgpt", self.chatgpt_channel),
+            "gemini": ("google", self.google_channel),
+            "grok": ("grok", self.grok_channel),
+            "apimart": ("apimart", self.apimart_channel),
+            "google-flow": ("google-flow", self.flow_channel),
+            "midjourney": ("midjourney", self.midjourney_channel),
+        }.get(engine, (None, None))
+        if adapter is None or self.google_authorize is None or not item.get("enabled"):
+            return {}
+        actions = ["generate", "edit"]
+        if engine == "codex":
+            actions.extend(["inpaint", "create_set"])
+        operations = {}
+        for action in actions:
+            operation = "generate" if action in {"generate", "create_set"} else "edit"
+            if engine == "midjourney":
+                if not any(operation in model["operations"] for model in item["model_catalog"]):
+                    continue
+            elif self.channel_directory is not None:
+                capability = "image" if engine == "google-flow" else "image." + operation
+                if self.channel_directory.resolve(name, capability) != adapter.endpoint:
+                    continue
+            operations[action] = dict(track_original_request=True, cancel_before_submit=True,
+                                      cancel=False, recover_per_output=False, read_original=False)
+        return operations
 
     def _build_capabilities(self, *, probe_remote: bool = True):
         grok = self.grok_provider.capability()
@@ -681,6 +731,8 @@ class TaskQueueManager:
         engines.append(moss_cap)
         engines.append(sr_cap)
         engines.append(comfyui_cap)
+        for item in engines:
+            item["order_capabilities"] = self._order_capabilities(item)
         return {
             "default_engine": "codex",
             "engines": engines,
@@ -983,9 +1035,11 @@ class TaskQueueManager:
                         ),
                     )
                 finally:
-                    active_queue.task_done()
-                    if activity is not None:
-                        await loop.run_in_executor(self._exec_pool, self.tasks.finish_task_recovery, activity, job.task_id)
+                    try:
+                        if activity is not None:
+                            await loop.run_in_executor(self._exec_pool, self.tasks.finish_task_recovery, activity, job.task_id)
+                    finally:
+                        active_queue.task_done()
 
     _CHANNEL_TERMINAL_UNKNOWN_REASONS = frozenset({
         "upstream_timeout",
@@ -1034,6 +1088,7 @@ class TaskQueueManager:
             return lock
 
     def _execute_channel(self, job, recovery=False):
+        self._check_binding(self.tasks.get(job.task_id))
         if job.engine == "midjourney":
             return self.midjourney_channel.execute(self, job, recovery)
         if job.engine == "google-flow":
@@ -1159,11 +1214,14 @@ class TaskQueueManager:
                             raise ValueError('source_integrity_failed')
                         payload['mask'] = {'mime_type': mask.media_type, 'data': base64.b64encode(data).decode()}
                 self._check_channel_discovery(job.engine, effective_action, channel)
-                self.tasks.update_status(job.task_id, 'running', phase='submitting')
+                if not self.tasks.channel_intent(job.task_id):
+                    return
                 result = channel.submit(organization, job.task_id, job.task_id,
                     job.params.get('model') or (DEFAULT_IMAGE_MODEL if is_chatgpt else DEFAULT_APIMART_MODEL if runtime == 'apimart-channel-v1' else DEFAULT_GEMINI_MODEL),
                     payload,
                     job.params.get('channel_account_id'), job.params.get('budget_limit'))
+            if result.get("call_id"):
+                self.tasks.record_channel_call_meta(job.task_id, self._extract_channel_meta(result["call_id"], result))
             if is_chatgpt and isinstance(result, dict) and 'concurrent_limit' in result:
                 self.chatgpt_gate.update_limit(result.get('concurrent_limit'))
             if (
@@ -1298,6 +1356,7 @@ class TaskQueueManager:
             self.tasks.finish_task_recovery(activity, task_id)
 
     def _recover_channel_task(self, rec: TaskRecord) -> None:
+        self._check_binding(rec)
         runtime = rec.request_params.get("channel_runtime")
         if runtime in (google_flow.RUNTIME, midjourney.RUNTIME):
             return self._execute_channel(TaskJob(rec.task_id, rec.project_id, rec.engine,
@@ -1323,6 +1382,8 @@ class TaskQueueManager:
             )
             return
         result = channel.recover(org, rec.task_id, rec.task_id)
+        if result.get("call_id"):
+            self.tasks.record_channel_call_meta(rec.task_id, self._extract_channel_meta(result["call_id"], result))
         if (
             result.get("accepted") is False
             or result.get("state") in ("failed", "rejected")
@@ -1351,6 +1412,9 @@ class TaskQueueManager:
                 call_id=result["call_id"],
                 submit_result=result,
             )
+        elif result.get("accepted") is True:
+            self.tasks.update_status(rec.task_id, "running", phase="channel_running",
+                                     error="", expected_status="running")
 
     @staticmethod
     def _extract_channel_meta(call_id: str | None, *sources: dict[str, Any] | None) -> dict[str, Any]:
@@ -1585,6 +1649,8 @@ class TaskQueueManager:
         def records_for(status):
             records, _ = self.tasks.list_tasks(status=status, engine=engine,
                                               limit=-1 if task_ids is not None else 10000, include_nsfw=True)
+            # Never send an order to destructive legacy cleanup endpoints.
+            records = [rec for rec in records if not rec.order_id]
             if task_ids is None:
                 return records
             return [rec for rec in records if rec.task_id in task_ids]

@@ -1028,6 +1028,7 @@ async def image_generate(
 
     return _result(
         {
+            **_order_identity(task),
             "task_id": task.task_id,
             "status": task.status,
             "created_at": task.created_at,
@@ -1915,8 +1916,16 @@ def _build_result_payload(task, *, include_nsfw: bool = False) -> dict[str, Any]
     return res_payload
 
 
+def _order_identity(task):
+    if not getattr(task, "order_id", None):
+        return {}
+    return {"order_id": task.order_id, "reconciliation_required": task.phase in {
+        "submitting", "submission_unknown"}}
+
+
 def _build_status_payload(task, *, include_result: bool = False) -> dict[str, Any]:
     payload: dict[str, Any] = {
+        **_order_identity(task),
         "task_id": task.task_id,
         "status": task.status,
         "created_at": task.created_at,

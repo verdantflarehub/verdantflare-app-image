@@ -346,6 +346,8 @@ class MidjourneyChannel(ImageChannel):
         return {k: str(UUID(version[k])) for k in ("artifact_id", "store_id", "version_id")}
 
     def delete_outputs(self, manager, task):
+        if task.order_id:
+            raise ValueError("generation_order_retained")
         actor = manager.google_authorize(task.project_id, task.request_params["channel_authority"])
         if actor != task.request_params["channel_authority"]:
             raise ValueError("channel_authority_mismatch")

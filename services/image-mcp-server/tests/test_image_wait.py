@@ -181,7 +181,7 @@ class TestImageWait(unittest.TestCase):
     def test_image_create_wait_seconds_does_not_pollute_idempotency(self) -> None:
         artifact_id = self._save_dummy_artifact("create_wait.png")
 
-        async def fake_enqueue(*, task_id, **kwargs):
+        async def fake_enqueue(task_id, *args, **kwargs):
             def complete():
                 time.sleep(0.05)
                 self.tasks.update_status(task_id, status="completed", artifact_id=artifact_id, duration_seconds=0.5, phase="completed")

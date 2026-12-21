@@ -426,6 +426,9 @@ class TestDashboardStaticHtml(unittest.TestCase):
                     "channel_authority": {"organization_id": "org-1"},
                 },
             )
+            # The bulk cleanup fixture represents an untracked legacy call.
+            with task_store._get_conn() as conn:
+                conn.execute("UPDATE tasks SET order_id=NULL, order_digest=NULL WHERE task_id=?", (t_zombie.task_id,))
             task_store.update_status(t_zombie.task_id, "running", phase="submission_unknown", error="submission_unknown")
 
             t_failed = task_store.create(

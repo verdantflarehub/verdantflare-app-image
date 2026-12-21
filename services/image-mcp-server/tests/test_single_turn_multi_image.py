@@ -396,6 +396,12 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
         )
         rec3 = self.tasks.create("proj-a", "idem-del-race", "codex", params3)
         self.tasks.claim_task(rec3.task_id)
+        from src.tasks import TaskConflict
+        with self.assertRaises(TaskConflict):
+            self.tasks.delete_task(rec3.task_id, confirmed_terminal=True)
+        # Retain the concurrent-delete assertion for pre-migration rows.
+        with self.tasks._get_conn() as conn:
+            conn.execute("UPDATE tasks SET order_id=NULL, order_digest=NULL WHERE task_id=?", (rec3.task_id,))
         self.tasks.delete_task(rec3.task_id, confirmed_terminal=True)
         status_out, completed = self.tasks.complete_channel_task(
             task_id=rec3.task_id, primary_artifact_id="art-0000000000000001", extra_artifact_ids=[]
@@ -499,8 +505,15 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
         self.assertEqual([(o["index"], o["artifact_id"]) for o in detail_b["outputs"]], [(1, a1), (2, a2)])
         self.assertNotEqual(detail_b["artifact_id"], a0)
 
-        # 4. Task deletion cleans up content_ratings for ALL output artifacts (primary + extras)
+        # Orders retain outputs and ratings. Legacy deletion still cleans up all ratings.
         server_mod.image_rate_content(version_id=a2, rating="nsfw", reason="mark_a2_before_delete")
+        del_resp = self.client.post(f"/api/tasks/{task.task_id}/delete", headers=self.auth_headers)
+        self.assertEqual(del_resp.status_code, 409)
+        self.assertEqual(del_resp.json()["code"], "GENERATION_ORDER_RETAINED")
+        self.assertEqual(len(self.tasks.list_task_outputs(task.task_id)), 3)
+        self.assertEqual(self.client.get(f"/artifacts/{a2}/content", headers=self.auth_headers).status_code, 404)
+        with self.tasks._get_conn() as conn:
+            conn.execute("UPDATE tasks SET order_id=NULL, order_digest=NULL WHERE task_id=?", (task.task_id,))
         del_resp = self.client.post(f"/api/tasks/{task.task_id}/delete", headers=self.auth_headers)
         self.assertEqual(del_resp.status_code, 200)
         for vid in (task.task_id, a0, a1, a2):
