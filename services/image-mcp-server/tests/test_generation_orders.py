@@ -1,4 +1,6 @@
 import asyncio
+import io
+from PIL import Image
 from pathlib import Path
 import tempfile
 import unittest
@@ -85,3 +87,83 @@ class ImageOrderTest(unittest.TestCase):
             self.store.create("project-test", "key", "codex", dict(params, budget_limit="2"))
         local = self.store.create("project-test", "other", "image-sr", dict(action="upscale"))
         self.assertIsNone(local.order_id)
+
+    def test_three_turn_order_keeps_session_and_recovers_only_second(self):
+        stream = io.BytesIO()
+        Image.new("RGB", (16, 9), "red").save(stream, "PNG")
+        data = stream.getvalue(), "image/png"
+        self.channel.submit.side_effect = [dict(accepted=True, state="completed", call_id=f"call-{n}") for n in (1, 2, 3)]
+        self.channel.result.side_effect = [data, ChannelUnavailable("timeout"), data, data]
+
+        async def dispatch(task_id, project_id, engine, action, params):
+            from src.queue import TaskJob
+            self.assertTrue(self.store.claim_task(task_id))
+            self.queue._execute_channel(TaskJob(task_id, project_id, engine, action, params))
+
+        args = dict(project_id="project-test", idempotency_key="group", prompts=["a", "b", "c"])
+        with patch.object(server, "tasks", self.store), patch.object(server, "artifacts", self.queue.artifacts), \
+             patch.object(server, "queue_manager", self.queue), patch.object(self.queue, "enqueue", side_effect=dispatch), \
+             patch.object(server, "_authorize_task_operation"), patch.object(server, "_is_task_nsfw", return_value=False), \
+             patch.object(server, "_active_ratings") as ratings:
+            ratings.return_value.is_nsfw.return_value = False
+            first = asyncio.run(server.image_create_set(**args)).structured_content
+            self.assertEqual(first["completed"], 2)
+            self.assertEqual(first["failed"], 1)
+            self.assertEqual([e["index"] for e in first["items"]], [1, 2, 3])
+            second = first["items"][1]["task_id"]
+            self.assertEqual(first["items"][1]["phase"], "collection_failed")
+            for item in first["items"]:
+                self.assertEqual(self.store.get(item["task_id"]).order_id, first["order_id"])
+            self.queue.tasks = server.tasks = TaskStore(self.store.db_path)
+            replay = asyncio.run(server.image_create_set(**args)).structured_content
+            self.assertEqual(first, replay)
+            self.assertEqual(self.channel.result.call_count, 3)
+            with self.assertRaises(PermissionError):
+                self.queue.recover_original(second, dict(organization_id="wrong", user_id="user"), "b"*32)
+            for _ in range(2):
+                recovered = self.queue.recover_original(second, self.authorize.return_value, "a"*32)
+                self.assertEqual(recovered.status, "completed")
+            self.assertEqual(self.channel.result.call_args.args[-1], "call-2")
+            done = asyncio.run(server.image_create_set(**args)).structured_content
+            self.assertEqual(done["completed"], 3)
+            self.assertEqual(done["session_id"], first["session_id"])
+            with self.assertRaises(TaskConflict):
+                asyncio.run(server.image_create_set(**dict(args, prompts=["a", "x", "c"])))
+            self.assertEqual(self.channel.submit.call_count, 3)
+            self.assertEqual(self.channel.result.call_count, 4)
+
+    def test_edit_and_inpaint_pin_sources_before_submit(self):
+        from src.queue import TaskJob
+        from src.order_media import derivative
+        def image(name, size, project="project-test"):
+            stream = io.BytesIO()
+            Image.new("RGB", size, "red").save(stream, "PNG")
+            return self.queue.artifacts.create_from_bytes(project, name, stream.getvalue())
+        original = image("base.png", (12, 9))
+        bad = image("bad.png", (11, 9))
+        other = image("other.png", (12, 9), "other-project")
+        mask = image("mask.png", (12, 9))
+        inputs = dict(prompt="Sky", action="inpaint", budget_limit="1", source_artifact_id=original.artifact_id)
+        for invalid, reason in [(bad, "mask_size_mismatch"), (other, "source_unavailable")]:
+            with self.assertRaisesRegex(ValueError, reason):
+                self.queue.prepare("codex", "project-test", dict(inputs, mask_artifact_id=invalid.artifact_id))
+        self.channel.submit.assert_not_called()
+        prepared = self.queue.prepare("codex", "project-test", dict(inputs, mask_artifact_id=mask.artifact_id))
+        rec = self.store.create("project-test", "masked", "codex", prepared)
+        self.assertTrue(self.store.claim_task(rec.task_id))
+        self.channel.submit.return_value = dict(accepted=True, state="completed", call_id="edit-1")
+        result = self.queue.artifacts.content_path(bad).read_bytes()
+        self.channel.result.side_effect = [ChannelUnavailable("timeout"), (result, "image/png")]
+        self.queue._execute_channel(TaskJob(rec.task_id, rec.project_id, rec.engine, "inpaint", prepared))
+        newer = image("base.png", (15, 9))
+        done = self.queue.recover_original(rec.task_id, self.authorize.return_value, "d"*32)
+        self.assertEqual(done.status, "completed")
+        output = self.queue.artifacts.get(done.artifact_id, done.project_id)
+        refs = output.metadata["derivation"]["inputs"]
+        self.assertEqual([ref["artifact_id"] for ref in refs], [original.artifact_id, mask.artifact_id])
+        self.assertNotEqual(newer.sha256, refs[0]["sha256"])
+        self.assertEqual(refs[0]["sha256"], original.sha256)
+        self.channel.submit.assert_called_once()
+        evidence = dict(order_inputs=refs, scale=2)
+        self.assertFalse(derivative(evidence, 23, 18)["derivation"]["scale_matches"])
+        self.assertTrue(derivative(evidence, 24, 18)["derivation"]["scale_matches"])

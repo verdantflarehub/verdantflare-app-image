@@ -39,6 +39,7 @@ from .dashboard import (
     api_cleanup_tasks,
     api_create_task,
     api_delete_task,
+    api_recover_order,
     api_get_task,
     api_list_tasks,
     api_query_tasks,
@@ -690,6 +691,7 @@ def _maintenance_response(tool):
     return call
 
 
+_order_turn = contextvars.ContextVar("image_order_turn", default=None)
 _admitted_batch = contextvars.ContextVar("image_admitted_batch", default=None)
 _sync_executions: set[asyncio.Task] = set()
 
@@ -1018,6 +1020,12 @@ async def image_generate(
         if str(exc) in _STOPPED_CHANNEL_CODES:
             return _channel_stopped_result(engine, str(exc))
         raise
+    turn = _order_turn.get()
+    if turn:
+        if (not params.get("channel_runtime") or params.get("channel_authority") != turn["actor"]
+                or params.get("order_endpoint") != turn["endpoint"]):
+            raise ValueError("channel_binding_changed")
+        params["order_set"] = {k: turn[k] for k in ("order_id", "index", "total")}
     task = await _submit_task(
         project_id, idempotency_key, engine, params.get("model") or resolved_model, "generate", params,
         batch_id=_admitted_batch.get(),
@@ -1197,7 +1205,7 @@ async def image_create_set(
     """在同一 ChatGPT 会话上下文中顺序生成一组风格与身份连贯的图片（1–12 张）。
 
     每张图拥有独立幂等键（{idempotency_key}-01, -02 ...）并共享同一 session_id；
-    若中途某张失败，保留前面已完成的产物并停止后续生成，可使用同一 idempotency_key 与 session_id 断点续跑。
+    已生成但取件失败时保留序号并继续组内下一张。受理不明时暂停，使用原幂等键查询。
     """
     import uuid
     if not isinstance(prompts, list) or not 1 <= len(prompts) <= 12:
@@ -1211,6 +1219,17 @@ async def image_create_set(
         raise ValueError("INVALID_ARGUMENT: image.create_set currently requires engine='codex'")
     base_idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else f"set_{uuid.uuid4().hex[:12]}"
     resolved_session = session_id.strip() if isinstance(session_id, str) and session_id.strip() else f"set-{uuid.uuid4().hex[:12]}"
+    group = None
+    if queue_manager.chatgpt_channel is not None:
+        actor = await asyncio.to_thread(queue_manager.google_authorize, project_id, None)
+        endpoint = queue_manager._endpoint_digest("codex")
+        intent = dict(prompts=cleaned_prompts, session_id=(session_id or "").strip(), session_mode=session_mode,
+                      model=model, aspect_ratio=aspect_ratio, resolution=resolution, quality=quality,
+                      background=background, instructions=instructions, references=reference_artifact_ids or [],
+                      account=channel_account_id, budget_limit=budget_limit or os.getenv("IMAGE_DEFAULT_BUDGET_LIMIT", "1"),
+                      budget_unit=budget_unit, actor=actor, endpoint=endpoint)
+        group = await asyncio.to_thread(tasks.open_set, project_id, base_idem, intent, _admitted_batch.get())
+        resolved_session = group["session_id"]
     items_out: list[dict[str, Any]] = []
     artifact_ids: list[str] = []
     completed_count = 0
@@ -1218,25 +1237,30 @@ async def image_create_set(
     for idx, item_prompt in enumerate(cleaned_prompts, start=1):
         turn_idem = f"{base_idem}-{idx:02d}"
         turn_refs = list(reference_artifact_ids) if (idx == 1 and reference_artifact_ids) else None
-        raw_res = await image_generate(
-            project_id=project_id,
-            idempotency_key=turn_idem,
-            prompt=item_prompt,
-            engine=engine,
-            model=model,
-            aspect_ratio=aspect_ratio,
-            resolution=resolution,
-            quality=quality,
-            background=background,
-            instructions=instructions,
-            channel_account_id=channel_account_id,
-            budget_limit=budget_limit,
-        budget_unit=budget_unit,
-            reference_artifact_ids=turn_refs,
-            session_id=resolved_session,
-            session_mode=session_mode,
-            wait_seconds=per_image_timeout_seconds,
-        )
+        token = _order_turn.set(dict(order_id=group["order_id"], index=idx, total=len(cleaned_prompts),
+                                     actor=actor, endpoint=endpoint) if group else None)
+        try:
+            raw_res = await image_generate(
+                project_id=project_id,
+                idempotency_key=turn_idem,
+                prompt=item_prompt,
+                engine=engine,
+                model=model,
+                aspect_ratio=aspect_ratio,
+                resolution=resolution,
+                quality=quality,
+                background=background,
+                instructions=instructions,
+                channel_account_id=channel_account_id,
+                budget_limit=budget_limit,
+                budget_unit=budget_unit,
+                reference_artifact_ids=turn_refs,
+                session_id=resolved_session,
+                session_mode=session_mode,
+                wait_seconds=per_image_timeout_seconds,
+            )
+        finally:
+            _order_turn.reset(token)
         turn_data = json.loads(raw_res.content[0].text) if raw_res.content else {}
         status = turn_data.get("status")
         res_block = turn_data.get("result") or {}
@@ -1245,6 +1269,7 @@ async def image_create_set(
         extra_ids = meta.get("extra_artifact_ids") or []
         entry = {
             "index": idx,
+            "phase": turn_data.get("phase"),
             "idempotency_key": turn_idem,
             "task_id": turn_data.get("task_id"),
             "status": status,
@@ -1260,9 +1285,11 @@ async def image_create_set(
             artifact_ids.extend(extra_ids)
         else:
             failed_count += 1
-            break
+            if not group or turn_data.get("phase") != "collection_failed":
+                break
     return _result(
         {
+            **({"order_id": group["order_id"]} if group else {}),
             "session_id": resolved_session,
             "session_mode": session_mode,
             "idempotency_key": base_idem,
@@ -1402,6 +1429,7 @@ async def image_edit(
 
     return _result(
         {
+            **_order_identity(task),
             "task_id": task.task_id,
             "status": task.status,
             "created_at": task.created_at,
@@ -1478,6 +1506,7 @@ async def image_inpaint(
 
     return _result(
         {
+            **_order_identity(task),
             "task_id": task.task_id,
             "status": task.status,
             "created_at": task.created_at,
@@ -1919,7 +1948,9 @@ def _build_result_payload(task, *, include_nsfw: bool = False) -> dict[str, Any]
 def _order_identity(task):
     if not getattr(task, "order_id", None):
         return {}
-    return {"order_id": task.order_id, "reconciliation_required": task.phase in {
+    group = task.request_params.get("order_set") or {}
+    return {"order_id": task.order_id, "output_index": group.get("index", 1),
+            "output_count": group.get("total", 1), "reconciliation_required": task.phase in {
         "submitting", "submission_unknown"}}
 
 
@@ -2504,6 +2535,8 @@ app = Starlette(
         Route("/image/api/tasks/cleanup", api_cleanup_tasks, methods=["POST"]),
         Route("/api/tasks/{task_id}/title", api_update_task_title, methods=["POST"]),
         Route("/image/api/tasks/{task_id}/title", api_update_task_title, methods=["POST"]),
+        Route("/api/tasks/{task_id}/order/recover", api_recover_order, methods=["POST"]),
+        Route("/image/api/tasks/{task_id}/order/recover", api_recover_order, methods=["POST"]),
         Route("/api/tasks/{task_id}/delete", api_delete_task, methods=["POST"]),
         Route("/image/api/tasks/{task_id}/delete", api_delete_task, methods=["POST"]),
         Route("/api/tasks/{task_id}", api_get_task, methods=["GET"]),

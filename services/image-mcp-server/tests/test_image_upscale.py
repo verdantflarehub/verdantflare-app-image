@@ -228,9 +228,19 @@ def test_execute_sr_full_lifecycle_scale_bind_reclaim_release(tmp_path):
         action="upscale",
         params={"source_artifact_id": src_rec.artifact_id, "scale": 2, "creativity": 2, "seed": 42, "request_id": "a" * 32},
     )
+    from src.order_media import pin_inputs
+    job.params["order_inputs"] = pin_inputs(artifacts, job.project_id, job.params)
     qm._execute_sr(job)
     assert events == ["acquire", "bind_target", "upscale", "reclaim", "release:warm_idle_settled:True"]
     updated = tasks.get(task.task_id)
     assert updated.artifact_id is not None and updated.artifact_id.startswith("art-")
+    assert updated.order_id is None
+    output = artifacts.get(updated.artifact_id, job.project_id)
+    evidence = output.metadata["derivation"]
+    assert evidence["scale_matches"] and evidence["target"] == 2
+    assert (evidence["width"], evidence["height"]) == (64, 48)
+    assert evidence["inputs"][0]["sha256"] == src_rec.sha256
+    assert artifacts.content_path(src_rec).read_bytes() == src_bytes.read_bytes()
+    assert artifacts.content_path(output).is_file()
 
 

@@ -406,9 +406,15 @@ class ChannelWorkerFailureTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((result.status, result.phase), ('failed', 'failed'))
                     self.assertEqual(result.error, 'channel_preparation_failed')
                     channel.submit.assert_not_called()
+                elif failure == 'collect':
+                    self.assertEqual((result.status, result.phase), ('failed', 'collection_failed'))
+                    queue._recover_channel_task(result)
+                    channel.result.assert_called_once()
+                    channel.recover.assert_not_called()
+                    channel.submit.assert_called_once()
                 else:
                     self.assertEqual(result.status, 'running')
-                    self.assertEqual(result.phase, 'collecting' if failure == 'collect' else 'submission_unknown')
+                    self.assertEqual(result.phase, 'submission_unknown')
                     channel.recover.side_effect = ChannelUnavailable('not_available')
                     with self.assertRaises(ChannelUnavailable):
                         queue._execute_channel(TaskJob(record.task_id, record.project_id,

@@ -300,11 +300,13 @@ class MidjourneyChannel(ImageChannel):
                         raise ValueError("artifact_identity_mismatch")
                 ref = self.publish(tasks, job, actor, receipt, data)
                 aid = "art-" + hashlib.sha256((job.task_id + ":" + str(index)).encode()).hexdigest()[:16]
+                from ..order_media import derivative
                 manager.artifacts.create_from_bytes(project_id=job.project_id, artifact_id=aid,
                     filename=aid + "." + output["mime"].split("/")[1], data=data, media_type=output["mime"],
                     metadata=dict(engine="midjourney", content_ref=ref, channel_call_id=value["call_id"],
                                   candidate_index=index, channel_index=index + 1, sha256=output["sha256"],
-                                  primary_task_id=job.task_id, width=width, height=height))
+                                  primary_task_id=job.task_id, width=width, height=height,
+                                  **derivative(job.params, width, height)))
                 tasks.channel_output_commit(job.task_id, index, aid, ref)
             tasks.channel_outputs_complete(job.task_id, 4)
 

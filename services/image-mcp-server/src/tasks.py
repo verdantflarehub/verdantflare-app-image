@@ -138,6 +138,17 @@ class TaskRecord:
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS image_order_sets (
+    project_id TEXT NOT NULL, request_key TEXT NOT NULL, order_id TEXT UNIQUE NOT NULL,
+    digest TEXT NOT NULL, session_id TEXT NOT NULL, total INTEGER NOT NULL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (project_id, request_key)
+);
+CREATE TABLE IF NOT EXISTS image_order_actions (
+    task_id TEXT NOT NULL, operation_id TEXT NOT NULL, kind TEXT NOT NULL,
+    PRIMARY KEY (task_id, operation_id)
+);
+
 CREATE TABLE IF NOT EXISTS task_outputs (
     task_id TEXT NOT NULL,
     project_id TEXT NOT NULL,
@@ -541,6 +552,51 @@ class TaskStore:
             conn.execute("UPDATE upgrade_admission SET phase = 'held' WHERE singleton = 1")
             return {"phase": "held", "queued": 0, "running": 0}
 
+    def open_set(self, project_id, key, intent, batch):
+        from .project_paths import validate_project_id
+        validate_project_id(project_id)
+        self.ensure_ready()
+        digest = self._intent_digest(intent)
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_admission(conn, batch)
+            row = conn.execute("SELECT * FROM image_order_sets WHERE project_id=? AND request_key=?",
+                               (project_id, key)).fetchone()
+            if row:
+                if row["digest"] != digest:
+                    raise TaskConflict("idempotency_conflict")
+                return dict(row)
+            if conn.execute("SELECT 1 FROM tasks WHERE project_id=? AND idempotency_key=?", (project_id, key)).fetchone():
+                raise TaskConflict("idempotency_conflict")
+            total = len(intent["prompts"])
+            for idx in range(1, total + 1):
+                if conn.execute("SELECT 1 FROM tasks WHERE project_id=? AND idempotency_key=?",
+                                (project_id, f"{key}-{idx:02d}")).fetchone():
+                    raise TaskConflict("idempotency_conflict")
+            order = "image_order_" + uuid.uuid4().hex
+            session = intent.get("session_id") or "set-" + uuid.uuid4().hex
+            conn.execute("INSERT INTO image_order_sets(project_id,request_key,order_id,digest,session_id,total) "
+                         "VALUES(?,?,?,?,?,?)", (project_id, key, order, digest, session, total))
+            return dict(order_id=order, session_id=session, total=total, cancel_requested=0)
+
+    def start_collection_recovery(self, task_id, operation_id):
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._check_admission(conn)
+            prior = conn.execute("SELECT kind FROM image_order_actions WHERE task_id=? AND operation_id=?",
+                                 (task_id, operation_id)).fetchone()
+            if prior:
+                if prior["kind"] != "recover":
+                    raise TaskConflict("operation_conflict")
+                return False
+            changed = conn.execute("UPDATE tasks SET phase='collecting',status='running',error=NULL "
+                                   "WHERE task_id=? AND order_id IS NOT NULL AND phase='collection_failed'",
+                                   (task_id,))
+            if not changed.rowcount:
+                raise TaskConflict("recovery_unavailable")
+            conn.execute("INSERT INTO image_order_actions VALUES(?,?, 'recover')", (task_id, operation_id))
+            return True
+
     def create(
         self,
         project_id: str,
@@ -577,13 +633,32 @@ class TaskStore:
                 return TaskRecord.from_row(existing)
             self._check_admission(conn, batch_id)
 
+            parent_key, _, suffix = idempotency_key.rpartition("-")
+            if conn.execute("SELECT 1 FROM image_order_sets WHERE project_id=? AND request_key=?",
+                            (project_id, idempotency_key)).fetchone():
+                raise TaskConflict("idempotency_conflict")
+            if parent_key and suffix.isascii() and len(suffix) == 2 and suffix.isdigit():
+                parent = conn.execute("SELECT * FROM image_order_sets WHERE project_id=? AND request_key=?",
+                                      (project_id, parent_key)).fetchone()
+                if parent and 1 <= int(suffix) <= parent["total"] and not request_params.get("order_set"):
+                    raise TaskConflict("idempotency_conflict")
             task_id = f"imgtask-{uuid.uuid4().hex[:16]}"
             params_json = json.dumps(request_params, ensure_ascii=False)
             order_id = order_digest = None
             if request_params.get("channel_runtime"):
                 if not isinstance(idempotency_key, str) or not idempotency_key.strip():
                     raise ValueError("idempotency_key_required")
-                order_id = "image_order_" + uuid.uuid4().hex
+                group = request_params.get("order_set")
+                if group:
+                    saved = conn.execute("SELECT * FROM image_order_sets WHERE project_id=? AND order_id=?",
+                                         (project_id, group["order_id"])).fetchone()
+                    if (not saved or saved["cancel_requested"] or not 1 <= group["index"] <= saved["total"]
+                            or idempotency_key != f"{saved['request_key']}-{group['index']:02d}"
+                            or saved["session_id"] != request_params["session_id"]):
+                        raise TaskConflict("group_not_admissible")
+                    order_id = saved["order_id"]
+                else:
+                    order_id = "image_order_" + uuid.uuid4().hex
                 order_digest = self._intent_digest(request_params)
             try:
                 conn.execute(

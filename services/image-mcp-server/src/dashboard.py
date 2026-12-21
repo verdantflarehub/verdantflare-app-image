@@ -24,7 +24,7 @@ from .outputs import (
     find_owning_task_for_artifact,
     list_task_output_ids,
 )
-from .tasks import MAX_SQLITE_INT, TaskNotFound, TaskStillExecuting, TaskStore, parse_sort_cursor
+from .tasks import MAX_SQLITE_INT, TaskConflict, TaskNotFound, TaskStillExecuting, TaskStore, parse_sort_cursor
 
 STATIC_HTML_PATH = Path(__file__).parent / "static" / "index.html"
 STATIC_ROOT_PATH = Path(__file__).parent / "static"
@@ -1871,6 +1871,35 @@ async def api_cleanup_tasks(request: Request) -> Response:
         "cleaned_unknown_task_ids": cleaned_unknown_ids,
         "cleaned_failed_task_ids": cleaned_failed_ids,
     })
+
+
+async def api_recover_order(request: Request) -> Response:
+    if not check_auth(request):
+        return _unauthorized_json()
+    task_id = request.path_params["task_id"]
+    try:
+        body = await request.json()
+        operation = body.get("operation_id") if isinstance(body, dict) else None
+        if not isinstance(operation, str) or not re.fullmatch("[0-9a-f]{32}", operation):
+            return JSONResponse({"code": "INVALID_OPERATION"}, status_code=400)
+        rec = await asyncio.to_thread(request.app.state.tasks.get, task_id)
+        caller = CALLER.get()
+        if not caller or not caller.get("user_id") or not caller.get("organization_id"):
+            return _unauthorized_json()
+        if not os.getenv("IMAGE_PROJECT_SERVICE_URL") or not os.getenv("IMAGE_PROJECT_SERVICE_TOKEN"):
+            return JSONResponse({"code": "AUTHORITY_UNAVAILABLE"}, status_code=503)
+        denied = await asyncio.to_thread(_authorize_dashboard_project, request, rec.project_id,
+                                         saved_org=_saved_task_org(rec), require_write=True)
+        if denied is not None:
+            return denied
+        result = await asyncio.to_thread(request.app.state.queue_manager.recover_original,
+                                         task_id, caller, operation)
+        return JSONResponse(dict(task_id=task_id, order_id=result.order_id, status=result.status,
+                                 phase=result.phase), headers={"Cache-Control": "no-store"})
+    except (TaskNotFound, PermissionError):
+        return JSONResponse({"code": "NOT_FOUND"}, status_code=404)
+    except (TaskConflict, ValueError):
+        return JSONResponse({"code": "RECOVERY_UNAVAILABLE"}, status_code=409)
 
 
 async def api_delete_task(request: Request) -> Response:

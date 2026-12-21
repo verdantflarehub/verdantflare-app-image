@@ -334,6 +334,13 @@ class TaskQueueManager:
 
     def prepare(self, engine, project_id, params):
         normalized = self._prepare_request(engine, project_id, params)
+        if normalized.get("channel_runtime") or engine == "image-sr":
+            from .order_media import pin_inputs
+            pinned = pin_inputs(self.artifacts, project_id, normalized)
+            if pinned:
+                normalized["order_inputs"] = pinned
+            if params.get("upscale") and normalized.get("upscale"):
+                normalized["order_upscale_target"] = params["upscale"]
         if normalized.get("channel_runtime") and (digest := self._endpoint_digest(engine)):
             normalized["order_endpoint"] = digest
         return normalized
@@ -343,7 +350,7 @@ class TaskQueueManager:
             raise ValueError("unsupported_engine")
         params = dict(params)
         # Internal route/authority cannot be supplied in generation parameters.
-        for internal in ('order_endpoint', 'channel_runtime', 'channel_authority', 'comfyui_authority', 'comfyui_workflow'):
+        for internal in ('order_inputs', 'order_set', 'order_endpoint', 'channel_runtime', 'channel_authority', 'comfyui_authority', 'comfyui_workflow'):
             if internal in params:
                 raise ValueError('reserved_channel_parameter')
         if engine == "midjourney":
@@ -495,7 +502,7 @@ class TaskQueueManager:
                 if self.channel_directory.resolve(name, capability) != adapter.endpoint:
                     continue
             operations[action] = dict(track_original_request=True, cancel_before_submit=True,
-                                      cancel=False, recover_per_output=False, read_original=False)
+                                      cancel=False, recover_per_output=action == "create_set", read_original=False)
         return operations
 
     def _build_capabilities(self, *, probe_remote: bool = True):
@@ -1088,7 +1095,12 @@ class TaskQueueManager:
             return lock
 
     def _execute_channel(self, job, recovery=False):
-        self._check_binding(self.tasks.get(job.task_id))
+        record = self.tasks.get(job.task_id)
+        self._check_binding(record)
+        if not recovery and not record.phase and record.request_params.get("order_inputs"):
+            from .order_media import pin_inputs
+            if pin_inputs(self.artifacts, job.project_id, job.params) != record.request_params["order_inputs"]:
+                raise ValueError("source_integrity_failed")
         if job.engine == "midjourney":
             return self.midjourney_channel.execute(self, job, recovery)
         if job.engine == "google-flow":
@@ -1361,6 +1373,13 @@ class TaskQueueManager:
         if runtime in (google_flow.RUNTIME, midjourney.RUNTIME):
             return self._execute_channel(TaskJob(rec.task_id, rec.project_id, rec.engine,
                                                  rec.request_params["action"], rec.request_params), True)
+        with self._task_lock(rec.task_id):
+            current = self.tasks.get(rec.task_id)
+            if current.phase == "collection_failed":
+                return
+            self._reconcile_original(current, runtime)
+
+    def _reconcile_original(self, rec, runtime):
         channel_name, channel = {
             "google-channel-v1": ("google", self.google_channel),
             "grok-channel-v1": ("grok", self.grok_channel),
@@ -1435,6 +1454,42 @@ class TaskQueueManager:
                 meta["upstream_request_count"] = raw_count
         return meta
 
+    def recover_original(self, task_id, actor, operation_id):
+        """User-only recovery reads a fixed call. There is no submission branch."""
+        from .tasks import TaskConflict
+        with self._task_lock(task_id):
+            rec = self.tasks.get(task_id)
+            params = rec.request_params
+            saved = params.get("channel_authority") or {}
+            if not rec.order_id or not all(actor.get(k) and actor[k] == saved.get(k)
+                                           for k in ("user_id", "organization_id")):
+                raise PermissionError("order_scope_mismatch")
+            try:
+                self._check_binding(rec)
+            except ChannelUnavailable as exc:
+                raise TaskConflict("channel_binding_changed") from exc
+            channel_name, channel = {
+                "google-channel-v1": ("google", self.google_channel),
+                "grok-channel-v1": ("grok", self.grok_channel),
+                "chatgpt-channel-v1": ("chatgpt", self.chatgpt_channel),
+                "apimart-channel-v1": ("apimart", self.apimart_channel),
+            }.get(params.get("channel_runtime"), ("unknown", None))
+            call_id = (params.get("channel_result_meta") or {}).get("channel_call_id")
+            if not self.google_authorize or self.google_authorize(rec.project_id, actor) != actor:
+                raise PermissionError("order_scope_mismatch")
+            if not channel or not call_id:
+                raise TaskConflict("recovery_unavailable")
+            if not self.tasks.start_collection_recovery(task_id, operation_id):
+                return rec
+            try:
+                self._collect_and_publish_channel_outputs(channel=channel, channel_name=channel_name,
+                    organization=actor["organization_id"], project_id=rec.project_id,
+                    task_id=task_id, engine=rec.engine, call_id=call_id)
+            except Exception:
+                if self.tasks.get(task_id).phase != "collection_failed":
+                    raise
+            return self.tasks.get(task_id)
+
     def _collect_and_publish_channel_outputs(
         self,
         *,
@@ -1458,7 +1513,18 @@ class TaskQueueManager:
                 call_id=call_id,
                 submit_result=submit_result,
             )
-        except ChannelEmptyResult:
+        except Exception as exc:
+            if self.tasks.get(task_id).order_id:
+                code = "missing_final_image" if isinstance(exc, ChannelEmptyResult) else "result_collection_failed"
+                committed = self.tasks.list_task_outputs(task_id)
+                if committed:
+                    code = "partial_persistence"
+                self.tasks.update_status(task_id, "failed", phase="collection_failed", error=code,
+                                         artifact_id=committed[0]["artifact_id"] if committed else None,
+                                         expected_status="running")
+                return
+            if not isinstance(exc, ChannelEmptyResult):
+                raise
             existing_outputs = self.tasks.list_task_outputs(task_id)
             if existing_outputs:
                 self.tasks.fail_partial_persistence(
@@ -1540,10 +1606,13 @@ class TaskQueueManager:
 
                 reused = None
                 prev_row = existing_rows.get(idx)
-                if prev_row and prev_row.get("artifact_id") == art_id and prev_row.get("sha256") == img_sha:
+                if prev_row and (prev_row.get("artifact_id") != art_id or prev_row.get("sha256") != img_sha):
+                    raise ValueError("original_conflict")
+                if prev_row:
                     try:
                         candidate_art = self.artifacts.get(art_id, project_id)
-                        if candidate_art.sha256 == img_sha and self.artifacts.content_path(candidate_art).is_file():
+                        if (candidate_art.sha256 == img_sha and self.artifacts.content_path(candidate_art).is_file()
+                                and hashlib.sha256(self.artifacts.content_path(candidate_art).read_bytes()).hexdigest() == img_sha):
                             reused = candidate_art
                     except Exception:
                         reused = None
@@ -1557,6 +1626,13 @@ class TaskQueueManager:
                         "task_id": task_id,
                         **channel_meta,
                     }
+                    from .order_media import derivative
+                    from PIL import Image
+                    import io
+                    with Image.open(io.BytesIO(img_data)) as image:
+                        image.load()
+                        art_meta.update(width=image.width, height=image.height)
+                        art_meta.update(derivative(self.tasks.get(task_id).request_params, image.width, image.height))
                     if idx == 0:
                         if extra_artifact_ids:
                             art_meta["extra_artifact_ids"] = list(extra_artifact_ids)
@@ -1598,6 +1674,8 @@ class TaskQueueManager:
                     return None, [], channel_meta, "aborted"
                 persisted_records.append(art_rec)
         except Exception:
+            if self.tasks.get(task_id).order_id:
+                raise
             # Partial persistence: keep committed outputs & channel_call_id, move to collect_retry
             # so recovery retries on the original call without creating a new upstream generation.
             try:
@@ -2578,6 +2656,9 @@ class TaskQueueManager:
             raise ValueError("source_artifact_id is required for image-sr")
         source_record = self.artifacts.get(source_id, job.project_id)
         source_path = self.artifacts.content_path(source_record)
+        from .order_media import pin_inputs, derivative
+        if job.params.get("order_inputs") and pin_inputs(self.artifacts, job.project_id, job.params) != job.params["order_inputs"]:
+            raise ValueError("source_integrity_failed")
         scale = int(job.params.get("scale", 2))
         creativity = int(job.params.get("creativity", 2))
         seed = int(job.params.get("seed", 0))
@@ -2676,7 +2757,13 @@ class TaskQueueManager:
             if expected_sha and actual_sha != expected_sha:
                 raise RuntimeError("image-sr output sha256 mismatch")
 
+            from PIL import Image
+            import io
+            with Image.open(io.BytesIO(img_bytes)) as scaled:
+                scaled.load()
+                dimensions = derivative(job.params, scaled.width, scaled.height)
             meta = {
+                **dimensions,
                 "engine": "image-sr",
                 "model": model_id,
                 "action": "upscale",

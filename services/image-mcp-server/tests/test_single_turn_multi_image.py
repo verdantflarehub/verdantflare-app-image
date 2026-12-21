@@ -326,12 +326,11 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
             return real_create(*args, **kwargs)
 
         with patch.object(self.artifacts, "create_from_bytes", side_effect=flaky_create):
-            with self.assertRaises(OSError):
-                self.queue._execute_channel(job)
+            self.queue._execute_channel(job)
 
         mid = self.tasks.get(rec.task_id)
-        self.assertEqual(mid.status, "running")
-        self.assertEqual(mid.phase, "collect_retry")
+        self.assertEqual(mid.status, "failed")
+        self.assertEqual(mid.phase, "collection_failed")
         self.assertEqual(mid.error, "partial_persistence")
         self.assertEqual(len(self.tasks.list_task_outputs(rec.task_id)), 2)
         self.assertEqual(self.channel.submit_calls, 1)
@@ -345,11 +344,13 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
 
         with patch.object(self.artifacts, "create_from_bytes", side_effect=track_create):
             self.queue._recover_channel_task(mid)
+            self.assertEqual(recovery_writes, [])
+            self.queue.recover_original(mid.task_id, self.authorize_mock.return_value, "c"*32)
 
         done = self.tasks.get(rec.task_id)
         self.assertEqual(done.status, "completed")
         self.assertEqual(self.channel.submit_calls, 1)  # Zero extra upstream submits!
-        self.assertEqual(self.channel.recover_calls, 1)
+        self.assertEqual(self.channel.recover_calls, 0)
         self.assertEqual(len(recovery_writes), 1)  # First 2 outputs reused idempotently!
         self.assertEqual(len(self.tasks.list_task_outputs(rec.task_id)), 3)
 
@@ -370,8 +371,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
         job2 = TaskJob(rec2.task_id, "proj-a", "codex", "generate", params2)
         write_calls.clear()
         with patch.object(self.artifacts, "create_from_bytes", side_effect=flaky_create):
-            with self.assertRaises(OSError):
-                self.queue._execute_channel(job2)
+            self.queue._execute_channel(job2)
         self.channel.recover_state = "failed"
         self.channel.recover_accepted = False
         self.queue._recover_channel_task(self.tasks.get(rec2.task_id))

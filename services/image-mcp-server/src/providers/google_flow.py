@@ -168,6 +168,8 @@ class FlowChannel(ImageChannel):
             ref = self.publish(tasks,job,cid,actor,data,mime,digest)
             meta = {"engine":"google-flow","channel_call_id":cid,"content_ref":ref,"task_id":job.task_id,
                     "width":width,"height":height,"credits":result.get("credits")}
+            from ..order_media import derivative
+            meta.update(derivative(job.params, width, height))
             if result.get("upscale_status"):
                 meta["upscale_status"] = result["upscale_status"]
                 meta["upscale_target"] = result.get("upscale_target")
