@@ -7,11 +7,6 @@ on:
       - services/image-mcp-server/**
       - .github/workflows/image-mcp-server.yml
   workflow_dispatch:
-    inputs:
-      mj_patch_02133:
-        description: Build the isolated 0.2.132 Midjourney fix for 5090
-        type: boolean
-        default: false
 permissions:
   contents: read
 concurrency:
@@ -26,18 +21,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare Image 0.2.133 from the deployed 0.2.132 baseline
-        if: github.event_name == 'workflow_dispatch' && inputs.mj_patch_02133
-        run: |
-          set -euo pipefail
-          base=f66af006b9c1424925a9ce538e1cb86583063137
-          fix=6cfac3c4f51d836694000d4d646c0ef831354d4a
-          git fetch --no-tags --depth=2 origin "$base" "$fix"
-          dir=services/image-mcp-server
-          git restore --source="$base" --staged --worktree -- "$dir"
-          git diff "$fix^" "$fix" -- "$dir/src/providers/midjourney.py" "$dir/tests/test_midjourney.py" | git apply --index
-          sed -i 's/0\.2\.132/0.2.133/g' "$dir/Dockerfile" "$dir/pyproject.toml"
-          echo "VERSION=0.2.133" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
