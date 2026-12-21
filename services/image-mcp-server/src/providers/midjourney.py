@@ -15,6 +15,12 @@ from .google_flow import image_info
 from .apimart import normalize_apimart_params, SUPPORTED_APIMART_MODELS
 
 RUNTIME = "midjourney-channel-v1"
+# Only reasons returned before the channel inserts a call (drain or account selection).
+PRE_ADMISSION_REASONS = frozenset({
+    "no_available_account", "draining", "speed_not_allowed", "human_operating",
+    "manual", "softban", "cloudflare_challenge", "authorization_required",
+    "submission_unknown", "proxy_unavailable", "browser_unavailable", "rate_limited",
+})
 DEFAULT_MIDJOURNEY_MODEL = "midjourney-v9"
 CAPABILITY_PREFIX_BY_MODEL = {
     "midjourney-v9": "mj.v9.",
@@ -118,6 +124,25 @@ def normalize(params):
         raise ValueError("capability_not_supported")
     p["capability_id"] = prefix + p["action"]
     return p
+
+
+def _submit_rejection(response):
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict) or not isinstance(error.get("code"), str):
+        return None
+    code, reason = error["code"], error.get("reason")
+    if 400 <= response.status_code < 500:
+        return reason if isinstance(reason, str) and reason else code
+    if (response.status_code == 503 and code == "channel_unavailable"
+            and isinstance(reason, str) and reason in PRE_ADMISSION_REASONS):
+        return reason
+    return None
 
 
 class MidjourneyChannel(ImageChannel):
@@ -243,15 +268,11 @@ class MidjourneyChannel(ImageChannel):
                 if response.status_code != 200:
                     # Only a structured rejection from the authenticated endpoint
                     # proves non-admission; transport failures keep the submit fence.
-                    try:
-                        rejected = response.json()
-                        error = rejected["error"]
-                        if 400 <= response.status_code < 500 and rejected["schema_version"] == 1 and isinstance(error.get("code"), str):
-                            tasks.midjourney_rejected(job.task_id)
-                            tasks.update_status(job.task_id, "failed", phase="failed", error=error.get("reason") or error["code"])
-                            return
-                    except (ValueError, KeyError, TypeError):
-                        pass
+                    reason = _submit_rejection(response)
+                    if reason:
+                        tasks.midjourney_rejected(job.task_id)
+                        tasks.update_status(job.task_id, "failed", phase="failed", error=reason, expected_status="running")
+                        return
             value = self.status(response.raise_for_status().json())
             tasks.flow_call(job.task_id, value["call_id"])
             tasks.midjourney_account(job.task_id, value["account_id"], locked=value["accepted"] is not False)

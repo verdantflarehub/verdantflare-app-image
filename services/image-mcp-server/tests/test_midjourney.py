@@ -267,7 +267,7 @@ class MidjourneyTests(unittest.TestCase):
         def handle(req):
             if req.method == "POST":
                 self.posts += 1
-                return httpx.Response(409, json=dict(schema_version=1, error=dict(code="channel_unavailable", reason="no_available_account")))
+                return httpx.Response(503, json=dict(schema_version=1, error=dict(code="channel_unavailable", reason="no_available_account")))
             return original(req)
         with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client):
             manager._execute_channel(job)
@@ -277,6 +277,34 @@ class MidjourneyTests(unittest.TestCase):
         self.assertEqual(task.engine, "midjourney")
         self.assertEqual(self.posts, 1)
         self.assertEqual(self.downloads, [])
+
+    def test_submit_503_requires_explicit_non_admission(self):
+        manager = self.manager()
+        for code, reason, rejected in [
+            ("channel_unavailable", "speed_not_allowed", True),
+            ("channel_unavailable", "draining", True),
+            ("channel_unavailable", "browser_unavailable", True),
+            ("channel_unavailable", "output_missing", False),
+            ("gateway_error", "no_available_account", False),
+            ("channel_unavailable", None, False),
+        ]:
+            with self.subTest(code=code, reason=reason):
+                job = self.create(manager, str(uuid4()))
+                def handle(req):
+                    if req.method == "POST":
+                        return httpx.Response(503, json=dict(schema_version=1, error=dict(code=code, reason=reason)))
+                    return self.handle(req)
+                with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client):
+                    if rejected:
+                        manager._execute_channel(job)
+                        self.assertEqual(manager.tasks.get(job.task_id).error, reason)
+                    else:
+                        with self.assertRaises(httpx.HTTPStatusError):
+                            manager._execute_channel(job)
+                        self.assertEqual(manager.tasks.get(job.task_id).phase, "submitting")
+                with manager.tasks._get_conn() as conn:
+                    reserved = conn.execute("SELECT 1 FROM validation_admissions WHERE task_id=?", (job.task_id,)).fetchone()
+                    self.assertEqual(reserved is None, rejected)
 
     def test_account_changes_only_before_submission(self):
         manager = self.manager()
