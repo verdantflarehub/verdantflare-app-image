@@ -103,10 +103,12 @@ def normalize(params):
         raise ValueError("unsupported_parameter")
     if p["action"] == "edit" and not input_ids:
         raise ValueError("source_artifact_required")
-    p.setdefault("speed", "relax")
+    explicit_speed = p.get("speed") is not None
     if not p.get("model"):
         p["model"] = "midjourney-v8.2" if p["action"] == "edit" else DEFAULT_MIDJOURNEY_MODEL
     p = normalize_apimart_params(p)
+    if not explicit_speed:
+        p.pop("speed", None)
     account = p.get("channel_account_id")
     if account is not None and (not isinstance(account, str) or not re.fullmatch(r"default|acct_[0-9a-f]{8}", account)):
         raise ValueError("invalid_channel_account_id")
@@ -180,7 +182,8 @@ class MidjourneyChannel(ImageChannel):
         cfg, digest = validation_config()
         if (cap.get("execution_state") != "adapter_connected_unverified" or not digest
                 or value.get("first_validation_digest") != digest or project not in cfg["projectIds"]
-                or params["capability_id"] not in cfg["capabilities"] or params["speed"] != cfg["speed"]):
+                or params["capability_id"] not in cfg["capabilities"]
+                or (params.get("speed") is not None and params["speed"] != cfg["speed"])):
             raise ValueError("capability_not_supported")
         params.update(validation_run=True, first_validation_digest=digest, validation_max_calls=cfg["maxCalls"])
 

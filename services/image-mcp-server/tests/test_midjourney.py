@@ -61,7 +61,7 @@ class MidjourneyTests(unittest.TestCase):
         if req.method == "POST":
             self.posts += 1
             body = json.loads(req.content)
-            self.assertEqual(body["parameters"], dict(prompt="square", speed="relax", ar="1:1"))
+            self.assertEqual(body["parameters"], dict(prompt="square", ar="1:1"))
             self.assertTrue(body["validation_run"])
         if req.url.path.endswith("/result"):
             index = int(req.url.params["index"]) - 1
@@ -144,6 +144,8 @@ class MidjourneyTests(unittest.TestCase):
         self.assertTrue(v9_norm["thinking"])
         v82_norm = normalize(dict(prompt="legacy frame", action="generate", model="midjourney-v8.2"))
         self.assertEqual(v82_norm["capability_id"], "mj.v8_2.generate")
+        self.assertNotIn("speed", v82_norm)
+        self.assertEqual(normalize(dict(prompt="legacy frame", action="generate", model="midjourney-v8.2", speed="FAST"))["speed"], "fast")
         with self.assertRaises(ValueError):
             normalize(dict(prompt="legacy frame", action="generate", model="midjourney-v8.2", thinking=True))
 
