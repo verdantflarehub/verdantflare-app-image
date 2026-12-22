@@ -1812,6 +1812,7 @@
     .order-line fieldset>* {margin:4px;max-width:100%}
     .order-line {padding:12px;background:#8796a514;border-radius:10px;font-size:13px}
   </style>
+  <style>/* inline:creation.css */</style>
 </head>
 <body>
 
@@ -1851,7 +1852,10 @@
     <nav class="workspace-tabs tab-bar-row" id="mainTabs" aria-label="创作工作区导航">
       <div class="tabs-group" role="tablist">
         <button class="tab-item active" data-nav="tasks" role="tab" aria-selected="true">
-          <span class="tab-label">任务</span>
+          <span class="tab-label">我的作品</span>
+        </button>
+        <button class="tab-item" data-nav="studio" role="tab" aria-selected="false" hidden>
+          <span class="tab-label">创建与编辑</span>
         </button>
         <button class="tab-item" data-nav="models" role="tab" aria-selected="false">
           <span class="tab-label">模型</span>
@@ -1872,6 +1876,7 @@
     <!-- =======================================================================
          VIEW 1: TASKS WORKSPACE
          ======================================================================= -->
+    <section class="tab-view" id="view-studio" role="tabpanel" hidden><div id="creation"></div></section>
     <section class="tab-view active" id="view-tasks" role="tabpanel">
       <!-- Secondary toolbar, followed by status chips. -->
       <div class="market-toolbar">
@@ -2250,10 +2255,10 @@
       if (taskMatch) return '/tasks/' + taskMatch[1];
       if (s.includes('#')) {
         const hashNav = s.split('#')[1] || 'tasks';
-        if (hashNav === 'models' || hashNav === 'mcp') return '/' + hashNav;
+        if (['models', 'mcp', 'studio'].includes(hashNav)) return '/' + hashNav;
         return '/tasks';
       }
-      if (s === '/models' || s === '/mcp' || s === '/tasks') return s;
+      if (['/models', '/mcp', '/tasks', '/studio'].includes(s)) return s;
       return '/tasks';
     }
 
@@ -2678,12 +2683,24 @@
     }
 
     // Tab Navigation Logic
+    /* inline:creation.js */
+    const creator = isWujie && typeof mountCreation === 'function'
+      ? mountCreation(document.getElementById('creation'), {
+          call: body => wujieSDK.capabilities.call('image.creation', body),
+          blob: artifact => requestApi('/artifacts/' + artifact + '/content', {blob:true}),
+          works: () => switchView('tasks'),
+          detail: id => { switchView('tasks', false); void openInspector(id); }
+        }) : null;
+    if (creator) document.querySelector('#mainTabs [data-nav="studio"]').hidden = false;
+
     function switchView(targetNav, notifyStudio = true) {
       pendingDetailId = '';
       ++detailEpoch;
-      const valid = ['tasks', 'models', 'mcp'];
+      const valid = creator ? ['tasks', 'studio', 'models', 'mcp'] : ['tasks', 'models', 'mcp'];
       const nav = valid.includes(targetNav) ? targetNav : 'tasks';
-      const labels = { tasks: '任务', models: '模型', mcp: 'MCP' };
+      const labels = { tasks: '我的作品', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
+      if (nav === 'studio') creator.show();
+      else creator?.hide();
       const crumbEl = document.getElementById('crumbCurrent');
       if (crumbEl) crumbEl.textContent = labels[nav] || '任务';
 
@@ -2750,11 +2767,12 @@
       const cleanNoQuery = path.split('?')[0];
       const match = /^(?:\/dashboard)?\/tasks\/([a-zA-Z0-9_-]+)(?:#tasks)?$/.exec(cleanNoQuery);
       if (match) {
+        creator?.hide();
         pendingDetailId = match[1];
         if (activeTask?.id !== pendingDetailId) void openInspector(pendingDetailId, false);
         return;
       }
-      if (/^\/(tasks|models|mcp)$/.test(cleanNoQuery)) {
+      if (/^\/(tasks|studio|models|mcp)$/.test(cleanNoQuery)) {
         const nav = cleanNoQuery.slice(1);
         const tasksRoute = nav === 'tasks';
         if (tasksRoute && !pendingDetailId && !activeTask && document.getElementById('view-tasks').classList.contains('active')) return;
@@ -2763,7 +2781,7 @@
         else switchView(nav, false);
         return;
       }
-      if (/^\/dashboard(?:#(?:tasks|models|mcp))?$/.test(path)) {
+      if (/^\/dashboard(?:#(?:tasks|studio|models|mcp))?$/.test(path)) {
         const tasksRoute = !path.includes('#') || path.endsWith('#tasks');
         // Host acknowledgement must not cancel the return's pending scroll restore.
         if (tasksRoute && !pendingDetailId && !activeTask && document.getElementById('view-tasks').classList.contains('active')) return;
@@ -5754,6 +5772,7 @@
     function disposeDashboardResources() {
       if (disposed) return;
       closeHostPreview(); previewFocus.clear(); previewBlobs.clear();
+      creator?.hide();
       disposed = true; resetTaskQueryTransientState(); clearTimeout(taskActionStatusTimer); clearTimeout(taskSearchTimer); taskPageObserver?.disconnect(); cardThumbObserver?.disconnect(); clearInterval(taskPoll); if (liveDurationTimer) { clearInterval(liveDurationTimer); liveDurationTimer = null; } hostResizeObserver?.disconnect();
       stopWujieTheme?.(); stopWujieNav?.(); stopWujieContentPrefs?.(); stopWujieLife?.();
       for (const request of viewportRequests.values()) { clearTimeout(request.timer); request.resolve(0); }
@@ -5772,10 +5791,12 @@
         if (ev === 'hidden') {
           wujieHidden = true;
           syncLiveDurationTimer();
+          creator?.hide();
           closeHostPreview();
         } else if (ev === 'active') {
           wujieHidden = false;
           syncLiveDurationTimer();
+          if (document.getElementById('view-studio').classList.contains('active')) creator?.show();
           window.notifyHostHeight?.();
           void syncBackendTasks();
         } else if (ev === 'dispose') {

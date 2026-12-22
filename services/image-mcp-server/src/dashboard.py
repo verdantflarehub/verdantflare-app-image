@@ -78,6 +78,11 @@ def build_wujie_dashboard_bundle(
         raise ValueError("invalid_dashboard_app_version")
     entry_file = STATIC_HTML_PATH if html_path is None else html_path
     html_text = entry_file.read_text(encoding="utf-8").replace("\r\n", "\n")
+    if entry_file == STATIC_HTML_PATH:
+        # Materialize a single integrity-checked, offline Wujie entry.
+        for suffix in ("css", "js"):
+            source = entry_file.with_name("creation." + suffix).read_text(encoding="utf-8")
+            html_text = html_text.replace("/* inline:creation." + suffix + " */", source)
     html_bytes = html_text.encode("utf-8")
     files: dict[str, bytes] = {"index.html": html_bytes}
     index_payload = {
@@ -100,7 +105,7 @@ def build_wujie_dashboard_bundle(
             "sdkMajor": 1,
             "minimumSdkVersion": "1.1.0",
             "requiredCapabilities": ["app.request", "navigation.request"],
-            "optionalCapabilities": ["navigation.openApp"],
+            "optionalCapabilities": ["navigation.openApp", "image.creation"],
             "appApiPolicyRef": "image-mcp-dashboard-v1",
             "keepAlive": True,
         },

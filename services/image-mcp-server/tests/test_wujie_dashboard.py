@@ -82,6 +82,7 @@ class TestImageWujieDashboard(unittest.TestCase):
             self.assertEqual(decl["dashboard"]["sdkMajor"], 1)
             self.assertEqual(decl["dashboard"]["entryRef"], "dashboard/index.html")
             self.assertIn("navigation.openApp", decl["dashboard"]["optionalCapabilities"])
+            self.assertIn("image.creation", decl["dashboard"]["optionalCapabilities"])
 
             idx_resp = client.get("/internal/dashboard/index", headers=studio_headers)
             self.assertEqual(idx_resp.status_code, 200)
