@@ -1714,15 +1714,24 @@
       box-sizing: border-box !important;
     }
 
-    html[data-embedded="true"] .workspace-tabs {
-      border-bottom: 0.5px solid var(--line-strong) !important;
-      margin: 0 0 12px !important;
-    }
-
-    html[data-embedded="true"] .tab-item {
-      font-size: 14px !important;
-      padding: 0 0 8px !important;
-    }
+    html[data-embedded="true"] #mainTabs.media-head {margin:0 0 9px;padding:0 0 5px;height:auto}
+    #mainTabs.media-head .tab-tools {display:none}
+    #mainTabs:not(.media-head) .media-brand, #mainTabs:not(.media-head) .work-count {display:none}
+    .media-head {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 14px;min-height:42px;border-bottom:1px solid var(--line,#29322f);padding:0 0 5px;margin:0 0 9px}
+    .media-brand {display:flex;align-items:baseline;gap:12px;white-space:nowrap}
+    .media-brand strong {font-size:16px;letter-spacing:-.35px;font-weight:650;color:inherit}
+    .media-brand small {font-size:12px;color:var(--muted,#95a199)}
+    .media-head .media-tabs {display:flex;align-items:center;gap:2px;max-width:100%;padding:3px;border:1px solid var(--line,#2a322f);border-radius:10px;background:color-mix(in srgb,currentColor 5%,transparent);box-sizing:border-box;overflow:auto;margin:0}
+    .media-head .media-tabs .media-tab {display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;margin:0;padding:0 14px;height:30px;min-height:30px;line-height:1;border-radius:7px;box-shadow:none;font-size:12px;font-weight:500;white-space:nowrap;color:var(--muted,#99a59f);background:transparent;text-decoration:none;transition:background .16s,color .16s}
+    .media-head .media-tabs .media-tab:hover {background:color-mix(in srgb,currentColor 6%,transparent);color:inherit}
+    .media-head .media-tabs .media-tab.active,.media-new {color:#06241a;background:#34d6a2;font-weight:650}
+    .media-head .media-tabs .media-tab:focus-visible {outline:2px solid #36cfa4;outline-offset:-2px}
+    .media-tab .work-count {border-radius:12px;padding:3px 7px;background:rgb(0 0 0 / 12%);font:600 11px/1 ui-monospace,monospace}
+    .media-new {height:32px;padding:0 12px;border-radius:7px;font-size:12px;border:0;cursor:pointer;white-space:nowrap}
+    .media-new:hover {background:#54dfb3;color:#06241a}
+    .media-head[hidden],.media-head .media-tabs .media-tab[hidden],.media-new[hidden] {display:none!important}
+    @media(max-width:700px){.media-brand small{display:none}.media-head .media-tabs .media-tab{padding:0 9px}}
+    @media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1;padding:0 5px;gap:4px}}
 
     .market-toolbar + .filter-chips { margin-bottom: 10px; }
     @media (max-width: 1160px) {
@@ -1850,17 +1859,18 @@
 
     <!-- Sub-Navigation Horizontal Tabs (Tasks / Models / MCP) -->
     <nav class="workspace-tabs tab-bar-row" id="mainTabs" aria-label="创作工作区导航">
-      <div class="tabs-group" role="tablist">
-        <button class="tab-item active" data-nav="tasks" role="tab" aria-selected="true">
-          <span class="tab-label">我的作品</span>
+      <div class="media-brand"><strong>Image MCP</strong><small>图片生成与编辑</small></div>
+      <div class="tabs-group media-tabs" role="tablist">
+        <button class="media-tab tab-item active" data-nav="tasks" role="tab" aria-selected="true">
+          <span class="tab-label">我的作品</span><span class="work-count" id="workCount" hidden></span>
         </button>
-        <button class="tab-item" data-nav="studio" role="tab" aria-selected="false" hidden>
+        <button class="media-tab tab-item" data-nav="studio" role="tab" aria-selected="false" hidden>
           <span class="tab-label">创建与编辑</span>
         </button>
-        <button class="tab-item" data-nav="models" role="tab" aria-selected="false">
+        <button class="media-tab tab-item" data-nav="models" role="tab" aria-selected="false">
           <span class="tab-label">模型</span>
         </button>
-        <button class="tab-item" data-nav="mcp" role="tab" aria-selected="false">
+        <button class="media-tab tab-item" data-nav="mcp" role="tab" aria-selected="false">
           <span class="tab-label">MCP</span>
         </button>
       </div>
@@ -1897,6 +1907,7 @@
           </div>
           <button class="btn" id="btnCleanupZombies" type="button" disabled>清理</button>
           <button class="btn" id="btnRefreshTasks">刷新</button>
+          <button type="button" class="media-new" id="newImage" hidden>＋ 创建图片</button>
         </div>
       </div>
       <div class="filter-chips" role="group" aria-label="任务状态">
@@ -2691,7 +2702,13 @@
           works: () => switchView('tasks'),
           detail: id => { switchView('tasks', false); void openInspector(id); }
         }) : null;
-    if (creator) document.querySelector('#mainTabs [data-nav="studio"]').hidden = false;
+    if (creator) {
+      document.getElementById('mainTabs').classList.add('media-head');
+      document.querySelector('#mainTabs [data-nav="studio"]').hidden = false;
+      const createButton = document.getElementById('newImage');
+      createButton.hidden = false;
+      createButton.onclick = () => switchView('studio');
+    }
 
     function switchView(targetNav, notifyStudio = true) {
       pendingDetailId = '';
@@ -3246,6 +3263,9 @@
         btnCleanup.disabled = candidates.length === 0;
         btnCleanup.classList.toggle('amber-cleanup', candidates.some(isZombieTask));
       }
+      const badge = document.getElementById('workCount');
+      badge.textContent = String(Math.max(taskTotal, allTasks.length));
+      badge.hidden = taskLoadState === 'loading' && !allTasks.length;
       document.getElementById('taskSummary').textContent = `显示 ${filtered.length} / 已加载 ${allTasks.length} 项 · 共 ${taskTotal} 项`;
       const empty = filtered.length === 0;
       const state = taskLoadState === 'loading' ? 'loading' : taskLoadState === 'error' ? 'error' : empty ? 'empty' : 'ready';
