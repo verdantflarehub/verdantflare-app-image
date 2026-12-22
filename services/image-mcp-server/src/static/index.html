@@ -1733,6 +1733,15 @@
     @media(max-width:700px){.media-brand small{display:none}.media-head .media-tabs .media-tab{padding:0 9px}}
     @media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1;padding:0 5px;gap:4px}}
 
+    .media-head ~ #view-tasks .market-toolbar {padding-top:0;gap:8px}
+    .media-head ~ #view-tasks .toolbar-right {margin-left:auto;gap:7px;flex-wrap:wrap}
+    .media-head ~ #view-tasks .toolbar-filters {gap:8px}
+    @media(min-width:821px) {
+      .media-head ~ #view-tasks .toolbar-filter select {width:clamp(100px,10vw,150px);min-width:0;height:32px}
+      .media-head ~ #view-tasks .search-box {width:clamp(172px,16vw,220px);height:32px}
+      .media-head ~ #view-tasks .toolbar-filter {font-size:0;gap:0}
+      .media-head ~ #view-tasks .toolbar-filter select {font-size:12px}
+    }
     .market-toolbar + .filter-chips { margin-bottom: 10px; }
     @media (max-width: 1160px) {
       .toolbar-filters .search-box { width: 190px; }
