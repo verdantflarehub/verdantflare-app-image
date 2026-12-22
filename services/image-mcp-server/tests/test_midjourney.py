@@ -493,3 +493,38 @@ class MidjourneyTests(unittest.TestCase):
             manager.tasks.claim_task(bad_task.task_id)
             with self.assertRaisesRegex(ValueError, "source_integrity_failed"):
                 manager._execute_channel(TaskJob(bad_task.task_id, self.project, "midjourney", "edit", params))
+
+    def test_channel_queued_phase_and_transition_to_running(self):
+        import asyncio
+        manager = self.manager()
+        job = self.create(manager, "mj-queued-transition")
+        state = {"val": "queued"}
+        def handle(req):
+            if req.url.path == "/v1/capabilities":
+                return self.handle(req)
+            if req.url.path == "/v1/calls" or req.url.path.startswith("/v1/calls/by-idempotency/"):
+                return httpx.Response(200, json=dict(
+                    schema_version=1,
+                    call_id="call_1234abcd",
+                    account_id="default",
+                    accepted=False if state["val"] == "queued" else True,
+                    state=state["val"],
+                    outputs=[],
+                ))
+            return self.handle(req)
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client):
+            manager._execute_channel(job)
+            rec_queued = manager.tasks.get(job.task_id)
+            self.assertEqual(rec_queued.status, "running")
+            self.assertEqual(rec_queued.phase, "channel_queued")
+            initial_started = rec_queued.execution_started_at
+
+            state["val"] = "running"
+            high_cnt, low_cnt = asyncio.run(manager._collect_channels_once())
+            self.assertEqual(high_cnt, 1)
+            self.assertEqual(low_cnt, 0)
+            rec_running = manager.tasks.get(job.task_id)
+            self.assertEqual(rec_running.status, "running")
+            self.assertEqual(rec_running.phase, "channel_running")
+            self.assertIsNotNone(rec_running.execution_started_at)
+            self.assertGreaterEqual(rec_running.execution_started_at, initial_started)

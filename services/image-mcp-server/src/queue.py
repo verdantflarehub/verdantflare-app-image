@@ -1402,7 +1402,7 @@ class TaskQueueManager:
             if self._is_low_freq_reconcile_task(record, epoch):
                 if run_low_freq:
                     low_freq_targets.append(record)
-            elif record.phase in ('channel_running', 'collecting'):
+            elif record.phase in ('channel_queued', 'channel_running', 'collecting'):
                 high_freq_targets.append(record)
         if run_low_freq:
             self._last_low_freq_reconcile_at = mono

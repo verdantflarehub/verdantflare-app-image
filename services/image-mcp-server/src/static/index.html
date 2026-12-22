@@ -2971,10 +2971,14 @@
       return Number.isFinite(ms) ? ms : null;
     }
 
+    function isQueuedTask(task) {
+      return Boolean(task) && (task.status === 'queued' || (task.status === 'running' && task.phase === 'channel_queued'));
+    }
+
     function formatTaskDurationSlot(task, nowMs = Date.now()) {
       const status = task.status;
       const zombie = isZombieTask(task);
-      if (status === 'queued') {
+      if (isQueuedTask(task)) {
         const waitSec = task.createdAtMs != null ? Math.max(0, Math.floor((nowMs - task.createdAtMs) / 1000)) : 0;
         return { text: `排队 ${waitSec}s`, cls: 'is-live-queue', tableCls: 'queued', live: true };
       }
@@ -2998,10 +3002,10 @@
       const createdLabel = task.time || '—';
       const startedLabel = task.startedTime || '—';
       let waitLabel = '0.0s';
-      if (task.executionStartedAtMs != null && task.createdAtMs != null) {
-        waitLabel = `${Math.max(0, (task.executionStartedAtMs - task.createdAtMs) / 1000).toFixed(1)}s`;
-      } else if (task.status === 'queued' && task.createdAtMs != null) {
+      if (isQueuedTask(task) && task.createdAtMs != null) {
         waitLabel = `${Math.max(0, Math.floor((nowMs - task.createdAtMs) / 1000))}s（排队中）`;
+      } else if (task.executionStartedAtMs != null && task.createdAtMs != null) {
+        waitLabel = `${Math.max(0, (task.executionStartedAtMs - task.createdAtMs) / 1000).toFixed(1)}s`;
       }
       return `提交：${createdLabel} | 开始执行：${startedLabel} | 排队等待：${waitLabel}`;
     }
@@ -3250,8 +3254,10 @@
       const filtered = allTasks.filter(t => {
         if (currentFilter === "zombie") {
           if (!isZombieTask(t)) return false;
+        } else if (currentFilter === "queued") {
+          if (!isQueuedTask(t)) return false;
         } else if (currentFilter === "running") {
-          if (t.status !== "running" || isZombieTask(t)) return false;
+          if (t.status !== "running" || isZombieTask(t) || isQueuedTask(t)) return false;
         } else if (currentFilter !== "all" && t.status !== currentFilter) {
           return false;
         }
@@ -3262,7 +3268,8 @@
       });
 
       const zombieCount = allTasks.filter(isZombieTask).length;
-      const runningCount = allTasks.filter(t => t.status === "running" && !isZombieTask(t)).length;
+      const queuedCount = allTasks.filter(isQueuedTask).length;
+      const runningCount = allTasks.filter(t => t.status === "running" && !isZombieTask(t) && !isQueuedTask(t)).length;
       const failedCount = allTasks.filter(t => t.status === 'failed').length;
 
       document.getElementById("countAll").textContent = allTasks.length;
@@ -3272,7 +3279,7 @@
       if (countZombieEl) countZombieEl.textContent = zombieCount;
       const chipZombieEl = document.getElementById("chipZombie");
       if (chipZombieEl) chipZombieEl.classList.toggle("amber-chip", zombieCount > 0);
-      document.getElementById("countQueued").textContent = allTasks.filter(t => t.status === "queued").length;
+      document.getElementById("countQueued").textContent = queuedCount;
 
       document.getElementById('countFailed').textContent = failedCount;
       const btnCleanup = document.getElementById('btnCleanupZombies');
@@ -3316,7 +3323,7 @@
           </div>
         </div>
       `;
-      const tableMarkup = empty ? '' : `<table class="task-table"><thead><tr><th>任务 / 提示词</th><th>模型 × 渠道</th><th>输出规格 (模式 / 格式 / 比例 / 像素 / 大小)</th><th>状态</th><th class="task-table-secondary">耗时</th><th>操作</th></tr></thead><tbody>${filtered.map(t => { const slot = formatTaskDurationSlot(t); return `<tr data-row-task-id="${escapeHtml(t.id)}"><td><button data-open-task="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button><small>${escapeHtml(t.id)}</small></td><td><span class="identity-channel">${escapeHtml(t.model)} × ${channelLogo(t.engine || t.channelLabel)}${escapeHtml(t.channelLabel)}</span></td><td class="num" data-output-task="${escapeHtml(t.id)}">${escapeHtml(t.modeCode)} · ${escapeHtml(t.formatLabel)} · ${escapeHtml(t.aspectRatio)} · ${escapeHtml(t.resShort)} · ${escapeHtml(t.sizeLabel)}</td><td>${escapeHtml(t.phase === 'submission_unknown' ? '待核对' : t.phase === 'collect_retry' ? '回收中' : ({succeeded:'已完成',running:'生成中',queued:'排队中',failed:'已失败'}[t.status] || t.status))}${t.isNsfw ? ' <span class="tag-badge danger" style="margin-left:4px;">18+</span>' : ''}</td><td class="task-table-secondary num" title="${escapeHtml(buildDurationTooltip(t))}"><span class="table-dur-pill ${slot.tableCls}" data-table-duration="${escapeHtml(t.id)}">${escapeHtml(slot.text)}</span></td><td>${renderMoreMenu(escapeHtml(t.id), Boolean(t.isNsfw))}</td></tr>`; }).join('')}</tbody></table>`;
+      const tableMarkup = empty ? '' : `<table class="task-table"><thead><tr><th>任务 / 提示词</th><th>模型 × 渠道</th><th>输出规格 (模式 / 格式 / 比例 / 像素 / 大小)</th><th>状态</th><th class="task-table-secondary">耗时</th><th>操作</th></tr></thead><tbody>${filtered.map(t => { const slot = formatTaskDurationSlot(t); return `<tr data-row-task-id="${escapeHtml(t.id)}"><td><button data-open-task="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button><small>${escapeHtml(t.id)}</small></td><td><span class="identity-channel">${escapeHtml(t.model)} × ${channelLogo(t.engine || t.channelLabel)}${escapeHtml(t.channelLabel)}</span></td><td class="num" data-output-task="${escapeHtml(t.id)}">${escapeHtml(t.modeCode)} · ${escapeHtml(t.formatLabel)} · ${escapeHtml(t.aspectRatio)} · ${escapeHtml(t.resShort)} · ${escapeHtml(t.sizeLabel)}</td><td>${escapeHtml(t.phase === 'submission_unknown' ? '待核对' : t.phase === 'collect_retry' ? '回收中' : isQueuedTask(t) ? '排队中' : ({succeeded:'已完成',running:'生成中',queued:'排队中',failed:'已失败'}[t.status] || t.status))}${t.isNsfw ? ' <span class="tag-badge danger" style="margin-left:4px;">18+</span>' : ''}</td><td class="task-table-secondary num" title="${escapeHtml(buildDurationTooltip(t))}"><span class="table-dur-pill ${slot.tableCls}" data-table-duration="${escapeHtml(t.id)}">${escapeHtml(slot.text)}</span></td><td>${renderMoreMenu(escapeHtml(t.id), Boolean(t.isNsfw))}</td></tr>`; }).join('')}</tbody></table>`;
       if (tableMarkup !== lastTableMarkup) { taskTableContainer.innerHTML = tableMarkup; lastTableMarkup = tableMarkup; }
       if (empty) { galleryContainer.replaceChildren(); lastGalleryMarkup = ''; syncLiveDurationTimer(); return; }
       const markup = filtered.map(task => {
@@ -3330,9 +3337,9 @@
             ${cardThumbUrl ? `
               <img src="${cardThumbUrl}" alt="${t.title}" loading="lazy"/>
             ` : `
-              <div class="card-thumb-placeholder ${t.status === 'running' || (t.status === 'succeeded' && t.artifactId) ? 'pulse' : ''}">
+              <div class="card-thumb-placeholder ${(t.status === 'running' && !isQueuedTask(task)) || (t.status === 'succeeded' && t.artifactId) ? 'pulse' : ''}">
                 <div class="thumb-icon-wrap">
-                  ${t.status === 'running' || (t.status === 'succeeded' && t.artifactId) ? `
+                  ${(t.status === 'running' && !isQueuedTask(task)) || (t.status === 'succeeded' && t.artifactId) ? `
                     <svg class="thumb-spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                       <circle cx="12" cy="12" r="10" stroke-dasharray="32" stroke-dashoffset="12"></circle>
                     </svg>
@@ -3342,15 +3349,15 @@
                     <span style="font-size: 22px;">⏳</span>
                   `)}
                 </div>
-                <span class="thumb-status-text" title="${escapeHtml(t.error || '')}">${t.phase === 'submission_unknown' ? '提交结果待核对，请勿重提' : t.phase === 'collect_retry' ? '正在回收产物…' : t.status === 'running' ? (t.engine === 'grok' ? 'Grok 远端生成中…' : '图像生成中…') : (t.status === 'succeeded' && t.artifactId ? '加载画作中…' : (t.status === 'failed' ? ((/safety|prohibited/i).test(t.error || '') ? '上游安全策略拦截' : ((/no_image_returned/i).test(t.error || '') ? '上游未返回图像产物' : '任务执行失败')) : '排队调度中…'))}</span>
+                <span class="thumb-status-text" title="${escapeHtml(t.error || '')}">${t.phase === 'submission_unknown' ? '提交结果待核对，请勿重提' : t.phase === 'collect_retry' ? '正在回收产物…' : t.phase === 'channel_queued' ? '渠道排队中…' : t.status === 'running' ? (t.engine === 'grok' ? 'Grok 远端生成中…' : '图像生成中…') : (t.status === 'succeeded' && t.artifactId ? '加载画作中…' : (t.status === 'failed' ? ((/safety|prohibited/i).test(t.error || '') ? '上游安全策略拦截' : ((/no_image_returned/i).test(t.error || '') ? '上游未返回图像产物' : '任务执行失败')) : '排队调度中…'))}</span>
               </div>
             `}
             <div class="card-top-badges">
               <span class="service" title="模型 × 渠道：${t.modelShort} × ${t.channelLabel}">${t.modelShort} × ${chLogo}${t.channelLabel}</span>
               <span style="display:inline-flex;align-items:center;gap:6px;">
                 ${t.isNsfw ? '<span class="tag-badge danger" title="18+ 分级标记">18+</span>' : ''}
-                <span class="tag-badge ${t.status === 'succeeded' ? 'accent' : (t.status === 'running' ? 'amber' : (t.status === 'failed' ? 'danger' : ''))}">
-                  ${t.phase === 'submission_unknown' ? '待核对' : t.phase === 'collect_retry' ? '回收中' : t.status === 'succeeded' ? '已完成' : (t.status === 'running' ? '生成中' : (t.status === 'failed' ? '已失败' : '排队中'))}
+                <span class="tag-badge ${t.status === 'succeeded' ? 'accent' : (t.status === 'running' && !isQueuedTask(task) ? 'amber' : (t.status === 'failed' ? 'danger' : ''))}">
+                  ${t.phase === 'submission_unknown' ? '待核对' : t.phase === 'collect_retry' ? '回收中' : isQueuedTask(task) ? '排队中' : t.status === 'succeeded' ? '已完成' : (t.status === 'running' ? '生成中' : (t.status === 'failed' ? '已失败' : '排队中'))}
                 </span>
               </span>
             </div>
@@ -4033,10 +4040,10 @@
         delete resultImg.dataset.zoomImg;
         if (stagePlaceholder) {
           stagePlaceholder.hidden = false;
-          stagePlaceholder.classList.toggle('pulse', task.status === 'running' || (done && Boolean(task.artifactId)));
+          stagePlaceholder.classList.toggle('pulse', (task.status === 'running' && !isQueuedTask(task)) || (done && Boolean(task.artifactId)));
         }
         if (stagePlaceholderText) {
-          stagePlaceholderText.textContent = selected ? '加载画作中…' : task.status === 'running' ? '图像生成中…' : done ? '任务未提供图像产物' : fail ? '生成失败' : '排队调度中…';
+          stagePlaceholderText.textContent = selected ? '加载画作中…' : task.phase === 'channel_queued' ? '渠道排队中…' : task.status === 'running' ? '图像生成中…' : done ? '任务未提供图像产物' : fail ? '生成失败' : '排队调度中…';
         }
         if (btnDownload) {
           btnDownload.removeAttribute('href');
@@ -4118,9 +4125,11 @@
       const techGrid = document.getElementById('inspTechGrid');
       if (techGrid) {
         const slot = formatTaskDurationSlot(task);
-        const waitText = (task.executionStartedAtMs != null && task.createdAtMs != null)
-          ? `${Math.max(0, (task.executionStartedAtMs - task.createdAtMs) / 1000).toFixed(1)}s`
-          : (task.status === 'queued' && task.createdAtMs != null ? `${Math.max(0, Math.floor((Date.now() - task.createdAtMs) / 1000))}s（排队中）` : '0.0s');
+        const waitText = isQueuedTask(task) && task.createdAtMs != null
+          ? `${Math.max(0, Math.floor((Date.now() - task.createdAtMs) / 1000))}s（排队中）`
+          : (task.executionStartedAtMs != null && task.createdAtMs != null
+            ? `${Math.max(0, (task.executionStartedAtMs - task.createdAtMs) / 1000).toFixed(1)}s`
+            : '0.0s');
         techGrid.innerHTML = `
           <span>任务 ID</span><span><code>${escapeHtml(task.id)}</code></span>
           <span>模型 × 渠道</span><span class="identity-channel"><strong>${escapeHtml(task.model)}</strong> ${task.modelId && task.modelId !== task.model ? `<code>${escapeHtml(task.modelId)}</code> ` : ''}× ${channelLogo(task.engine || task.channelLabel)}${escapeHtml(task.channelLabel)}</span>

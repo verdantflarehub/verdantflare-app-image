@@ -1446,6 +1446,7 @@ class TaskStore:
         phase: str | None = None,
         *,
         expected_status: str | None = None,
+        reset_execution_started: bool = False,
     ) -> TaskRecord:
         self.ensure_ready()
         with self._get_conn() as conn:
@@ -1474,14 +1475,24 @@ class TaskStore:
                 except (TypeError, ValueError, OverflowError):
                     pass
 
-            conn.execute(
-                """
-                UPDATE tasks
-                SET status = ?, updated_at = ?, artifact_id = ?, error = ?, duration_seconds = ?, phase = ?
-                WHERE task_id = ?
-                """,
-                (status, now, current_art, current_err, current_dur, phase if phase is not None else row["phase"], task_id),
-            )
+            if reset_execution_started:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, updated_at = ?, execution_started_at = ?, artifact_id = ?, error = ?, duration_seconds = ?, phase = ?
+                    WHERE task_id = ?
+                    """,
+                    (status, now, now, current_art, current_err, current_dur, phase if phase is not None else row["phase"], task_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, updated_at = ?, artifact_id = ?, error = ?, duration_seconds = ?, phase = ?
+                    WHERE task_id = ?
+                    """,
+                    (status, now, current_art, current_err, current_dur, phase if phase is not None else row["phase"], task_id),
+                )
             conn.commit()
             updated_row = conn.execute(
                 "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?",

@@ -283,7 +283,18 @@ class MidjourneyChannel(ImageChannel):
                 tasks.update_status(job.task_id, "failed", phase="failed", error=value.get("reason_code") or "channel_rejected")
                 return
             if value["state"] != "succeeded" or value["accepted"] is not True:
-                tasks.update_status(job.task_id, "running", phase="submission_unknown" if value["state"] == "acceptance_unknown" else "channel_running")
+                if value["state"] == "acceptance_unknown":
+                    next_phase = "submission_unknown"
+                elif value["state"] == "queued":
+                    next_phase = "channel_queued"
+                else:
+                    next_phase = "channel_running"
+                tasks.update_status(
+                    job.task_id,
+                    "running",
+                    phase=next_phase,
+                    reset_execution_started=(rec.phase == "channel_queued" and next_phase == "channel_running"),
+                )
                 return
             tasks.update_status(job.task_id, "running", phase="collecting")
             outputs = value.get("outputs")
