@@ -977,14 +977,31 @@ class TaskStore:
             conn.execute("UPDATE channel_output_receipts SET state='committed',artifact_id=?,content_ref=?,updated_at=CURRENT_TIMESTAMP WHERE task_id=? AND candidate_index=? AND state!='committed'", (artifact_id, json.dumps(content_ref), task_id, index))
 
     def channel_outputs_complete(self, task_id, expected):
+        now = datetime.now(timezone.utc).isoformat()
         with self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute("SELECT * FROM channel_output_receipts WHERE task_id=? ORDER BY candidate_index", (task_id,)).fetchall()
             if len(rows) != expected or any(r["state"] != "committed" or r["candidate_index"] != i for i, r in enumerate(rows)):
                 raise ValueError("artifact_partial")
-            params = json.loads(conn.execute("SELECT request_params FROM tasks WHERE task_id=?", (task_id,)).fetchone()[0])
+            task_row = conn.execute(
+                "SELECT request_params, duration_seconds, execution_started_at FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            params = json.loads(task_row["request_params"])
             params["metadata"] = dict(extra_artifact_ids=[r["artifact_id"] for r in rows[1:]], candidates=[{k: r[k] for k in ("candidate_index", "artifact_id", "sha256", "width", "height")} for r in rows])
-            conn.execute("UPDATE tasks SET artifact_id=?,status='completed',phase='completed',error='',request_params=?,updated_at=? WHERE task_id=? AND status='running'", (rows[0]["artifact_id"], json.dumps(params), datetime.now(timezone.utc).isoformat(), task_id))
+            current_dur = float(task_row["duration_seconds"] or 0.0)
+            if not current_dur:
+                try:
+                    started = datetime.fromisoformat(task_row["execution_started_at"])
+                    ended = datetime.fromisoformat(now)
+                    if started.utcoffset() is not None and ended >= started:
+                        current_dur = (ended - started).total_seconds()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            conn.execute(
+                "UPDATE tasks SET artifact_id=?,status='completed',phase='completed',error='',duration_seconds=?,request_params=?,updated_at=? WHERE task_id=? AND status='running'",
+                (rows[0]["artifact_id"], current_dur, json.dumps(params), now, task_id),
+            )
         self.notify_task_updated(task_id)
 
     def record_task_output(

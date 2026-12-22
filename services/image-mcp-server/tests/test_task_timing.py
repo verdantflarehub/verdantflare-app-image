@@ -191,6 +191,30 @@ class TaskTimingTests(unittest.TestCase):
                 'claimed',
             )
 
+    def test_midjourney_channel_outputs_complete_records_duration(self):
+        task = self.create('mj-dur', engine='midjourney')
+        with self.at(10):
+            self.assertEqual(
+                self.store.try_claim_task(task.task_id, engine='midjourney', max_inflight=4),
+                'claimed',
+            )
+        outputs = [
+            {'index': i + 1, 'sha256': f'{i:064x}', 'mime': 'image/png', 'width': 1024, 'height': 1024}
+            for i in range(4)
+        ]
+        self.store.channel_outputs_prepare(task.task_id, 'call_01', outputs)
+        for i, out in enumerate(outputs):
+            self.store.channel_output_prepare(task.task_id, 'call_01', i, out)
+            self.store.channel_output_commit(task.task_id, i, f'art-mj-{i}', {'artifact_id': f'a-{i}'})
+        with self.at(55):
+            self.store.channel_outputs_complete(task.task_id, 4)
+        completed = self.store.get(task.task_id)
+        self.assertEqual(completed.status, 'completed')
+        self.assertEqual(completed.duration_seconds, 45)
+        with self.at(90):
+            self.store.channel_outputs_complete(task.task_id, 4)
+        self.assertEqual(self.store.get(task.task_id).duration_seconds, 45)
+
 
 if __name__ == '__main__':
     unittest.main()
