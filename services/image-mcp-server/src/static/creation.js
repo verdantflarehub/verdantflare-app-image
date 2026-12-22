@@ -1,7 +1,45 @@
 // Application-local Wujie panel. All authority and task IDs come from the
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
-function mountCreation(root, { call, blob, detail, works }) {
+function mountCreation(root, { call, blob, detail }) {
   const video = false
+  // CSS allocates spare height. The handle adds a minimum only; it never pins
+  // the rest of the form or prevents a larger viewport from filling the panel.
+  function fitWritingArea(input) {
+    const grip = input.ownerDocument.createElement('button')
+    grip.type = 'button'
+    grip.className = 'write-grip'
+    grip.title = '拖动或用上下键调整高度，双击或按 Home 恢复自适应'
+    grip.setAttribute('aria-label', grip.title)
+    input.classList.add('write-main')
+    input.after(grip)
+    let drag
+    const resize = height => {
+      const value = Math.min(3000, Math.round(height))
+      if (value <= 96) input.style.removeProperty('--write-min')
+      else input.style.setProperty('--write-min', value + 'px')
+      grip.textContent = value > 96 ? '恢复自适应' : ''
+    }
+    grip.onpointerdown = event => {
+      if (event.button !== 0) return
+      drag = { start: event.clientY, height: input.offsetHeight }
+      grip.setPointerCapture(event.pointerId)
+    }
+    grip.onpointermove = event => {
+      if (drag && Math.abs(event.clientY - drag.start) > 3) {
+        drag.moved = true
+        resize(drag.height + event.clientY - drag.start)
+      }
+    }
+    grip.onlostpointercapture = () => { drag = null }
+    grip.onpointerup = () => { if (drag && !drag.moved) resize(0) }
+    grip.ondblclick = () => resize(0)
+    grip.onkeydown = e => {
+      if (['ArrowDown','ArrowUp','Home','Enter',' '].includes(e.key)) {
+        e.preventDefault()
+        resize(e.key === 'ArrowDown' ? input.offsetHeight + 48 : e.key === 'ArrowUp' ? input.offsetHeight - 48 : 0)
+      }
+    }
+  }
   const noun = video ? '视频' : '图片'
   const $ = selector => root.querySelector(selector)
   const node = (tag, text = '', cls = '') => {
@@ -22,14 +60,14 @@ function mountCreation(root, { call, blob, detail, works }) {
   root.classList.add('cr-studio')
   root.innerHTML = `
    <form class="cr-form">
-     <div class="cr-fields">
+     <div class="cr-fields writing-stack">
        <div class="cr-row"><strong>` + noun + `生成</strong><span class="cr-space">个人创作空间</span></div>
        <div class="cr-mode"></div>
        ` + title(1,'服务商') + `<div class="cr-choices cr-providers"></div>
        ` + title(2,'模型','<button type="button" class="cr-search">搜索</button>') + `
-       <input type="search" aria-label="搜索模型" placeholder="搜索服务商或模型" hidden>
+       <input type="search" aria-label="搜索模型" placeholder="搜索服务商、模型或渠道" hidden>
        <div class="cr-models"></div>
-       ` + title(3,'提示','<output>0 / 2000</output>') + `
+       ` + title(3,'渠道') + `<div class="cr-choices cr-channels"></div><div class="cr-operations"></div>` + title(4,'提示','<output>0 / 2000</output>') + `
        <textarea aria-label="提示" maxlength="2000" required></textarea>
        <div class="cr-reference"></div><div class="cr-options"></div>
        <div class="cr-alert" role="status"></div>
@@ -39,7 +77,6 @@ function mountCreation(root, { call, blob, detail, works }) {
    </form>
    <div class="cr-right">
      <div class="cr-row"><strong class="cr-name">创作预览</strong>
-       <button type="button" class="cr-works">我的作品</button>
        <button type="button" class="cr-refresh" aria-label="刷新历史">↻</button>
      </div>
      <div class="cr-stage" aria-live="polite"></div>
@@ -57,17 +94,44 @@ function mountCreation(root, { call, blob, detail, works }) {
   let ref = null, editing = false
   const success = s => ['completed','succeeded','partial'].includes(s)
   const phase = s => success(s) ? '已完成' : ['canceled','cancelled','failed'].includes(s) ? '已停止' : '进行中'
-  const name = m => (m.label === m.model ? ({
-    'moss-image':'MOSS Image', 'h3-fasth3':'MiniMax H3 · FastH3', 'h3-singularity':'MiniMax H3 · Singularity',
-    'midjourney': m.model.replace('midjourney-', 'MJ ').toUpperCase()
-  })[m.path] : m.label) || m.model
-  const provider = m => ({'h3-fasth3':'MiniMax', 'h3-singularity':'MiniMax',
-    'moss-image':'MOSS',midjourney:'Midjourney'})[m.path] || m.provider
+  // Family names are for grouping only. Keep execution keys case-sensitive.
+  const via = m => ({
+    'h3-fasth3':'本地','h3-singularity':'本地','moss-image':'本地', comfyui:'本地',
+    midjourney:'Midjourney',apimart:'APIMart',fal:'fal.ai',higgsfield:'Higgsfield',
+    'google-flow':'Google Flow',google:'Google AI Studio',gemini:'Google AI Studio',
+    codex:'ChatGPT',grok:'Grok',jimeng:'即梦'
+  })[m.path] || m.path
+  function family(m) {
+    const id = m.model.toLowerCase()
+    if (/^midjourney-/.test(id)) return id.replace('midjourney-','').replace('niji-','Niji ').replace(/^v/,'MJ V')
+    if (/^minimax[\/_-]h3/.test(id)) return /h3[-_/]max/.test(id) ? 'MiniMax H3 Max' : 'MiniMax H3'
+    if (/^seedance|^bytedance\/seedance/.test(id)) return id.replace(/.*seedance[-_]/,'Seedance ').replace(/(\d)_(\d)/,'$1.$2').replace(/-reference-to-video$/,'').replaceAll('_',' ')
+    return ({'moss-image':'MOSS Image'})[m.path] ||
+      ({nano2:'Nano Banana 2',nano21:'Nano Banana 2.1','nano-pro':'Nano Banana Pro',nano3:'Nano Banana 3'})[id] ||
+      m.label.split(' · ')[0].replaceAll('_',' ')
+  }
+  function provider(m) {
+    const source = (m.model+' '+family(m)).toLowerCase()
+    for (const [rx, brand] of [[/midjourney/,'Midjourney'],[/minimax/,'MiniMax'],[/seedance/,'字节跳动'],
+      [/grok/,'Grok'],[/kling/,'可灵'],[/moss/,'MOSS'],[/gemini|veo|nano|omni/,'Google'],[/gpt-image/,'OpenAI'],
+      [/happy.wan|wan3/,'万相']]) if (rx.test(source)) return brand
+    return m.provider || via(m)
+  }
+  const identity = m => JSON.stringify([m.path,m.model,m.endpoint,m.capability,m.operation])
+  const adapters = $('.cr-channels'), operations = $('.cr-operations')
+  const drafts = new Map()
+  let loading = false
+  const status = m => m.personalBlockers.length ? m.personalBlockers[0].split(' · ')[0] :
+    m.nativeCandidates ? '一次生成 4 张' : m.readiness === 'scaled_to_zero' ? '按需唤醒' : '可用'
+  const labels = {generate:'文生图',edit:'参考编辑',text_to_video:'文生视频',image_to_video:'图生视频',
+    first_last_frame_to_video:'首尾帧',reference_to_video:'参考生视频',lip_sync:'对口型',reference:'参考生视频'}
+  const opName = m => ({'h3-fasth3':'FastH3','h3-singularity':'Singularity'})[m.path] ||
+    labels[m.operation] || m.label.split(' · ')[1] || m.operation || m.model
+  fitWritingArea(prompt)
   prompt.placeholder = video ? '描述主体动作、运镜和环境变化…' : '描述画面、光线和构图…'
-  prompt.oninput = () => { $('output').textContent = prompt.value.length + ' / 2000'; check() }
-  $('.cr-works').onclick = works
+  prompt.oninput = () => { $('output').textContent = prompt.value.length + ' / ' + prompt.maxLength; check() }
   $('.cr-refresh').onclick = () => reload()
-  $('select').onchange = () => history()
+  $('.cr-recent select').onchange = () => history()
   $('.cr-search').onclick = () => {
     query.hidden = !query.hidden
     if (!query.hidden) query.focus()
@@ -77,33 +141,94 @@ function mountCreation(root, { call, blob, detail, works }) {
 
   function check() {
     const blocked = !model || model.personalBlockers.length || ((video || editing) && !ref)
-    submit.disabled = !!(blocked || sending || !prompt.value.trim() || intent && !current ||
+    submit.disabled = !!(blocked || loading || prompt.value.length > prompt.maxLength || sending || !prompt.value.trim() || intent && !current ||
       model?.budgetUnit && !(Number(draft.budgetLimit) > 0))
     submit.textContent = sending ? '正在提交…' : '生成' + noun
     $('footer span').textContent = [draft.aspectRatio, draft.resolution || draft.qualityProfile,
-      video ? draft.durationSeconds + ' 秒' : model && (model.nativeCandidates || 1) + ' 张'].filter(Boolean).join(' · ')
+      video ? (draft.durationSeconds && draft.durationSeconds + ' 秒') : model && !model.personalBlockers.length && (model.nativeCandidates || 1) + ' 张'].filter(Boolean).join(' · ')
   }
 
   function drawMenu() {
+    if (!model || !menu.length) return
     const list = [...new Set(menu.map(provider))]
     providers.replaceChildren()
     const visible = expand ? list : [...new Set([...list.slice(0, 3), provider(model)])]
+    const best = list => list.find(m => !m.personalBlockers.length && !m.budgetUnit) ||
+      list.find(m => !m.personalBlockers.length) || list[0]
     for (const p of visible) providers.append(btn(p, () => {
       query.value = ''
-      choose(menu.find(m => provider(m) === p && !m.personalBlockers.length) || menu.find(m => provider(m) === p))
+      if (provider(model) !== p) switchTo(best(menu.filter(m => provider(m) === p)))
+      else drawMenu()
     }, provider(model) === p))
     if (list.length > 3) providers.append(btn(expand ? '收起' : '更多', () => { expand = !expand; drawMenu() }))
     const term = query.value.trim().toLowerCase()
+    const subset = menu.filter(m => term ? [family(m),provider(m),m.model,via(m),opName(m),m.endpoint,m.path]
+      .join(' ').toLowerCase().includes(term) : provider(m) === provider(model))
     models.replaceChildren()
-    for (const m of menu.filter(m => term ? [name(m),provider(m),m.model].join(' ').toLowerCase().includes(term)
-        : provider(m) === provider(model))) {
-      const b = btn(name(m), () => choose(m), m === model)
-      b.append(node('span', m.personalBlockers.length ? '未就绪' : m.nativeCandidates ? '一次生成 4 张' :
-        m.readiness === 'scaled_to_zero' ? '按需唤醒' : '可用'))
-      b.title = m.personalBlockers.join(' · ') || m.model
+    const grouped = new Map()
+    for (const row of subset) {
+      const key = [provider(row),family(row)].join(':')
+      if (!grouped.has(key)) grouped.set(key,[])
+      grouped.get(key).push(row)
+    }
+    for (const group of grouped.values()) {
+      const m = best(group)
+      const linked = new Set(group.map(via))
+      const b = btn(family(m), () => {
+        query.value = ''
+        if (group.includes(model)) drawMenu()
+        else switchTo(m)
+      }, group.includes(model))
+      b.append(node('span',linked.size > 1 ? linked.size + ' 个渠道' : status(m)))
+      b.title = [...linked].join(' · ')
       models.append(b)
     }
-    if (!models.children.length) models.append(node('span','没有匹配的模型'))
+    if (!models.children.length) models.append(node('span','没有匹配的模型或渠道'))
+    const siblings = menu.filter(m => provider(m) === provider(model) && family(m) === family(model))
+    const paths = [...new Set(siblings.map(via))]
+    adapters.replaceChildren()
+    for (const path of paths) {
+      const rows = siblings.filter(m => via(m) === path)
+      const b = paths.length === 1 ? node('span',path,'cr-fixed') : btn(path, () => {
+        if (!rows.includes(model)) switchTo(best(rows))
+      },via(model) === path)
+      b.title = status(best(rows))
+      adapters.append(b)
+    }
+    operations.replaceChildren()
+    const modes = siblings.filter(m => via(m) === via(model))
+    if (modes.length > 1) {
+      const select = node('select')
+      select.setAttribute('aria-label',via(model) === '本地' ? '执行引擎' : '操作')
+      for (const m of modes) {
+        const option = node('option',opName(m) + ' · ' + status(m))
+        option.selected = m === model
+        option.value = identity(m)
+        select.append(option)
+      }
+      select.onchange = () => {
+        const next = modes[select.selectedIndex]
+        select.value = identity(model)
+        switchTo(next)
+      }
+      operations.append(select)
+    }
+  }
+  function changeRoute(next) {
+    choose(next)
+    void reload(false)
+  }
+  function switchTo(next) {
+    if (sending || !next || identity(next) === identity(model)) return
+    const incompatible = ref && (!next.acceptsUpload || next.personalBlockers.length)
+    if (!incompatible) return changeRoute(next)
+    const dialog = node('dialog','','cr-picker')
+    dialog.append(node('strong','新渠道不支持当前参考图'),
+      node('p','切换将移除参考图，提示词会保留。'),
+      btn('取消',()=>dialog.close()),btn('移除并切换',()=>{dialog.close();ref=null;editing=false;changeRoute(next)}))
+    root.append(dialog)
+    dialog.onclose = () => dialog.remove()
+    dialog.showModal()
   }
   function choices(index, label, key, values) {
     const wrap = node('div')
@@ -123,14 +248,21 @@ function mountCreation(root, { call, blob, detail, works }) {
         icon.style.height = 12 * Math.min(1,ratio[1]/ratio[0]) + 'px'
         b.prepend(icon)
       }
-      row.append(b)
+      if (values.length === 1) row.append(node('span', b.textContent,'cr-fixed'))
+      else row.append(b)
     }
     wrap.append(row)
     return wrap
   }
   function reference() {
     const wrap = $('.cr-reference')
-    wrap.innerHTML = title(4,video ? '起始图' : '参考图',video || editing ? '需要 1 张' : '可选 · 1 张')
+    wrap.replaceChildren()
+    $('.cr-mode').replaceChildren()
+    if (model.personalBlockers.length) {
+      wrap.append(node('span', [model.summary,model.endpoint].filter(Boolean).join(' · ') || model.model))
+      return
+    }
+    wrap.innerHTML = title(5,video ? '起始图' : '参考图',video || editing ? '需要 1 张' : '可选 · 1 张')
     if (!video) {
       const mode = $('.cr-mode')
       mode.replaceChildren(...['创建','参考编辑'].map((t,i) => {
@@ -186,25 +318,34 @@ function mountCreation(root, { call, blob, detail, works }) {
     selectTab(model.acceptsUpload ? 0 : 2)
   }
   function choose(m) {
-    if (model?.model !== m.model || model.path !== m.path) { ref = null; draft = {}; editing = false }
+    const previous = model
+    if (previous) drafts.set(identity(previous), draft)
+    const saved = drafts.get(identity(m))
+    const compatible = draft.aspectRatio
+    draft = {}
     model = m
-    $('.cr-name').textContent = name(m)
+    prompt.maxLength = m.promptLimit || 2000
+    $('output').textContent = prompt.value.length + ' / ' + prompt.maxLength
+    $('.cr-name').textContent = [family(m), via(m), opName(m) !== m.model && opName(m) !== '文生图' && opName(m)].filter(Boolean).join(' · ')
     drawMenu()
     reference()
     const rows = $('.cr-options')
     rows.replaceChildren()
     const option = (n, t, key, values) => {
-      if (!values.includes(draft[key])) draft[key] = values[0]
+      const old = saved?.[key] ?? (key === 'aspectRatio' ? compatible : draft[key])
+      if (values.length) draft[key] = values.includes(old) ? old : values[0]
       if (values.length) rows.append(choices(n,t,key,values))
     }
-    option(5,'宽高比','aspectRatio',m.aspectRatios)
+    option(6,'宽高比','aspectRatio',m.aspectRatios)
     if (video) {
-      option(6,'输出规格','qualityProfile',m.qualityProfiles)
+      if(m.resolutions.length) option(7,'分辨率','resolution',m.resolutions)
+      option(7,'输出规格','qualityProfile',m.qualityProfiles)
       if (m.seconds) {
         const { minimum:min,maximum:max } = m.seconds
         const durations = [...new Set([min,5,10,15,max].filter(v=>v>=min && v<=max))]
         if (!draft.durationSeconds && durations.includes(5)) draft.durationSeconds = 5
-        option(7,'时长','durationSeconds',durations)
+        if (saved?.durationSeconds >= min && saved.durationSeconds <= max && !durations.includes(saved.durationSeconds)) durations.push(saved.durationSeconds)
+        option(8,'时长','durationSeconds',durations)
         if (max-min+1 > durations.length) {
           const input = node('input')
           Object.assign(input,{type:'range',min,max,step:1,value:draft.durationSeconds})
@@ -220,6 +361,7 @@ function mountCreation(root, { call, blob, detail, works }) {
         }
       }
     } else if (m.budgetUnit) {
+      if (saved?.budgetLimit) draft.budgetLimit = saved.budgetLimit
       const label = node('label','GPU 分钟上限 · Relax · 4 张候选')
       const input = node('input')
       Object.assign(input,{type:'number',step:0.0001,min:0.0001,max:99999,placeholder:'需要显式设置预算',value:draft.budgetLimit || ''})
@@ -227,7 +369,12 @@ function mountCreation(root, { call, blob, detail, works }) {
       label.append(input)
       rows.append(label)
     } else {
-      option(6,'分辨率','resolution',m.resolutions)
+      option(7,'分辨率','resolution',m.resolutions)
+    }
+    if (previous && (!m.acceptsUpload || m.personalBlockers.length) && ref) {
+      ref = null
+      editing = false
+      reference()
     }
     alert.textContent = m.personalBlockers.join(' · ')
     check()
@@ -258,7 +405,7 @@ function mountCreation(root, { call, blob, detail, works }) {
   }
   function missing() {
     message('暂未取得回执','请先查回原任务，不会自动重新提交。')
-    bar.replaceChildren(btn('查回原任务',()=>recover(intent)),btn('查看作品',works))
+    bar.replaceChildren(btn('查回原任务',()=>recover(intent)))
     check()
   }
 
@@ -384,7 +531,7 @@ function mountCreation(root, { call, blob, detail, works }) {
         list.append(btn('查回未确认任务',()=>recover(item.intentId)))
       }
       for(const task of page.tasks) {
-        if ($('select').value && phase(task.status)!==$('select').value) continue
+        if ($('.cr-recent select').value && phase(task.status)!==$('.cr-recent select').value) continue
         const link=page.intents.find(r=>r.taskId===task.taskId)
         const b=btn(states[task.status] || phase(task.status),()=>link?recover(link.intentId):detail(task.taskId),task.taskId===current?.taskId)
         b.append(node('span',task.taskId.slice(-8)))
@@ -408,7 +555,7 @@ function mountCreation(root, { call, blob, detail, works }) {
     check()
     message('正在准备任务',ref?'核对参考图与生成规格':'核对模型与生成规格',true)
     try {
-      const row=await call({action:'submit',intentId:intent,model:model.model,path:model.path,
+      const row=await call({action:'submit',intentId:intent,revision:model.revision,model:model.model,path:model.path,
         prompt:prompt.value.trim(),...draft,...(ref?{reference:ref}:{})})
       await update(row,serial)
     } catch {
@@ -429,23 +576,39 @@ function mountCreation(root, { call, blob, detail, works }) {
       if(active) void history()
     }
   }
-  async function reload() {
+  async function reload(refreshHistory = true) {
     const version=++catalogVersion
-    void history(true)
+    loading = true
+    check()
+    if (refreshHistory) void history(true)
     try {
       const items=await call({action:'catalog'})
       if (!active || version!==catalogVersion) return
       if(!items.length) throw Error('NO_OPTIONS')
-      menu=items
-      choose(menu.find(m=>m.path===model?.path && m.model===model.model) ||
-        menu.find(m=>!m.personalBlockers.length && !m.budgetUnit) ||
-        menu.find(m=>!m.personalBlockers.length) || menu[0])
+      const unique = new Map()
+      for (const row of items) {
+        const modes = row.personalBlockers.length && row.operations?.length && (video || !row.operations.includes('generate')) ? row.operations : [row.mode]
+        for (const operation of modes) {
+          const m = {...row, operation}
+          unique.set(identity(m),m)
+        }
+      }
+      menu = [...unique.values()].sort((a,b) => Number(!!a.personalBlockers.length)-Number(!!b.personalBlockers.length))
+      loading = false
+      const next = model && menu.find(m => identity(m) === identity(model))
+      if (model && !next) {
+        model.personalBlockers = ['此渠道已下线，请手动选择其他渠道']
+        model.acceptsUpload = false
+        menu.push(model)
+      }
+      choose(next || model || menu.find(m=>!m.personalBlockers.length && !m.budgetUnit) || menu[0])
     } catch (error) {
       if(version!==catalogVersion) return
-      model=null
+      loading=true
       submit.disabled=true
-      for (const el of [providers,models,$('.cr-options'),$('.cr-reference'),$('.cr-mode')]) el.replaceChildren()
+      for (const el of [providers,models,adapters,operations,$('.cr-options'),$('.cr-reference'),$('.cr-mode')]) el.replaceChildren()
       alert.textContent=error?.message==='NO_OPTIONS'?'暂时没有支持个人创作的模型。':'当前安装未开放创作或服务暂不可用。'
+      menu=[]
       providers.append(btn('重新读取',reload))
     }
   }
