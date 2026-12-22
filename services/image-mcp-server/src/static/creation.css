@@ -4,7 +4,15 @@
   --cr-surface:color-mix(in srgb,var(--panel) 96%,var(--ink));
   display:grid; grid-template-columns:minmax(300px, min(34%,392px)) minmax(0,1fr); gap:12px;
   color:var(--ink); line-height:1.45; font-size:13px; text-align:left; min-width:0;
-  height:clamp(610px,calc(100dvh - 136px),1150px); width:100%;
+  width:100%;height:100%;
+}
+@media(min-width:921px) {
+  html[data-embedded=true] body:has(#view-studio.active) {padding-bottom:0!important}
+  #mainArea:has(> #view-studio.active) {
+    display:grid;grid-template-rows:auto minmax(0,1fr);
+    height:max(480px,var(--vf-creator-height,calc(100dvh - 72px)));
+  }
+  #view-studio.active {min-height:0}
 }
 .cr-studio * { box-sizing:border-box }
 .cr-studio [hidden] { display:none!important }
