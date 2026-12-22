@@ -2188,7 +2188,7 @@
       // Simplify tab labels in embedded mode (like Video MCP)
       document.querySelectorAll('.tab-item').forEach(el => {
         const nav = el.dataset.nav;
-        const shortLabels = { tasks: '任务', models: '模型', mcp: 'MCP' };
+        const shortLabels = { tasks: isWujie ? '我的作品' : '任务', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
         if (shortLabels[nav]) {
           const labelSpan = el.querySelector('.tab-label');
           if (labelSpan) labelSpan.textContent = shortLabels[nav];

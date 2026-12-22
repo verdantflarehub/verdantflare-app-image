@@ -39,7 +39,12 @@
 .cr-studio .cr-search {padding:0 2px;border:none;min-height:0;color:var(--muted);background:transparent;box-shadow:none}
 .cr-studio .cr-refresh {font-size:19px;line-height:1;padding:5px 8px}
 .cr-mode:not(:empty){margin-top:12px;background:var(--cr-surface);padding:3px;border:1px solid var(--cr-line);border-radius:10px}
-.cr-mode button,.cr-choices button {flex:1;white-space:nowrap}
+.cr-mode button,.cr-choices button {flex:1 0 auto;white-space:nowrap}
+.cr-options .cr-choices button {flex:1 0 70px;padding-inline:7px}
+.cr-providers button{max-width:48%}
+.cr-studio .cr-providers button:only-child{max-width:100%}
+.cr-studio .cr-models span,.cr-guide span,.cr-list>span {color:color-mix(in srgb,var(--ink) 23%,var(--muted))}
+.cr-studio .cr-live span {color:#b7cbc4}
 .cr-mode button[aria-pressed=false]{background:transparent;box-shadow:none;border-color:transparent}
 .cr-models {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(140px,100%),1fr));gap:6px}
 .cr-models button,.cr-list button {text-align:left;overflow-wrap:anywhere}
@@ -68,6 +73,8 @@
 @keyframes cr-sweep {to{transform:translateX(125%)}}
 @media(prefers-reduced-motion:reduce){.cr-live:before{animation:none}}
 .cr-bar:not(:empty),.cr-results:not(:empty),.cr-recent {padding:10px 0}
+.cr-compare{width:100%;font-variant-numeric:tabular-nums}
+.cr-compare input{min-width:50px;flex:1;accent-color:var(--cr-a)}
 .cr-results button {padding:2px}
 .cr-results img {display:block;width:85px;height:54px;object-fit:cover;border-radius:5px}
 .cr-recent {margin-top:12px;border-top:1px solid var(--cr-line)}
