@@ -100,7 +100,6 @@ class TaskRecord:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data.pop("sort_rowid", None)
-        data.pop("execution_started_at", None)
         if self.engine == "midjourney":
             data["metadata"] = self.request_params.get("metadata", {})
         custom_title = (self.request_params or {}).get("title")
@@ -341,6 +340,7 @@ class TaskStore:
         self.db_path = db_path
         self._waiters_lock = threading.Lock()
         self._waiters: dict[str, list[tuple[Any, Any]]] = {}
+        self._any_waiters: list[tuple[Any, Any]] = []
 
     def subscribe(self, task_id: str, loop: Any, event: Any) -> None:
         with self._waiters_lock:
@@ -357,9 +357,17 @@ class TaskStore:
             else:
                 self._waiters.pop(task_id, None)
 
+    def subscribe_any(self, loop: Any, event: Any) -> None:
+        with self._waiters_lock:
+            self._any_waiters.append((loop, event))
+
+    def unsubscribe_any(self, event: Any) -> None:
+        with self._waiters_lock:
+            self._any_waiters = [(lp, ev) for lp, ev in self._any_waiters if ev is not event]
+
     def notify_task_updated(self, task_id: str) -> None:
         with self._waiters_lock:
-            waiters = list(self._waiters.get(task_id, ()))
+            waiters = list(self._waiters.get(task_id, ())) + list(self._any_waiters)
         for loop, event in waiters:
             try:
                 loop.call_soon_threadsafe(event.set)
@@ -793,9 +801,38 @@ class TaskStore:
                 or row["model"] != (model or params.get("model"))):
             raise TaskConflict("idempotency_conflict")
 
-    def claim_task(self, task_id: str, *, activity_id: str | None = None) -> bool:
-        """Only one worker may execute a queued task, across every engine."""
+    def try_claim_task(
+        self,
+        task_id: str,
+        *,
+        activity_id: str | None = None,
+        engine: str | None = None,
+        max_inflight: int | None = None,
+    ) -> str:
+        """Atomically claim a queued task, enforcing optional per-engine inflight cap.
+
+        Returns:
+            "claimed": task transitioned queued -> running.
+            "capacity_full": engine already has >= max_inflight active running tasks; task stays queued.
+            "skipped": task does not exist or is no longer queued.
+        """
         with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT status, engine FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row or row["status"] != "queued":
+                return "skipped"
+            if max_inflight is not None:
+                target_engine = (engine or row["engine"] or "").lower()
+                active = conn.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE LOWER(engine) = ? AND status = 'running' "
+                    "AND COALESCE(phase, '') != 'submission_unknown'",
+                    (target_engine,),
+                ).fetchone()[0]
+                if active >= max(1, int(max_inflight)):
+                    return "capacity_full"
             now = datetime.now(timezone.utc).isoformat()
             changed = conn.execute(
                 "UPDATE tasks SET status='running', phase=CASE WHEN engine='grok' "
@@ -806,11 +843,15 @@ class TaskStore:
                 (now, now, task_id),
             )
             if changed.rowcount != 1:
-                return False
+                return "skipped"
             if activity_id is not None:
                 conn.execute("INSERT INTO image_execution_activity VALUES (?, 'worker', ?, ?)",
                              (activity_id, task_id, _ACTIVITY_OWNER))
-            return True
+            return "claimed"
+
+    def claim_task(self, task_id: str, *, activity_id: str | None = None) -> bool:
+        """Only one worker may execute a queued task, across every engine."""
+        return self.try_claim_task(task_id, activity_id=activity_id) == "claimed"
 
     def cancel_unstarted_task(self, task_id: str) -> TaskRecord:
         with self._get_conn() as conn:

@@ -148,7 +148,48 @@ class TaskTimingTests(unittest.TestCase):
             record = self.store.update_status('legacy', 'completed')
         self.assertEqual(record.artifact_id, 'original-artifact')
         self.assertEqual(record.duration_seconds, 0)
-        self.assertNotIn('execution_started_at', record.to_dict())
+        self.assertIn('execution_started_at', record.to_dict())
+        self.assertIsNone(record.to_dict()['execution_started_at'])
+
+    def test_to_dict_exposes_execution_started_at_for_live_duration(self):
+        task = self.create('live-dur', engine='apimart')
+        self.assertIn('execution_started_at', task.to_dict())
+        self.assertIsNone(task.to_dict()['execution_started_at'])
+        with self.at(12):
+            self.assertTrue(self.store.claim_task(task.task_id))
+        claimed = self.store.get(task.task_id)
+        self.assertIsNotNone(claimed.to_dict()['execution_started_at'])
+
+    def test_try_claim_task_enforces_async_inflight_limit(self):
+        created = [self.create(f'mj-{i}', engine='midjourney') for i in range(6)]
+        with self.at(10):
+            for i in range(4):
+                self.assertEqual(
+                    self.store.try_claim_task(created[i].task_id, engine='midjourney', max_inflight=4),
+                    'claimed',
+                )
+            # 5th task exceeds inflight cap=4 and must remain queued with execution_started_at=None
+            self.assertEqual(
+                self.store.try_claim_task(created[4].task_id, engine='midjourney', max_inflight=4),
+                'capacity_full',
+            )
+            waiting = self.store.get(created[4].task_id)
+            self.assertEqual(waiting.status, 'queued')
+            self.assertIsNone(waiting.execution_started_at)
+
+            # Completing one inflight task frees a slot immediately
+            self.store.update_status(created[0].task_id, 'completed', phase='completed')
+            self.assertEqual(
+                self.store.try_claim_task(created[4].task_id, engine='midjourney', max_inflight=4),
+                'claimed',
+            )
+
+            # A submission_unknown zombie must not permanently deadlock the channel slots
+            self.store.update_status(created[1].task_id, 'running', phase='submission_unknown')
+            self.assertEqual(
+                self.store.try_claim_task(created[5].task_id, engine='midjourney', max_inflight=4),
+                'claimed',
+            )
 
 
 if __name__ == '__main__':

@@ -176,6 +176,7 @@ class TaskQueueManager:
         self.gemini_provider = gemini_provider
         self.midjourney_channel = midjourney_channel
         midjourney_limit = max(1, int(os.getenv("MIDJOURNEY_IMAGE_MAX_CONCURRENCY", "4")))
+        self._midjourney_limit = midjourney_limit
         self.midjourney_sem = asyncio.Semaphore(midjourney_limit)
         self.flow_channel = flow_channel
         flow_limit = max(1, int(os.getenv("GOOGLE_FLOW_IMAGE_MAX_CONCURRENCY", "2")))
@@ -185,7 +186,10 @@ class TaskQueueManager:
         self.grok_channel = grok_channel
         self.apimart_channel = apimart_channel
         apimart_limit = max(1, int(os.getenv("APIMART_IMAGE_MAX_CONCURRENCY", "4")))
+        self.apimart_gate = _DynamicConcurrencyGate(apimart_limit)
         self.apimart_sem = asyncio.Semaphore(apimart_limit)
+        self._inflight_wake_event: asyncio.Event | None = None
+        self._inflight_wake_loop: asyncio.AbstractEventLoop | None = None
         self.google_authorize = google_authorize
         self.channel_directory = channel_directory
         self.google_lock = threading.Lock()
@@ -258,7 +262,13 @@ class TaskQueueManager:
         if self._running:
             return
         self._running = True
-        self.chatgpt_gate.bind_loop(asyncio.get_running_loop())
+        loop = asyncio.get_running_loop()
+        self.chatgpt_gate.bind_loop(loop)
+        self.apimart_gate.bind_loop(loop)
+        self._inflight_wake_loop = loop
+        self._inflight_wake_event = asyncio.Event()
+        if hasattr(self.tasks, "subscribe_any"):
+            self.tasks.subscribe_any(loop, self._inflight_wake_event)
 
         # 1. 恢复异常退出的运行中任务
         recovered = self.tasks.recover_hanging_tasks()
@@ -289,6 +299,12 @@ class TaskQueueManager:
 
     async def stop(self) -> None:
         self._running = False
+        if self._inflight_wake_event is not None:
+            if hasattr(self.tasks, "unsubscribe_any"):
+                self.tasks.unsubscribe_any(self._inflight_wake_event)
+            self._inflight_wake_event.set()
+            self._inflight_wake_event = None
+            self._inflight_wake_loop = None
         for task in self._worker_tasks:
             task.cancel()
         if self._worker_tasks:
@@ -897,6 +913,23 @@ class TaskQueueManager:
             raise ValueError("unsupported_engine")
         return self.gemini_sem if eng == "gemini" else self.codex_sem
 
+    def _async_inflight_limit(self, engine: str) -> int | None:
+        eng = engine.lower()
+        if eng == "midjourney":
+            return self._midjourney_limit
+        if eng == "apimart":
+            return self.apimart_gate.limit
+        return None
+
+    def _wake_inflight_waiters(self) -> None:
+        ev = self._inflight_wake_event
+        lp = self._inflight_wake_loop
+        if ev is not None and lp is not None:
+            try:
+                lp.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
     async def _worker_loop(
         self,
         worker_id: int,
@@ -911,19 +944,58 @@ class TaskQueueManager:
             except asyncio.CancelledError:
                 break
 
+            loop = asyncio.get_running_loop()
+            inflight_engine = job.engine.lower()
+            preclaimed_activity: str | None = None
+            if self._async_inflight_limit(inflight_engine) is not None and hasattr(self.tasks, "try_claim_task"):
+                skip_job = False
+                while self._running:
+                    max_inflight = self._async_inflight_limit(inflight_engine)
+                    wake = self._inflight_wake_event
+                    if wake is not None:
+                        wake.clear()
+                    candidate_activity = uuid.uuid4().hex
+                    outcome = await loop.run_in_executor(
+                        self._exec_pool,
+                        lambda act=candidate_activity, lim=max_inflight: self.tasks.try_claim_task(
+                            job.task_id, activity_id=act, engine=inflight_engine, max_inflight=lim
+                        ),
+                    )
+                    if outcome == "claimed":
+                        preclaimed_activity = candidate_activity
+                        break
+                    if outcome == "skipped":
+                        skip_job = True
+                        break
+                    # capacity_full: keep task queued until an inflight job finishes or 1s fallback elapses
+                    if wake is not None:
+                        try:
+                            await asyncio.wait_for(wake.wait(), timeout=1.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    else:
+                        await asyncio.sleep(0.5)
+                if skip_job or preclaimed_activity is None:
+                    active_queue.task_done()
+                    if not self._running:
+                        break
+                    continue
+
             sem = self._get_semaphore(job.engine)
             is_chatgpt_channel = job.params.get("channel_runtime") == "chatgpt-channel-v1"
             slot_ctx = self.chatgpt_gate.hold_async() if is_chatgpt_channel else sem
             # 在事件循环侧异步等待目标渠道并发槽位，绝不在执行线程内阻塞
             async with slot_ctx:
                 start_time = time.time()
-                loop = asyncio.get_running_loop()
-                activity = uuid.uuid4().hex
-                if not await loop.run_in_executor(
-                    self._exec_pool, lambda: self.tasks.claim_task(job.task_id, activity_id=activity)
-                ):
-                    active_queue.task_done()
-                    continue
+                if preclaimed_activity is not None:
+                    activity = preclaimed_activity
+                else:
+                    activity = uuid.uuid4().hex
+                    if not await loop.run_in_executor(
+                        self._exec_pool, lambda: self.tasks.claim_task(job.task_id, activity_id=activity)
+                    ):
+                        active_queue.task_done()
+                        continue
 
                 try:
                     if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME, midjourney.RUNTIME}:
@@ -1259,6 +1331,9 @@ class TaskQueueManager:
                 self.tasks.record_channel_call_meta(job.task_id, self._extract_channel_meta(result["call_id"], result))
             if is_chatgpt and isinstance(result, dict) and 'concurrent_limit' in result:
                 self.chatgpt_gate.update_limit(result.get('concurrent_limit'))
+            if runtime == 'apimart-channel-v1' and isinstance(result, dict) and 'concurrent_limit' in result:
+                self.apimart_gate.update_limit(result.get('concurrent_limit'))
+                self._wake_inflight_waiters()
             if (
                 result['accepted'] is False
                 or result.get('state') in ('failed', 'rejected')
