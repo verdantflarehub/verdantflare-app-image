@@ -98,6 +98,8 @@
 .cr-studio .cr-fixed{display:block;flex:1;text-align:center;padding:6px;color:inherit;border-radius:7px;border:1px solid var(--cr-line);background:var(--cr-surface)}
 .cr-studio .cr-operations select{width:100%;margin-top:6px}
 .cr-studio .cr-choices button{white-space:normal;overflow-wrap:anywhere;flex-basis:68px}
+.cr-studio :is(.cr-providers,.cr-channels) button{flex-basis:max-content;padding-inline:7px;word-break:normal}
+.cr-studio .cr-channels button{max-width:100%}
 .cr-studio .cr-label{margin-top:10px}
 .cr-studio .cr-reference:not(:empty)>span{display:block;margin-top:5px}
 .cr-studio .cr-alert:empty{display:none}

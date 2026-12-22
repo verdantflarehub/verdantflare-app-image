@@ -376,6 +376,7 @@ function mountCreation(root, { call, blob, detail }) {
       editing = false
       reference()
     }
+    if (stage.querySelector('[data-start]')) empty()
     alert.textContent = m.personalBlockers.join(' · ')
     check()
   }
@@ -400,8 +401,14 @@ function mountCreation(root, { call, blob, detail }) {
     return ++seq
   }
   function empty() {
-    message(video ? '从一张图片开始' : '从一句描述开始',
-      video ? '选择起始图，描述镜头运动，再确认规格和时长。' : '选择模型，输入提示，确认画幅后生成。')
+    if (model?.personalBlockers.length) {
+      message('当前渠道仅供查看', model.personalBlockers.join(' · '))
+    } else if (video) {
+      message('从一张图片开始', '选择起始图，描述镜头运动，再确认规格和时长。')
+    } else {
+      message('从一句描述开始', '选择模型，输入提示，确认画幅后生成。')
+    }
+    stage.firstElementChild.dataset.start = ''
   }
   function missing() {
     message('暂未取得回执','请先查回原任务，不会自动重新提交。')
