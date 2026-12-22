@@ -132,7 +132,7 @@ class ImageOrderTest(unittest.TestCase):
                 self.assertEqual(visible["total"], 1)
                 self.assertEqual(visible["orders"][0]["recoverable"], 1)
                 self.assertEqual(visible["orders"][0]["outputs"], summary["outputs"])
-                access.return_value = object()
+                access.return_value = SimpleNamespace(status_code=403)
                 self.assertEqual(asyncio.run(orders())["total"], 0)
             self.assertEqual(server.image_list(view="orders", limit=1, offset=1).structured_content["orders"], [])
             third = server.image_result(second, turn=3, output_index=0).structured_content

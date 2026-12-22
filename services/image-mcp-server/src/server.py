@@ -199,6 +199,9 @@ IMAGE_TOOLS_SCHEMA = [
                 "layout": {"type": "object", "description": "Experimental JSON layout (abs_centralized yxyx, <=32 items, moss-image)"},
                 "project_id": {"type": "string", "description": "Project ID"},
                 "idempotency_key": {"type": "string", "description": "Unique idempotency key"},
+                "wait_seconds": {"type": "number", "minimum": 0, "maximum": 180, "default": 0},
+                "budget_limit": {"type": "string"},
+                "budget_unit": {"type": "string", "description": "Native Midjourney uses gpu_minutes."},
             },
             "required": ["prompt"],
         },
@@ -313,13 +316,18 @@ IMAGE_TOOLS_SCHEMA = [
     },
     {
         "name": "image.status",
-        "description": "Query status and metadata of an image generation task.",
+        "description": "Read a task by ID, or recover your submission by project_id and idempotency_key without submitting.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task_id": {"type": "string", "description": "Task ID"},
+                "project_id": {"type": "string", "minLength": 1},
+                "idempotency_key": {"type": "string", "minLength": 1, "maxLength": 128},
             },
-            "required": ["task_id"],
+            "oneOf": [
+                {"required": ["task_id"], "not": {"anyOf": [{"required": ["project_id"]}, {"required": ["idempotency_key"]}]}},
+                {"required": ["project_id", "idempotency_key"], "not": {"required": ["task_id"]}},
+            ],
         },
     },
     {
@@ -1871,10 +1879,8 @@ def _authorize_task_operation(task, *, require_write: bool) -> None:
         verified = authorize(authority_client, task.project_id, None, require_write=require_write)
         if saved_org and str(verified.get("organization_id") or "").strip() != saved_org:
             raise ValueError("project_access_denied")
-    elif project_auth_url and require_write:
-        verified = authorize(authority_client, task.project_id, None, require_write=True)
-        if saved_org and str(verified.get("organization_id") or "").strip() != saved_org:
-            raise ValueError("project_access_denied")
+    elif project_auth_url or project_auth_token:
+        raise ValueError("project_authorization_not_configured")
     elif has_caller_identity:
         caller_org = str(caller.get("organization_id") or "").strip()
         if saved_org and caller_org and caller_org != saved_org:
@@ -2099,7 +2105,23 @@ async def _wait_for_task(
 
 
 @mcp.tool(name="image.status")
-def image_status(task_id: str) -> types.CallToolResult:
+def image_status(task_id: str = "", project_id: str | None = None,
+                 idempotency_key: str | None = None) -> types.CallToolResult:
+    """Read by task ID, or resolve an original project/key pair without resubmitting."""
+    if project_id is not None or idempotency_key is not None:
+        if (task_id or not project_id or not project_id.strip() or not idempotency_key
+                or not idempotency_key.strip() or len(idempotency_key) > 128):
+            raise ValueError("invalid_submission_lookup")
+        actor = authorize(authority_client, project_id, require_write=False)
+        task = tasks.find_submission(project_id, idempotency_key)
+        saved = (task.request_params.get("channel_authority") or {}) if task else {}
+        if (not task or any(saved.get(k) != actor[k] for k in ("organization_id", "user_id"))
+                or _is_task_nsfw(task.task_id, task.artifact_id, task=task)):
+            raise TaskNotFound("submission_not_found")
+        return _result(dict(project_id=project_id, idempotency_key=idempotency_key,
+                            task_id=task.task_id, status=task.status))
+    if not task_id:
+        raise ValueError("task_id_required")
     task = tasks.get(task_id)
     _authorize_task_operation(task, require_write=False)
     if _is_task_nsfw(task.task_id, task.artifact_id, task=task):
@@ -2286,6 +2308,16 @@ def image_list(
     if (view not in {"tasks", "orders"} or order_filter not in {None, "partial", "collection_failed", "mismatch"}
             or (view != "orders" and order_filter) or limit < 1 or offset < 0):
         raise ValueError("invalid_order_query")
+    url = os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
+    token = os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
+    if url or token:
+        if not url or not token:
+            raise ValueError("project_authorization_not_configured")
+        caller = CALLER.get() or {}
+        if not caller.get("user_id") or not caller.get("organization_id"):
+            raise ValueError("verified_studio_identity_required")
+        if project_id:
+            authorize(authority_client, project_id, require_write=False)
     records, _ = tasks.list_tasks(project_id=project_id, engine=engine,
                                   status=status if view == "tasks" else None,
                                   limit=-1, offset=0, include_nsfw=False)
@@ -2297,7 +2329,11 @@ def image_list(
             try:
                 _authorize_task_operation(record, require_write=False)
                 checked[key] = True
-            except (PermissionError, ValueError, TaskNotFound):
+            except ValueError as exc:
+                if str(exc) != "project_access_denied":
+                    raise
+                checked[key] = False
+            except (PermissionError, TaskNotFound):
                 checked[key] = False
         if checked[key] and not _is_task_nsfw(record.task_id, record.artifact_id, task=record):
             allowed.append(record)

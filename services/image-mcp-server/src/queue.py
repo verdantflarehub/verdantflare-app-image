@@ -690,9 +690,11 @@ class TaskQueueManager:
                             budget_currency="credits", project_write_authorization_required=True))
         mj_catalog = []
         if self.midjourney_channel is not None:
+            checked = False
             if probe_remote:
                 try:
                     self.midjourney_channel.capabilities()
+                    checked = True
                 except Exception:
                     pass
             remote = self.midjourney_channel.catalog or {}
@@ -700,8 +702,18 @@ class TaskQueueManager:
                 caps = [c for c in remote.get("capabilities", []) if c.get("model_id") == mid]
                 enabled = [c for c in caps if c.get("execution_state") == "enabled" and
                            (self.channel_directory is None or self.channel_directory.resolve("midjourney", c["capability_id"]) == self.midjourney_channel.endpoint)]
-                mj_catalog.append(dict(model_id=mid, display_name=mid, card_title=mid, card_group=mid,
-                    operations=[c["operation"] for c in enabled], execution_state="enabled" if enabled else "adapter_connected_unverified"))
+                generate_id = midjourney.CAPABILITY_PREFIX_BY_MODEL[mid] + "generate"
+                generate = [c for c in enabled if c["capability_id"] == generate_id]
+                entry = dict(model_id=mid, display_name=mid, card_title=mid, card_group=mid,
+                    operations=[c.get("operation") or c["capability_id"].rsplit(".", 1)[-1] for c in enabled],
+                    execution_state="enabled" if enabled else "adapter_connected_unverified",
+                    readiness="not_checked" if not checked else "unavailable")
+                if checked and len(generate) == 1:
+                    # Only native MJ, not the similarly named APIMart route.
+                    entry.update(modes=["generate"], readiness="ready", native_candidates=4,
+                                 budget_unit="gpu_minutes", speeds=["relax"],
+                                 aspect_ratios=list(APIMART_ASPECT_RATIOS))
+                mj_catalog.append(entry)
         engines.append(dict(engine="midjourney", channel="midjourney", channel_name="Midjourney",
                             model=midjourney.DEFAULT_MIDJOURNEY_MODEL, supported_models=list(SUPPORTED_APIMART_MODELS),
                             model_catalog=mj_catalog, adapter_version=midjourney.RUNTIME,
@@ -710,7 +722,7 @@ class TaskQueueManager:
                             budget_unit="gpu_minutes", project_write_authorization_required=True))
         moss_cap = dict(self.moss_provider.capability())
         sr_cap = dict(self.sr_provider.capability())
-        upscale_cap = dict(self.sr_provider.upscale_capability())
+        upscale_cap = dict(self.sr_provider.upscale_capability(probe_remote=probe_remote))
 
         operators_summary = self._build_operators_projection(probe_remote=probe_remote)
         by_app = {item["app_id"]: item for item in operators_summary}
@@ -720,6 +732,7 @@ class TaskQueueManager:
                 canonical_tool="imagemoss.generate",
                 forwarding_mode="operator_mcp",
                 enabled=bool(by_app["image-moss"]["enabled"]),
+                readiness=by_app["image-moss"]["readiness"],
             )
         if by_app.get("image-sr", {}).get("configured"):
             sr_cap.update(
@@ -802,14 +815,17 @@ class TaskQueueManager:
             mcp_url = str(ov.get("mcp_url") or item["mcp_url"] or "").strip()
             configured = bool(mcp_url) or bool(ov.get("configured"))
             enabled = bool(ov["enabled"]) if "enabled" in ov else configured
-            if probe_remote and mcp_url and "enabled" not in ov:
+            readiness = "not_checked"
+            if probe_remote and mcp_url and ("enabled" not in ov or (app_id == "image-moss" and enabled)):
                 health_url = mcp_url[:-4] + "/healthz" if mcp_url.endswith("/mcp") else mcp_url.rstrip("/") + "/healthz"
                 try:
                     with httpx.Client(timeout=1.5) as client:
                         r = client.get(health_url)
                         enabled = r.status_code == 200
+                        readiness = "ready" if enabled else "unavailable"
                 except Exception:
                     enabled = configured
+                    readiness = "unavailable"
             out.append({
                 "app_id": app_id,
                 "display_name": ov.get("display_name") or item["display_name"],
@@ -817,6 +833,7 @@ class TaskQueueManager:
                 "deprecated_aliases": list(item["deprecated_aliases"]),
                 "configured": configured,
                 "enabled": enabled,
+                "readiness": readiness,
             })
         return out
 

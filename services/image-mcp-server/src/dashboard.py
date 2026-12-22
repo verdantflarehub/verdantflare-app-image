@@ -636,6 +636,15 @@ def _saved_task_org(task: Any) -> str | None:
     return saved or None
 
 
+def _project_config_error() -> JSONResponse | None:
+    url = os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
+    token = os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
+    if bool(url) != bool(token):
+        return JSONResponse({"code": "AUTHORITY_UNAVAILABLE", "error": "project_configuration_incomplete"},
+                            status_code=503, headers={"Cache-Control": "no-store"})
+    return None
+
+
 def _authorize_dashboard_project(
     request: Request,
     project_id: str,
@@ -646,9 +655,10 @@ def _authorize_dashboard_project(
     """Enforce project-level authorization when Project service or caller identity context is active."""
     no_store = {"Cache-Control": "no-store"}
     caller = _extract_verified_caller(request)
-    project_url = os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
-    project_token = os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
-    if project_url and project_token:
+    error = _project_config_error()
+    if error is not None:
+        return error
+    if _is_project_auth_active():
         authority_client = getattr(request.app.state, "authority_client", None)
         if authority_client is None:
             from .channel_authority import create_client
@@ -912,6 +922,37 @@ def _get_list_capabilities(queue_manager: Any) -> Any:
         return queue_manager.capabilities()
 
 
+class _HistoryAccessError(Exception):
+    """A failed authority check cannot be treated as an empty or partial page."""
+
+    def __init__(self, response: Response):
+        self.response = response
+
+
+def _history_scope(request: Request, project_id: str | None = None, *, orders: bool = False) -> dict[str, Any]:
+    error = _project_config_error()
+    if error is not None:
+        raise _HistoryAccessError(error)
+    caller = _extract_verified_caller(request)
+    if _is_project_auth_active() and (not caller or not all(caller.values())):
+        raise _HistoryAccessError(_unauthorized_json())
+
+    def allowed(key: str) -> bool:
+        denied = _authorize_dashboard_project(request, key, require_write=False)
+        if denied is None:
+            return True
+        if denied.status_code != 403 or project_id:
+            raise _HistoryAccessError(denied)
+        return False
+
+    if project_id:
+        allowed(project_id)
+    return {
+        "organization_id": caller["organization_id"] if caller else None,
+        "project_allowed": allowed if not project_id and (orders or _is_project_auth_active()) else None,
+    }
+
+
 async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -> Response:
     if not check_auth(request):
         return _unauthorized_json()
@@ -954,29 +995,16 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
     artifacts_store = request.app.state.artifacts
     queue_manager = request.app.state.queue_manager
 
-    if project_id:
-        denied = await asyncio.to_thread(
-            _authorize_dashboard_project, request, project_id, require_write=False
-        )
-        if denied is not None:
-            return denied
-
     def _query_and_build() -> dict[str, Any]:
-        if params.get("view") == "orders":
+        order_view = params.get("view") == "orders"
+        scope = _history_scope(request, project_id, orders=order_view)
+        if order_view:
             from .order_view import summarize
             records, _ = tasks_store.list_tasks(project_id=project_id, engine=engine, limit=-1,
-                                                 include_nsfw=False)
+                                                 include_nsfw=False, orders_only=True, **scope)
             groups = {}
-            access = {}
             for rec in records:
-                if not rec.order_id:
-                    continue
-                key = rec.project_id, _saved_task_org(rec)
-                if key not in access:
-                    access[key] = _authorize_dashboard_project(request, key[0], saved_org=key[1],
-                                                               require_write=False) is None
-                if access[key]:
-                    groups.setdefault(rec.order_id, []).append(rec)
+                groups.setdefault((rec.project_id, rec.order_id), []).append(rec)
             orders = []
             for members in groups.values():
                 first = members[-1]
@@ -994,53 +1022,19 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
                 orders.append(order)
             return {"orders": orders[offset:offset+limit], "total": len(orders)}
 
-        if parsed_cursor is not None:
-            records, total = tasks_store.list_tasks(
-                project_id=project_id,
-                q=q,
-                engine=engine,
-                status=status,
-                limit=limit + 1,
-                offset=0,
-                include_nsfw=include_nsfw,
-                before_cursor=parsed_cursor,
-            )
-            has_more = len(records) > limit
-            records = records[:limit]
-        else:
-            records, total = tasks_store.list_tasks(
-                project_id=project_id,
-                q=q,
-                engine=engine,
-                status=status,
-                limit=limit,
-                offset=offset,
-                include_nsfw=include_nsfw,
-            )
-            has_more = (offset + len(records)) < total
-
-        project_auth_active = bool(
-            os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
-            and os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
+        records, total = tasks_store.list_tasks(
+            project_id=project_id,
+            q=q,
+            engine=engine,
+            status=status,
+            limit=limit + 1 if parsed_cursor is not None else limit,
+            offset=offset,
+            include_nsfw=include_nsfw,
+            before_cursor=parsed_cursor,
+            **scope,
         )
-        caller_ctx = _extract_verified_caller(request)
-        if not project_id and (project_auth_active or caller_ctx is not None):
-            project_allowed: dict[tuple[str, str | None], bool] = {}
-            filtered: list[Any] = []
-            for rec in records:
-                key = (rec.project_id, _saved_task_org(rec))
-                if key not in project_allowed:
-                    project_allowed[key] = (
-                        _authorize_dashboard_project(
-                            request, rec.project_id, saved_org=key[1], require_write=False
-                        )
-                        is None
-                    )
-                if project_allowed[key]:
-                    filtered.append(rec)
-            if len(filtered) != len(records):
-                total = max(len(filtered), total - (len(records) - len(filtered)))
-            records = filtered
+        has_more = len(records) > limit if parsed_cursor is not None else offset + len(records) < total
+        records = records[:limit]
 
         ratings_bulk = (
             ratings_store.load_all_ratings()
@@ -1090,7 +1084,10 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
             "next_cursor": next_cursor,
         }
 
-    payload = await asyncio.to_thread(_query_and_build)
+    try:
+        payload = await asyncio.to_thread(_query_and_build)
+    except _HistoryAccessError as exc:
+        return exc.response
     return JSONResponse(payload)
 
 
@@ -1176,25 +1173,15 @@ async def api_task_stats(request: Request) -> Response:
 
     tasks_store = request.app.state.tasks
     include_nsfw = include_nsfw_from_headers(request.headers)
-    project_auth_active = bool(
-        os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip()
-        and os.environ.get("IMAGE_PROJECT_SERVICE_TOKEN", "").strip()
-    )
-    caller_ctx = _extract_verified_caller(request)
-    if project_auth_active or caller_ctx is not None:
+    error = _project_config_error()
+    if error is not None:
+        return error
+    if _is_project_auth_active() or _extract_verified_caller(request) is not None:
         def _scoped_stats() -> dict[str, Any]:
-            records, _ = tasks_store.list_tasks(limit=-1, include_nsfw=include_nsfw)
-            allowed: dict[tuple[str, str | None], bool] = {}
+            records, _ = tasks_store.list_tasks(limit=-1, include_nsfw=include_nsfw, **_history_scope(request))
             counts = {"queued": 0, "running": 0, "completed": 0, "failed": 0, "canceled": 0}
             durations: list[float] = []
             for rec in records:
-                key = (rec.project_id, _saved_task_org(rec))
-                if key not in allowed:
-                    allowed[key] = (
-                        _authorize_dashboard_project(request, key[0], saved_org=key[1], require_write=False) is None
-                    )
-                if not allowed[key]:
-                    continue
                 st = rec.status if rec.status in counts else "queued"
                 counts[st] = counts.get(st, 0) + 1
                 dur = getattr(rec, "duration_seconds", None)
@@ -1203,7 +1190,10 @@ async def api_task_stats(request: Request) -> Response:
             avg_dur = round(sum(durations) / len(durations), 2) if durations else 0.0
             return {**counts, "total": sum(counts.values()), "avg_duration": avg_dur}
 
-        return JSONResponse(await asyncio.to_thread(_scoped_stats))
+        try:
+            return JSONResponse(await asyncio.to_thread(_scoped_stats))
+        except _HistoryAccessError as exc:
+            return exc.response
     stats = tasks_store.get_stats(include_nsfw=include_nsfw)
     return JSONResponse(stats)
 
@@ -1516,6 +1506,12 @@ async def _resolve_and_authorize_artifact(
     return rec, None
 
 
+def _artifact_cache_headers(etag: str) -> dict[str, str]:
+    # A browser profile can switch Studio identities without clearing its HTTP cache.
+    policy = "no-store" if _is_project_auth_active() else "private, max-age=2592000, immutable"
+    return {"Cache-Control": policy, "ETag": etag}
+
+
 async def api_artifact_content(request: Request) -> Response:
     try:
         artifact_id = request.path_params.get("artifact_id") or ""
@@ -1524,10 +1520,7 @@ async def api_artifact_content(request: Request) -> Response:
             return err_resp or JSONResponse({"error": "artifact_not_found"}, status_code=404, headers={"Cache-Control": "no-store"})
         artifacts_store: ArtifactStore = request.app.state.artifacts
         etag = f'"{rec.sha256}"'
-        cache_headers = {
-            "Cache-Control": "private, max-age=2592000, immutable",
-            "ETag": etag,
-        }
+        cache_headers = _artifact_cache_headers(etag)
         if etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cache_headers)
         path = artifacts_store.content_path(rec)
@@ -1548,10 +1541,7 @@ async def api_artifact_thumbnail(request: Request) -> Response:
             return err_resp or JSONResponse({"error": "artifact_not_found"}, status_code=404, headers={"Cache-Control": "no-store"})
         artifacts_store: ArtifactStore = request.app.state.artifacts
         etag = artifacts_store.thumbnail_etag(rec.sha256, edge)
-        cache_headers = {
-            "Cache-Control": "private, max-age=2592000, immutable",
-            "ETag": etag,
-        }
+        cache_headers = _artifact_cache_headers(etag)
         if etag_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cache_headers)
         thumb_path, _ = await asyncio.to_thread(

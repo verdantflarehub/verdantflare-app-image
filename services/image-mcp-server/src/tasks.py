@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -1315,6 +1316,16 @@ class TaskStore:
                 raise TaskNotFound(f"任务未找到: {task_id}")
             return TaskRecord.from_row(row)
 
+    def find_submission(self, project_id: str, key: str) -> TaskRecord | None:
+        """Exact read of the same unique pair used by create; no queue side effects."""
+        self.ensure_ready()
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE project_id=? AND idempotency_key=?",
+                (project_id, key),
+            ).fetchone()
+        return TaskRecord.from_row(row) if row else None
+
     def find_by_artifact_or_task(self, version_id: str) -> TaskRecord | None:
         self.ensure_ready()
         if not version_id:
@@ -1435,11 +1446,16 @@ class TaskStore:
         before_cursor: tuple[str, int] | None = None,
         scale: int | None = None,
         cleanup_only: bool = False,
+        orders_only: bool = False,
+        organization_id: str | None = None,
+        project_allowed: Callable[[str], bool] | None = None,
     ) -> tuple[list[TaskRecord], int]:
         self.ensure_ready()
         conditions: list[str] = []
         params: list[Any] = []
 
+        if orders_only:
+            conditions.append("order_id IS NOT NULL AND order_id != ''")
         if cleanup_only:
             conditions.append("(status = 'failed' OR (status = 'running' AND phase IN ('submission_unknown', 'collect_retry')))")
         if project_id:
@@ -1477,8 +1493,28 @@ class TaskStore:
                 ")"
             )
 
-        where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        if organization_id:
+            # Older tasks have no channel authority. Project access is still
+            # required; a recorded organization must also match the caller.
+            conditions.append(
+                "COALESCE(TRIM(json_extract(CASE WHEN json_valid(request_params) "
+                "THEN request_params ELSE '{}' END, '$.channel_authority.organization_id')), '') IN ('', ?)"
+            )
+            params.append(organization_id)
+        if project_allowed is not None:
+            # Never hold a database cursor during Project RPCs. Only load the
+            # distinct keys, then constrain both counts and pages to the same
+            # allowlist. New projects inserted during authorization stay out.
+            where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+            with self._get_conn() as conn:
+                keys = conn.execute(f"SELECT DISTINCT project_id FROM tasks {where}", params).fetchall()
+            allowed = [row[0] for row in keys if project_allowed(row[0])]
+            if not allowed:
+                return [], 0
+            conditions.append("project_id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(allowed))
 
+        where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         page_conditions = list(conditions)
         page_params = list(params)
         effective_offset = offset

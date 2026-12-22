@@ -162,6 +162,22 @@ class MidjourneyTests(unittest.TestCase):
             job = self.create(manager, "eleven")
             manager.tasks.midjourney_intent(job.task_id, job.params)
 
+    def test_personal_candidates_only_for_fresh_and_enabled_generation(self):
+        manager = self.manager()
+        self.channel.catalog = {"capabilities": [
+            dict(capability_id="mj.v9.generate", model_id="midjourney-v9", execution_state="enabled"),
+            dict(capability_id="mj.v8_2.edit", model_id="midjourney-v8.2", execution_state="enabled"),
+        ]}
+        def catalog(probe):
+            engines = manager._build_capabilities(probe_remote=probe)["engines"]
+            return next(row["model_catalog"] for row in engines if row["engine"] == "midjourney")
+        with patch.object(self.channel, "capabilities"):
+            self.assertTrue(all("native_candidates" not in row for row in catalog(False)))
+            models = {row["model_id"]: row for row in catalog(True)}
+            self.assertEqual(models["midjourney-v9"]["native_candidates"], 4)
+            self.assertNotIn("native_candidates", models["midjourney-v8.2"])
+            self.assertNotIn("native_candidates", models["midjourney-niji-8"])
+
     def test_disabled_discovery_never_uses_apimart(self):
         manager = self.manager()
         manager.channel_directory = Mock()

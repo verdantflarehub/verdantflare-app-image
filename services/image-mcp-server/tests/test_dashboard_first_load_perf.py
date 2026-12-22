@@ -59,6 +59,15 @@ class ImageDashboardFirstLoadPerfTests(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
+    def test_local_projection_does_not_probe_upscale_or_claim_a_remote_state(self):
+        with mock.patch.object(self.queue.sr_provider, "health_details", return_value={"ok": True}) as probe:
+            projection = self.queue._build_capabilities(probe_remote=False)
+            probe.assert_not_called()
+            self.assertFalse(projection["upscale"]["preflight"]["backend_ready"])
+            self.assertEqual(projection["upscale"]["preflight"]["reason"], "not_checked")
+            self.assertEqual(self.queue.sr_provider.upscale_capability()["preflight"]["reason"], "ready")
+            probe.assert_called_once_with()
+
     def test_api_list_tasks_does_not_block_on_slow_upstream_capabilities(self):
         """Cold-start GET /api/tasks must not block when google_channel & comfyui probes are slow."""
         for i in range(15):

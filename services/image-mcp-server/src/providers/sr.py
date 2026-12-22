@@ -297,8 +297,9 @@ class ImageSRProvider:
             pass
         return None
 
-    def upscale_capability(self) -> dict[str, Any]:
-        hd = self.health_details()
+    def upscale_capability(self, *, probe_remote: bool = True) -> dict[str, Any]:
+        # Cold dashboard reads return local limits while the background refresh probes SR.
+        ready = probe_remote and bool(self.health_details().get("ok"))
         return {
             "engine": self.default_model,
             "service": "image-sr",
@@ -311,8 +312,8 @@ class ImageSRProvider:
             "preflight": {
                 "tool_registered": True,
                 "orchestration_alive": True,
-                "backend_ready": bool(hd.get("ok")),
-                "reason": "ready" if hd.get("ok") else "scaled_to_zero",
+                "backend_ready": ready,
+                "reason": ("ready" if ready else "scaled_to_zero") if probe_remote else "not_checked",
             },
         }
 
