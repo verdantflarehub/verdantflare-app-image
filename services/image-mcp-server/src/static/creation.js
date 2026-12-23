@@ -65,7 +65,11 @@ function mountCreation(root, { call, blob, detail, preview }) {
       return value
     }
     const restore = () => size(preferred)
-    const observer = new ResizeObserver(restore)
+    const observer = new ResizeObserver(() => {
+      // Wujie shares the host viewport; the navigation rail is outside this grid.
+      desk.classList.toggle('vf-stacked', desk.offsetWidth < 841)
+      if (desk.clientWidth) restore()
+    })
     observer.observe(desk)
     grip.onfocus = restore
     grip.onpointerdown=e=>{
@@ -693,6 +697,17 @@ function mountCreation(root, { call, blob, detail, preview }) {
       const media = node(video ? 'video' : 'img')
       if (video) { media.controls = true; media.playsInline = true }
       else media.alt = '历史作品预览'
+      const ready = () => {
+        if (serial !== seq || !active) return
+        const size = video ? [media.videoWidth,media.videoHeight] : [media.naturalWidth,media.naturalHeight]
+        const duration = video && Number.isFinite(media.duration) ? ' · ' + media.duration.toFixed(1) + ' 秒' : ''
+        bar.firstChild.textContent = '已完成 · ' + size.join(' × ') + duration
+        const download = node('a',video ? '下载视频' : '下载原图')
+        download.download = task.taskId + '.' + (video ? 'mp4' : ({'image/webp':'webp','image/jpeg':'jpg','image/png':'png'}[file.type] || 'img'))
+        download.href = media.src
+        bar.lastChild.before(download)
+      }
+      media.addEventListener(video ? 'loadedmetadata' : 'load',ready,{once:true})
       media.src = URL.createObjectURL(file)
       urls.push(media.src)
       stage.classList.remove('cr-live')
