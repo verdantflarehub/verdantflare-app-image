@@ -695,7 +695,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     decoded.close()
     return file
   }
-  async function showResults(serial, entry) {
+  async function showResults(serial, entry, expectedSha) {
     const taskId = current.taskId
     const read = () => call(intent ? {action:'result',intentId:intent} : {action:'imageResult',taskId})
     const meta = entry || preview?.(taskId)
@@ -707,6 +707,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     }).catch(()=>{})
     const data = await read()
     if (serial !== seq || !active) return
+    if (expectedSha && (data.outputs.length!==1 || data.outputs[0].sha256!==expectedSha)) throw Error('REFERENCE_CHANGED')
     const files = []
     const missing = new Set()
     let baseline = null
@@ -923,18 +924,18 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     }))
     box.append(row,node('p',text))
   }
-  async function showPreview(task, entry, button) {
+  async function showPreview(task, entry, button, expectedSha) {
     if (sending || intent && (!current || phase(current.status) === '进行中')) return detail(task.taskId)
     const serial = clear()
     current=task
     check()
     for (const item of $('.cr-list').children) item.setAttribute('aria-pressed',String(item === button))
     message('正在读取预览','核验个人创作空间的原图',true)
-    try { await showResults(serial,entry) }
+    try { await showResults(serial,entry,expectedSha) }
     catch {
       if (!active || serial!==seq) return
       message('原件暂不可用','请重新读取或查看详情。')
-      bar.replaceChildren(btn('重新读取',()=>showPreview(task,entry,button)),btn('查看详情',()=>detail(task.taskId)))
+      bar.replaceChildren(btn('重新读取',()=>showPreview(task,entry,button,expectedSha)),btn('查看详情',()=>detail(task.taskId)))
     }
   }
   async function history(resume=false) {
@@ -943,8 +944,10 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     releaseCovers()
     list.replaceChildren(node('span','正在读取作品…'))
     try {
-      const restored=resume ? await call({action:'resumeImage'}).catch(()=>null) : null
       const page=await call({action:'history',limit:12,offset:0})
+      if(!active || version!==rev) return
+      // Only a live history view may consume the one-shot return selection.
+      const restored=resume ? await call({action:'resumeImage'}).catch(()=>null) : null
       if(!active || version!==rev) return
       list.replaceChildren()
       for(const item of page.intents.filter(r=>!r.taskId)) {
@@ -964,7 +967,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         b.append(node('span',task.taskId.slice(-8)))
         list.append(b)
         if (!entry) continue
-        if (restored?.taskId===task.taskId) returnPreview=()=>showPreview(task,entry,b)
+        if (restored?.taskId===task.taskId) returnPreview=()=>showPreview(task,entry,b,restored.sha256)
         firstPreview ??= () => showPreview(task,entry,b)
         entry.then(async data => {
           if (!active || version !== rev) return
@@ -980,7 +983,10 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       }
       if(!list.children.length) list.append(node('span',page.total?'没有匹配的作品':'生成后的作品会保存在个人创作空间。'))
       if(resume && !sending && !current) {
-        if (returnPreview && !intent) return void returnPreview()
+        if (restored && !intent) {
+          if (returnPreview) return void returnPreview()
+          return message('原作品不在最近列表','请在「我的作品」中查找原任务。')
+        }
         const key=intent || page.intents[0]?.intentId
         if(key) void recover(key)
         else if (stage.querySelector('[data-start]')) void firstPreview?.()

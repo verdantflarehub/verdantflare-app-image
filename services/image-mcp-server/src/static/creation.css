@@ -154,7 +154,7 @@
   grid-template-columns:clamp(360px,var(--vf-width,462px),100% - 481px) 1px minmax(0,1fr);
   gap:0;
 }
-.cr-studio.vf-desk>* {border:none;box-shadow:none;border-radius:0;background:transparent;min-width:0}
+.cr-studio.vf-desk>:where(:not(dialog)) {border:none;box-shadow:none;border-radius:0;background:transparent;min-width:0}
 .cr-studio.vf-desk .vf-split {position:relative;cursor:col-resize;touch-action:none;padding:0;background:var(--vf-edge);z-index:2}
 .vf-split::before,.vf-split::after {content:"";position:absolute;left:50%;transform:translateX(-50%);width:15px;inset-block:0}
 .vf-split::after {top:calc(50% - 20px);height:40px;width:6px;border-radius:4px;background:var(--vf-mint)}
