@@ -40,6 +40,103 @@ function mountCreation(root, { call, blob, detail }) {
       }
     }
   }
+  // Keep drag state inside the mounted application; no document listeners.
+  function setupSplit(desk, form) {
+    desk.classList.add('vf-desk')
+    form.classList.add('vf-form')
+    const grip = desk.ownerDocument.createElement('div')
+    grip.className = 'vf-split'
+    grip.tabIndex = 0
+    grip.setAttribute('role','separator')
+    grip.setAttribute('aria-label','调整设置和预览宽度')
+    grip.setAttribute('aria-orientation','vertical')
+    grip.setAttribute('aria-valuemin','360')
+    grip.title = '左右拖动或用方向键调宽，双击等分，Home 恢复，Esc 撤销'
+    form.after(grip)
+    let drag
+    let preferred = 462
+    const width = () => form.offsetWidth
+    function size(n) {
+      const max = Math.max(360, desk.clientWidth - 481)
+      const value = Math.min(max, Math.max(360, Math.round(n)))
+      desk.style.setProperty('--vf-width', value + 'px')
+      grip.setAttribute('aria-valuemax', max)
+      grip.setAttribute('aria-valuenow', value)
+      return value
+    }
+    const restore = () => size(preferred)
+    const observer = new ResizeObserver(restore)
+    observer.observe(desk)
+    grip.onfocus = restore
+    grip.onpointerdown=e=>{
+      if(e.button!==0||drag)return;
+      e.preventDefault();
+      grip.focus({preventScroll:true});
+      grip.setPointerCapture(e.pointerId);
+      drag={id:e.pointerId,x:e.clientX,start:width()};
+    };
+    grip.onpointermove=e=>{
+      if(drag?.id!==e.pointerId)return;
+      if(Math.abs(e.clientX-drag.x)<4&&!drag.moved)return;
+      drag.moved=true;
+      desk.classList.add('vf-drag');
+      size(drag.start+e.clientX-drag.x);
+    };
+    function finish(commit){
+      if(!drag)return;
+      if(commit&&drag.moved)preferred=width();
+      const id=drag.id;
+      drag=null;
+      desk.classList.remove('vf-drag');
+      if(grip.hasPointerCapture(id))grip.releasePointerCapture(id);
+      restore();
+    }
+    grip.onpointerup=e=>{if(drag?.id===e.pointerId)finish(true)};
+    grip.onlostpointercapture=grip.onpointercancel=()=>finish(false);
+    grip.ondblclick=()=>{preferred=size((desk.clientWidth-1)/2)};
+    grip.onkeydown=e=>{
+      if(e.key==='Escape'&&drag){e.preventDefault();finish(false);return}
+      const keys={ArrowLeft:width()-16,ArrowRight:width()+16,Home:462,Enter:(desk.clientWidth-1)/2};
+      if(drag||!Object.hasOwn(keys,e.key))return;
+      e.preventDefault();
+      preferred=size(keys[e.key]);
+    };
+  }
+
+  // Native popover: light dismissal, Escape, and no clipping by the scrolling form.
+  function bindModels(trigger, popup, search, render) {
+    popup.setAttribute('popover', 'auto')
+    trigger.setAttribute('aria-expanded', 'false')
+    const close = () => { if (popup.matches(':popover-open')) popup.hidePopover() }
+    const start = () => {
+      const rect = trigger.getBoundingClientRect()
+      const viewport = trigger.ownerDocument.documentElement.clientHeight
+      const above = rect.top > viewport - rect.bottom && viewport - rect.bottom < 295
+      popup.style.left = rect.left + 'px'
+      popup.style.width = rect.width + 'px'
+      popup.style.top = above ? 'auto' : rect.bottom + 5 + 'px'
+      popup.style.bottom = above ? viewport - rect.top + 5 + 'px' : 'auto'
+      popup.style.maxHeight = Math.max(115, (above ? rect.top : viewport - rect.bottom) - 16) + 'px'
+    }
+    trigger.onclick = () => {
+      if (popup.matches(':popover-open')) return close()
+      search.value = ''
+      render()
+      popup.showPopover()
+      start()
+      search.focus({preventScroll:true})
+    }
+    popup.ontoggle = () => trigger.setAttribute('aria-expanded', String(popup.matches(':popover-open')))
+    search.oninput = render
+    search.onkeydown = e => {
+      if (e.key === 'Enter' || e.key === 'ArrowDown') {
+        e.preventDefault()
+        popup.querySelector('button')?.focus()
+      }
+    }
+    trigger.closest('.writing-stack').addEventListener('scroll', close)
+    return close
+  }
   const noun = video ? '视频' : '图片'
   const $ = selector => root.querySelector(selector)
   const node = (tag, text = '', cls = '') => {
@@ -61,22 +158,25 @@ function mountCreation(root, { call, blob, detail }) {
   root.innerHTML = `
    <form class="cr-form">
      <div class="cr-fields writing-stack">
-       <div class="cr-row"><strong>` + noun + `生成</strong><span class="cr-space">个人创作空间</span></div>
        <div class="cr-mode"></div>
-       ` + title(1,'服务商') + `<div class="cr-choices cr-providers"></div>
-       ` + title(2,'模型','<button type="button" class="cr-search">搜索</button>') + `
-       <input type="search" aria-label="搜索模型" placeholder="搜索服务商、模型或渠道" hidden>
-       <div class="cr-models"></div>
-       ` + title(3,'渠道') + `<div class="cr-choices cr-channels"></div><div class="cr-operations"></div>` + title(4,'提示','<output>0 / 2000</output>') + `
+       ` + title(1,'服务商','<button type="button" class="cr-search" hidden>更多 〉</button>') + `<div class="vf-cards cr-providers"></div>
+       ` + title(2,'模型') + `
+       <button type="button" class="vf-choice" aria-label="选择模型和渠道" disabled>正在读取…</button>
+       <div class="vf-menu" popover>
+         <input type="search" aria-label="搜索模型" placeholder="搜索服务商、模型或渠道">
+         <div class="cr-models"></div>
+       </div>
+       ` + title(3,'提示词 <em>*</em>') + `
        <textarea aria-label="提示" maxlength="2000" required></textarea>
+       <div class="vf-count"><output>0 / 2000</output><button type="button" aria-label="清空提示词">×</button></div>
        <div class="cr-reference"></div><div class="cr-options"></div>
        <div class="cr-alert" role="status"></div>
      </div>
 
-     <footer class="cr-row"><span></span><button type="submit" disabled>生成` + noun + `</button></footer>
+     <footer class="cr-row"><small>个人创作空间</small><span></span><button type="submit" disabled>生成` + noun + `</button></footer>
    </form>
    <div class="cr-right">
-     <div class="cr-row"><strong class="cr-name">创作预览</strong>
+     <div class="cr-row"><span>预览区　/</span><strong class="cr-name">创作预览</strong>
        <button type="button" class="cr-refresh" aria-label="刷新历史">↻</button>
      </div>
      <div class="cr-stage" aria-live="polite"></div>
@@ -118,7 +218,7 @@ function mountCreation(root, { call, blob, detail }) {
     return m.provider || via(m)
   }
   const identity = m => JSON.stringify([m.path,m.model,m.endpoint,m.capability,m.operation])
-  const adapters = $('.cr-channels'), operations = $('.cr-operations')
+  setupSplit(root,$('form'))
   const drafts = new Map()
   let loading = false
   const status = m => m.personalBlockers.length ? m.personalBlockers[0].split(' · ')[0] :
@@ -132,12 +232,77 @@ function mountCreation(root, { call, blob, detail }) {
   prompt.oninput = () => { $('output').textContent = prompt.value.length + ' / ' + prompt.maxLength; check() }
   $('.cr-refresh').onclick = () => reload()
   $('.cr-recent select').onchange = () => history()
-  $('.cr-search').onclick = () => {
-    query.hidden = !query.hidden
-    if (!query.hidden) query.focus()
-    else { query.value = ''; drawMenu() }
+  const cards={
+    MOSS:['本地生成，适合文字与海报排版。','本地','M12 2 2 7l10 5 10-5z M2 12l10 5 10-5 M2 17l10 5 10-5'],
+    Midjourney:['探索不同风格与构图。','MJ','M3 18h18l-2 3H5z M5 3q5 6 0 13h7Q12 8 5 3z M9 4q7 4 11 12h-6Q14 9 9 4z'],
+    Google:['结合参考图调整画面。','GOOGLE','M19 6a9 9 0 1 0 2 6h-9'],
+    OpenAI:['根据文字描述编辑图像。','OPENAI','M12 2a5 5 0 0 1 5 4v8l-5 3-5-3V8z M17 6a5 5 0 0 1 4 8l-7 4 M21 14q0 7-8 7l-7-4 M13 21q-6 3-9-4V9 M4 17q-4-3-1-9l7-4 M3 8Q5 1 12 2 M7 8l5-3 5 3 M12 5v6l5 3 M12 11l-5 3'],
+    MiniMax:['用起始图控制镜头与时长。','MINIMAX','M2 10v4m4-9v14m4-16v18m4-14v10m4-12v14m4-9v4'],
+    字节跳动:['用参考图编排连续动作。','SEEDANCE','M4 9v10m5-14v14m6-16v16m5-12v12'],
+    万相:['用文字或参考素材演绎场景。','WAN','M2 7l5 12 5-12 5 12 5-12'],
+    可灵:['用首尾帧控制动作和转场。','KLING','M6 4v16M19 4 9 12l10 8'],
+    Higgsfield:['用场景描述设计运动镜头。','MAGI','M3 13q-1-9 6-7t9 12q-4 3-8-1T8 9m5 1q5-7 8-1t-2 5'],
+    Grok:['从文字或参考图开始创作。','XAI','M20 10a8 8 0 1 1-6-6 M20 3 9 14h5z']
+  };
+  const path=d=>`<svg class="cc-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${d}"/></svg>`;
+
+  const trigger = $('.vf-choice')
+  const closeModels = bindModels(trigger, $('.vf-menu'), query, drawRows)
+  $('.vf-count button').onclick = () => { prompt.value = ''; prompt.oninput(); prompt.focus() }
+  $('.cr-search').onclick = () => { expand = !expand; drawMenu() }
+  function icon(p) {
+    const mark = node('i')
+    mark.innerHTML = path(Object.hasOwn(cards,p) ? cards[p][2] : 'M4 4h16v16H4z M8 8h8v8H8z')
+    return mark
   }
-  query.oninput = () => drawMenu()
+  function modelTitle(m) {
+    const op = opName(m)
+    return family(m) + (op !== m.model && op !== family(m) && op !== '文生图' ? ' · ' + op : '')
+  }
+  function drawRows() {
+    const terms = query.value.trim().toLowerCase().split(/\s+/)
+    models.replaceChildren()
+    for (const m of menu) {
+      const p = provider(m)
+      const info = [modelTitle(m),p,m.model,via(m),m.endpoint,m.path].join(' ').toLowerCase()
+      if (terms[0] ? !terms.every(t => info.includes(t)) : p !== provider(model)) continue
+      const row = btn('', () => {
+        closeModels()
+        trigger.focus({preventScroll:true})
+        switchTo(m)
+      }, m === model)
+      const desc = node('div',modelTitle(m))
+      desc.append(node('small',status(m)))
+      row.append(icon(p), desc, node('code',via(m)))
+      row.title = [m.model,m.endpoint,...m.personalBlockers].filter(Boolean).join(' · ')
+      models.append(row)
+    }
+    if (!models.children.length) models.append(node('span','没有匹配的模型或渠道'))
+  }
+  function drawMenu() {
+    const list = [...new Set(menu.map(provider))]
+    const selected = provider(model)
+    const visible = expand ? list : list.slice(0,4)
+    if (!visible.includes(selected)) visible[3] = selected
+    const more = $('.cr-search')
+    more.hidden = list.length <= 4
+    more.textContent = expand ? '收起 ︿' : '更多 〉'
+    providers.replaceChildren()
+    for (const p of visible) {
+      const rows = menu.filter(m => provider(m) === p)
+      const first = rows.find(m => !m.personalBlockers.length && !m.budgetUnit) ||
+        rows.find(m => !m.personalBlockers.length) || rows[0]
+      const card = btn('', () => { if (p !== selected) switchTo(first) }, p === selected)
+      const intro = Object.hasOwn(cards,p) ? cards[p] : [first.summary || '查看模型与可用渠道。',via(first)]
+      const caption = video && p === 'Google' ? '用文字或参考图规划镜头。' : intro[0]
+      card.append(icon(p), node('b',p), node('small',caption), node('code',intro[1]))
+      providers.append(card)
+    }
+    trigger.disabled = false
+    trigger.replaceChildren(icon(selected),node('b',modelTitle(model)),node('code',via(model)))
+    trigger.title = [modelTitle(model),via(model),status(model)].join(' · ')
+    if ($('.vf-menu').matches(':popover-open')) drawRows()
+  }
 
   function check() {
     const blocked = !model || model.personalBlockers.length || ((video || editing) && !ref)
@@ -148,72 +313,6 @@ function mountCreation(root, { call, blob, detail }) {
       video ? (draft.durationSeconds && draft.durationSeconds + ' 秒') : model && !model.personalBlockers.length && (model.nativeCandidates || 1) + ' 张'].filter(Boolean).join(' · ')
   }
 
-  function drawMenu() {
-    if (!model || !menu.length) return
-    const list = [...new Set(menu.map(provider))]
-    providers.replaceChildren()
-    const visible = expand ? list : [...new Set([...list.slice(0, 3), provider(model)])]
-    const best = list => list.find(m => !m.personalBlockers.length && !m.budgetUnit) ||
-      list.find(m => !m.personalBlockers.length) || list[0]
-    for (const p of visible) providers.append(btn(p, () => {
-      query.value = ''
-      if (provider(model) !== p) switchTo(best(menu.filter(m => provider(m) === p)))
-      else drawMenu()
-    }, provider(model) === p))
-    if (list.length > 3) providers.append(btn(expand ? '收起' : '更多', () => { expand = !expand; drawMenu() }))
-    const term = query.value.trim().toLowerCase()
-    const subset = menu.filter(m => term ? [family(m),provider(m),m.model,via(m),opName(m),m.endpoint,m.path]
-      .join(' ').toLowerCase().includes(term) : provider(m) === provider(model))
-    models.replaceChildren()
-    const grouped = new Map()
-    for (const row of subset) {
-      const key = [provider(row),family(row)].join(':')
-      if (!grouped.has(key)) grouped.set(key,[])
-      grouped.get(key).push(row)
-    }
-    for (const group of grouped.values()) {
-      const m = best(group)
-      const linked = new Set(group.map(via))
-      const b = btn(family(m), () => {
-        query.value = ''
-        if (group.includes(model)) drawMenu()
-        else switchTo(m)
-      }, group.includes(model))
-      b.append(node('span',linked.size > 1 ? linked.size + ' 个渠道' : status(m)))
-      b.title = [...linked].join(' · ')
-      models.append(b)
-    }
-    if (!models.children.length) models.append(node('span','没有匹配的模型或渠道'))
-    const siblings = menu.filter(m => provider(m) === provider(model) && family(m) === family(model))
-    const paths = [...new Set(siblings.map(via))]
-    adapters.replaceChildren()
-    for (const path of paths) {
-      const rows = siblings.filter(m => via(m) === path)
-      const b = paths.length === 1 ? node('span',path,'cr-fixed') : btn(path, () => {
-        if (!rows.includes(model)) switchTo(best(rows))
-      },via(model) === path)
-      b.title = status(best(rows))
-      adapters.append(b)
-    }
-    operations.replaceChildren()
-    const modes = siblings.filter(m => via(m) === via(model))
-    if (modes.length > 1) {
-      const select = node('select')
-      select.setAttribute('aria-label',via(model) === '本地' ? '执行引擎' : '操作')
-      for (const m of modes) {
-        const option = node('option',opName(m) + ' · ' + status(m))
-        option.selected = m === model
-        option.value = identity(m)
-        select.append(option)
-      }
-      select.onchange = () => {
-        const next = modes[select.selectedIndex]
-        select.value = identity(model)
-        switchTo(next)
-      }
-      operations.append(select)
-    }
-  }
   function changeRoute(next) {
     choose(next)
     void reload(false)
@@ -234,6 +333,27 @@ function mountCreation(root, { call, blob, detail }) {
     const wrap = node('div')
     wrap.innerHTML = title(index,label)
     const row = node('div','','cr-choices')
+    const ratios = key === 'aspectRatio'
+    if (ratios) {
+      row.classList.add('cr-ratios')
+      const order = ['1:1','16:9','9:16','3:4','4:3']
+      values = [...new Set([...order.filter(v => values.includes(v)), ...values])]
+      if (values.length > 5) {
+        const more = btn('', () => { row.classList.toggle('open'); fold() })
+        more.className = 'cr-search'
+        wrap.querySelector('.cr-label').append(more)
+        function fold() {
+          const open = row.classList.contains('open')
+          more.textContent = open ? '收起 ︿' : '更多 〉'
+          const selected = values.indexOf(draft[key])
+          Array.from(row.children).forEach((b,i) => {
+            b.hidden = !open && i >= (selected >= 5 ? 4 : 5) && i !== selected
+          })
+        }
+        row.addEventListener('click',fold)
+        queueMicrotask(fold)
+      }
+    }
     for (const value of values) {
       const label = ({adaptive:'自适应','fasth3-nvfp4':'FastH3 · NVFP4','du-0':'Singularity · DU-0'})[value] || String(value)
       const b = btn(label + (key === 'durationSeconds' ? ' 秒' : ''), () => {
@@ -244,8 +364,8 @@ function mountCreation(root, { call, blob, detail }) {
       if (key === 'aspectRatio' && /^\d+:\d+$/.test(value)) {
         const ratio = value.split(':').map(Number)
         const icon = node('i')
-        icon.style.width = 12 * Math.min(1,ratio[0]/ratio[1]) + 'px'
-        icon.style.height = 12 * Math.min(1,ratio[1]/ratio[0]) + 'px'
+        icon.style.width = 20 * Math.min(1,ratio[0]/ratio[1]) + 'px'
+        icon.style.height = 20 * Math.min(1,ratio[1]/ratio[0]) + 'px'
         b.prepend(icon)
       }
       if (values.length === 1) row.append(node('span', b.textContent,'cr-fixed'))
@@ -262,11 +382,11 @@ function mountCreation(root, { call, blob, detail }) {
       wrap.append(node('span', [model.summary,model.endpoint].filter(Boolean).join(' · ') || model.model))
       return
     }
-    wrap.innerHTML = title(5,video ? '起始图' : '参考图',video || editing ? '需要 1 张' : '可选 · 1 张')
+    wrap.innerHTML = title(4,(video ? '起始图' : '参考图') + (video || editing ? ' <em>*</em>' : ''), ref ? '1 / 1' : '')
     if (!video) {
       const mode = $('.cr-mode')
-      mode.replaceChildren(...['创建','参考编辑'].map((t,i) => {
-        const button = btn(t, () => { editing = !!i; reference(); check() }, !!i === editing)
+      mode.replaceChildren(...['创建','编辑'].map((t,i) => {
+        const button = btn(t, () => { editing = !!i; if (!editing) ref = null; reference(); check() }, !!i === editing)
         button.disabled = i === 1 && !model.acceptsUpload
         return button
       }))
@@ -277,6 +397,12 @@ function mountCreation(root, { call, blob, detail }) {
     }
     const row = node('div','','cr-choices')
     row.append(btn(ref ? (ref.source === 'moss' ? '已选择 MOSS 作品' : '提交时选择本地文件') : '＋ 添加参考图', picker))
+    if (!ref) {
+      const add = row.firstChild
+      add.className = 'cr-add'
+      add.setAttribute('aria-label','添加参考图')
+      add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
+    }
     if (ref) row.append(btn('移除',() => { ref = null; reference(); check() }))
     wrap.append(row)
   }
@@ -285,7 +411,7 @@ function mountCreation(root, { call, blob, detail }) {
     const dialog = node('dialog','','cr-picker')
     const panel = node('div','','cr-pop')
     const tabs = node('div','','cr-choices')
-    const select = source => { ref = source; dialog.close(); reference(); check() }
+    const select = source => { ref = source; editing = !video; dialog.close(); reference(); check() }
     const items = ['本地上传','网址','图片历史','视频历史']
     const selectTab = async index => {
       for (const [i,button] of Array.from(tabs.children).entries()) button.setAttribute('aria-pressed',String(index===i))
@@ -336,16 +462,16 @@ function mountCreation(root, { call, blob, detail }) {
       if (values.length) draft[key] = values.includes(old) ? old : values[0]
       if (values.length) rows.append(choices(n,t,key,values))
     }
-    option(6,'宽高比','aspectRatio',m.aspectRatios)
+    option(5,'宽高比','aspectRatio',m.aspectRatios)
     if (video) {
-      if(m.resolutions.length) option(7,'分辨率','resolution',m.resolutions)
-      option(7,'输出规格','qualityProfile',m.qualityProfiles)
+      if(m.resolutions.length) option(6,'分辨率','resolution',m.resolutions)
+      option(6,'输出规格','qualityProfile',m.qualityProfiles)
       if (m.seconds) {
         const { minimum:min,maximum:max } = m.seconds
         const durations = [...new Set([min,5,10,15,max].filter(v=>v>=min && v<=max))]
         if (!draft.durationSeconds && durations.includes(5)) draft.durationSeconds = 5
         if (saved?.durationSeconds >= min && saved.durationSeconds <= max && !durations.includes(saved.durationSeconds)) durations.push(saved.durationSeconds)
-        option(8,'时长','durationSeconds',durations)
+        option(7,'时长','durationSeconds',durations)
         if (max-min+1 > durations.length) {
           const input = node('input')
           Object.assign(input,{type:'range',min,max,step:1,value:draft.durationSeconds})
@@ -369,7 +495,7 @@ function mountCreation(root, { call, blob, detail }) {
       label.append(input)
       rows.append(label)
     } else {
-      option(7,'分辨率','resolution',m.resolutions)
+      option(6,'分辨率','resolution',m.resolutions)
     }
     if (previous && (!m.acceptsUpload || m.personalBlockers.length) && ref) {
       ref = null
@@ -613,8 +739,12 @@ function mountCreation(root, { call, blob, detail }) {
       if(version!==catalogVersion) return
       loading=true
       submit.disabled=true
-      for (const el of [providers,models,adapters,operations,$('.cr-options'),$('.cr-reference'),$('.cr-mode')]) el.replaceChildren()
+      for (const el of [providers,models,$('.cr-options'),$('.cr-reference'),$('.cr-mode')]) el.replaceChildren()
       alert.textContent=error?.message==='NO_OPTIONS'?'暂时没有支持个人创作的模型。':'当前安装未开放创作或服务暂不可用。'
+      closeModels()
+      trigger.disabled = true
+      trigger.textContent = '暂无模型'
+      $('.cr-search').hidden = true
       menu=[]
       providers.append(btn('重新读取',reload))
     }
@@ -629,6 +759,7 @@ function mountCreation(root, { call, blob, detail }) {
       void reload()
     },
     hide() {
+      closeModels()
       active=false
       ++rev
       ++catalogVersion
