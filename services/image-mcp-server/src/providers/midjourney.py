@@ -3,6 +3,8 @@ import base64
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 import hashlib
+import io
+from PIL import Image
 import json
 import os
 import re
@@ -60,16 +62,58 @@ def validation_config(raw=None):
         return {}, ""
 
 
+def selection_ids(p):
+    src = p.get("source_artifact_id")
+    mask = p.get("mask_artifact_id")
+    refs = p.get("reference_artifact_ids") or []
+    if not src or not isinstance(mask, str) or not mask.strip() or len(refs) != 1:
+        raise ValueError("selection_requires_source_mask_reference")
+    ids = [src, mask.strip(), refs[0]]
+    if len(set(ids)) != 3:
+        raise ValueError("selection_inputs_must_differ")
+    return ids
+
+
+def selection_hashes(store, project, p):
+    hashes = []
+    for i, aid in enumerate(selection_ids(p)):
+        art = store.get(aid, project)
+        data = store.content_path(art).read_bytes()
+        if hashlib.sha256(data).hexdigest() != art.sha256:
+            raise ValueError("source_integrity_failed")
+        hashes.append(art.sha256)
+        with Image.open(io.BytesIO(data)) as img:
+            if img.getexif().get(274, 1) != 1 or img.width * img.height > 64 * 1024 * 1024:
+                raise ValueError("invalid_image_orientation_or_size")
+            if i == 0:
+                if img.format not in ("PNG", "JPEG"):
+                    raise ValueError("invalid_selection_source")
+                size = img.size
+            elif i == 1:
+                if img.format != "PNG" or img.mode != "L" or img.size != size or "transparency" in img.info:
+                    raise ValueError("invalid_selection_mask")
+                hist = img.histogram()
+                if not hist[0] or not hist[255] or sum(hist[1:255]):
+                    raise ValueError("invalid_selection_mask")
+    if len(set(hashes)) != 3:
+        raise ValueError("selection_inputs_must_differ")
+    return hashes
+
+
 def normalize(params):
     p = dict(params)
-    if p.get("action") not in ("generate", "edit") or p.get("upscale") is not None:
+    if p.get("action") not in ("generate", "edit", "inpaint") or p.get("upscale") is not None:
         raise ValueError("capability_not_supported")
+    select = p["action"] == "inpaint"
+    mask = p.pop("mask_artifact_id", None)
+    if not select and mask is not None:
+        raise ValueError("unsupported_parameter")
     allowed = {
         "model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "thinking",
         "seed", "stylize", "chaos", "weird", "sref", "sw", "negative_prompt",
         "personalize", "stealth", "source_artifact_id", "reference_artifact_ids",
         "resolution", "quality", "channel_account_id", "budget_limit", "budget_unit",
-        "resubmit_of", "style_references",
+        "resubmit_of", "style_references", "edit_add",
     }
     if any(k not in allowed and v not in (None, "", [], "auto") for k, v in p.items()):
         raise ValueError("unsupported_parameter")
@@ -105,8 +149,20 @@ def normalize(params):
         raise ValueError("source_artifact_required")
     explicit_speed = p.get("speed") is not None
     if not p.get("model"):
-        p["model"] = "midjourney-v8.2" if p["action"] == "edit" else DEFAULT_MIDJOURNEY_MODEL
+        p["model"] = "midjourney-v8.2" if p["action"] in ("edit", "inpaint") else DEFAULT_MIDJOURNEY_MODEL
+    if select:
+        if p["model"] != "midjourney-v8.2" or p.get("style_references"):
+            raise ValueError("capability_not_supported")
+        # Share only common edit flag validation. APIMart never receives this request.
+        p["action"] = "edit"
+    if p.get("edit_add") and (select or p["action"] != "edit" or p["model"] != "midjourney-v8.2"
+                              or not p.get("source_artifact_id") or len(input_ids) != 2
+                              or len(p.get("reference_artifact_ids", [])) != 1 or p.get("style_references")):
+        raise ValueError("invalid_edit_reference")
     p = normalize_apimart_params(p)
+    if select:
+        p.update(action="inpaint", mask_artifact_id=mask)
+        p["mask_artifact_id"] = selection_ids(p)[1]
     if not explicit_speed:
         p.pop("speed", None)
     account = p.get("channel_account_id")
@@ -177,6 +233,8 @@ class MidjourneyChannel(ImageChannel):
     def check(self, project, actor, params):
         value = self.document(actor)
         cap = next((c for c in value["capabilities"] if c.get("capability_id") == params["capability_id"] and c.get("model_id") == params["model"]), {})
+        if params.get("action") == "inpaint" and cap.get("operation") != "image.inpaint":
+            raise ValueError("capability_not_supported")
         if cap.get("execution_state") == "enabled":
             return
         cfg, digest = validation_config()
@@ -218,14 +276,22 @@ class MidjourneyChannel(ImageChannel):
                     raise ValueError("unsupported_parameter")
                 if params.get("action") == "edit" and not input_ids:
                     raise ValueError("source_artifact_required")
+                select = params["action"] == "inpaint"
+                if select:
+                    input_ids = selection_ids(params)
                 inputs = []
                 for idx, artifact_id in enumerate(input_ids):
                     art = manager.artifacts.get(artifact_id, job.project_id)
                     data = manager.artifacts.content_path(art).read_bytes()
                     if hashlib.sha256(data).hexdigest() != art.sha256:
                         raise ValueError("source_integrity_failed")
+                    role = "source" if (idx == 0 and params.get("action") == "edit") else "image_prompt"
+                    if select:
+                        if art.sha256 != params["selection_hashes"][idx]:
+                            raise ValueError("source_integrity_failed")
+                        role = ("source", "mask", "image_prompt")[idx]
                     inputs.append({
-                        "role": "source" if (idx == 0 and params.get("action") == "edit") else "image_prompt",
+                        "role": role,
                         "ordinal": idx,
                         "mime": art.media_type,
                         "bytes": base64.b64encode(data).decode("ascii"),
@@ -256,8 +322,8 @@ class MidjourneyChannel(ImageChannel):
                     parameters["sw"] = params["sw"]
                 if params.get("aspect_ratio"):
                     parameters["ar"] = params["aspect_ratio"]
-                if params.get("action") == "edit":
-                    parameters["mode"] = "edit"
+                if params.get("action") in ("edit", "inpaint"):
+                    parameters["mode"] = "edit_add" if params.get("edit_add") else params["action"]
                 payload = dict(organization_id=actor["organization_id"], project_id=job.project_id,
                                user_id=actor["user_id"], domain_task_id=job.task_id, idempotency_key=job.task_id,
                                capability_id=params["capability_id"], model_id=params["model"], inputs=inputs,

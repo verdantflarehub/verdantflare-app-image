@@ -217,6 +217,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "prompt": {"type": "string", "description": "Editing target, affected region and preservation constraints. For texture cleanup, retain identity, real material detail, scene state, lighting and intentional grain. Ordinary image editing does not guarantee unchanged pixels outside the target."},
                 "reference_artifact_ids": {"type": "array", "items": {"type": "string"}},
                 "mask_artifact_id": {"type": "string"},
+                "edit_add": {"type": "boolean", "description": "MJ membership V8.2: attach one reference as an Edit image"},
                 "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"]},
                 "resolution": {"type": "string", "enum": ["1k", "2k", "4k"], "description": "Target resolution (1k/2k for Grok and MOSS-Image; 2k/4k for Codex)"},
                 "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"], "default": "codex"},
@@ -258,7 +259,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "mask_artifact_id": {"type": "string", "description": "Mask image artifact ID"},
                 "prompt": {"type": "string", "description": "Describe the masked change and material scale; preserve required texture, lighting and scene state. Inspect mask boundaries and surrounding detail after generation."},
                 "reference_artifact_ids": {"type": "array", "items": {"type": "string"}},
-                "engine": {"type": "string", "enum": ["codex", "gemini", "grok", "comfyui"], "default": "codex"},
+                "engine": {"type": "string", "enum": ["codex", "gemini", "grok", "comfyui", "midjourney"], "default": "codex"},
                 "model": {"type": "string"},
                 "denoise": {"type": "number"},
                 "workflow_params": {"type": "object"},
@@ -1337,6 +1338,7 @@ async def image_edit(
     prompt: str,
     reference_artifact_ids: list[str] | None = None,
     mask_artifact_id: str | None = None,
+    edit_add: bool = False,
     engine: str = "codex",
     model: str = "",
     moss_mode: str | None = None,
@@ -1405,6 +1407,10 @@ async def image_edit(
         "quality": quality,
         "background": background,
     }
+    if edit_add:
+        if engine != "midjourney":
+            raise ValueError("capability_not_supported")
+        params["edit_add"] = True
     if moss_mode is not None:
         params["moss_mode"] = moss_mode
     if aspect_ratio is not None:
@@ -1491,7 +1497,7 @@ async def image_inpaint(
     engine = _infer_engine_from_model(engine, model)
     resolved_model = model or (
         {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
-         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v9"}.get(engine.lower(), "")
+         "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v9", "midjourney": "midjourney-v8.2"}.get(engine.lower(), "")
     )
     params = {
         "action": "inpaint",

@@ -87,6 +87,69 @@ class MidjourneyTests(unittest.TestCase):
         manager.tasks.claim_task(task.task_id)
         return TaskJob(task.task_id, self.project, "midjourney", "generate", params)
 
+    def test_reference_selection_discovery(self):
+        manager = self.manager()
+        cap = dict(capability_id="mj.v8_2.inpaint", model_id="midjourney-v8.2",
+                   operation="image.inpaint", execution_state="adapter_connected_unverified")
+        self.channel.catalog = dict(capabilities=[cap])
+        def discover():
+            with patch.object(self.channel, "capabilities"):
+                engines = manager._build_capabilities()["engines"]
+            engine = next(e for e in engines if e["engine"] == "midjourney")
+            model = next(m for m in engine["model_catalog"] if m["model_id"] == "midjourney-v8.2")
+            return model.get("reference_selection"), "inpaint" in engine["order_capabilities"]
+        self.assertEqual(discover(), (None, False))
+        self.channel.first_validation_status = "matched"
+        self.cfg["capabilities"].append("mj.v8_2.inpaint")
+        with patch.dict(os.environ, IMAGE_CHANNEL_FIRST_VALIDATION_JSON=json.dumps(self.cfg)):
+            self.assertEqual(discover(), ("validation_only", False))
+        cap["execution_state"] = "enabled"
+        self.assertEqual(discover(), ("enabled", True))
+
+    def test_select_roles_and_recovery(self):
+        manager = self.manager()
+        def add(data):
+            return manager.artifacts.create_from_bytes(self.project, "test.png", data).artifact_id
+
+        mask = Image.new("L", (8, 8))
+        mask.putpixel((2, 3), 255)
+        buf = io.BytesIO()
+        mask.save(buf, "PNG")
+        args = dict(action="inpaint", prompt="face", source_artifact_id=add(self.raw[0]),
+                    mask_artifact_id=add(buf.getvalue()), reference_artifact_ids=[add(self.raw[1])])
+        with self.assertRaisesRegex(ValueError, "capability_not_supported"):
+            manager.prepare("midjourney", self.project, args)
+        with patch.object(self.channel, "check"):
+            for bad in [dict(model="midjourney-v9"), dict(mask_artifact_id=None),
+                        dict(mask_artifact_id=add(self.raw[2])), dict(reference_artifact_ids=[]),
+                        dict(reference_artifact_ids=[args["source_artifact_id"]])]:
+                with self.assertRaises(ValueError):
+                    manager.prepare("midjourney", self.project, dict(args, **bad))
+            params = manager.prepare("midjourney", self.project, args)
+            self.assertEqual(params["capability_id"], "mj.v8_2.inpaint")
+            task = manager.tasks.create(self.project, "sel", "midjourney", params)
+            manager.tasks.claim_task(task.task_id)
+            job = TaskJob(task.task_id, self.project, "midjourney", "inpaint", params)
+            self.fail_after = 1
+            self.commits = []
+            posted = []
+            def capture(req):
+                if req.method == "POST":
+                    posted.append(json.loads(req.content))
+                    return httpx.Response(200, json=dict(schema_version=1, call_id="call_abcdef",
+                        account_id="default", accepted=True, state="succeeded", outputs=self.outputs))
+                return self.handle(req)
+            with httpx.Client(transport=httpx.MockTransport(capture)) as client, patch.object(self.channel, "client", client):
+                with self.assertRaises(httpx.ReadError):
+                    manager._execute_channel(job)
+                manager.tasks.recover_hanging_tasks()
+                manager._recover_channel_unknown(manager.tasks.get(job.task_id))
+                manager.recover_original(job.task_id, self.actor, "a"*32)
+            self.assertEqual(len(posted), 1)
+            self.assertEqual(posted[0]["parameters"]["mode"], "inpaint")
+            self.assertEqual([i["role"] for i in posted[0]["inputs"]], ["source", "mask", "image_prompt"])
+            self.assertEqual(manager.tasks.get(job.task_id).status, "completed")
+
     def test_resume_each_partial_commit_without_rewriting(self):
         for count in (1, 2, 3):
             with self.subTest(count=count):

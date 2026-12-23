@@ -376,6 +376,8 @@ class TaskQueueManager:
             normalized = midjourney.normalize(params)
             normalized.update(selected_model=normalized["model"], executed_model=normalized["model"])
             self.midjourney_channel.check(project_id, actor, normalized)
+            if normalized["action"] == "inpaint":
+                normalized["selection_hashes"] = midjourney.selection_hashes(self.artifacts, project_id, normalized)
             if self.channel_directory is not None:
                 origin = self.channel_directory.resolve("midjourney", normalized["capability_id"], allow_unverified=normalized.get("validation_run", False))
                 if origin != self.midjourney_channel.endpoint:
@@ -507,11 +509,16 @@ class TaskQueueManager:
         actions = ["generate", "edit"]
         if engine == "codex":
             actions.extend(["inpaint", "create_set"])
+        if engine == "midjourney" and any(
+            m.get("reference_selection") == "enabled" for m in item.get("model_catalog", [])
+        ):
+            actions.append("inpaint")
         operations = {}
         for action in actions:
             operation = "generate" if action in {"generate", "create_set"} else "edit"
             if engine == "midjourney":
-                if not any(operation in model["operations"] for model in item["model_catalog"]):
+                if not any(action in model["operations"] or "image." + action in model["operations"]
+                           for model in item["model_catalog"]):
                     continue
             elif self.channel_directory is not None:
                 capability = "image" if engine == "google-flow" else "image." + operation
@@ -730,6 +737,18 @@ class TaskQueueManager:
                     operations=[c.get("operation") or c["capability_id"].rsplit(".", 1)[-1] for c in enabled],
                     execution_state="enabled" if enabled else "adapter_connected_unverified",
                     readiness="not_checked" if not checked else "unavailable")
+                if checked and mid == "midjourney-v8.2":
+                    select_id = "mj.v8_2.inpaint"
+                    cfg, digest = midjourney.validation_config()
+                    if any(c["capability_id"] == select_id and c.get("operation") == "image.inpaint" for c in enabled):
+                        entry["reference_selection"] = "enabled"
+                    elif (digest and self.midjourney_channel.first_validation_status == "matched"
+                          and select_id in cfg["capabilities"]
+                          and (self.channel_directory is None or self.channel_directory.resolve(
+                              "midjourney", select_id, allow_unverified=True) == self.midjourney_channel.endpoint)
+                          and any(c.get("capability_id") == select_id and c.get("operation") == "image.inpaint"
+                                  and c.get("execution_state") == "adapter_connected_unverified" for c in caps)):
+                        entry["reference_selection"] = "validation_only"
                 if checked and len(generate) == 1:
                     # Only native MJ, not the similarly named APIMart route.
                     entry.update(modes=["generate"], readiness="ready", native_candidates=4,
