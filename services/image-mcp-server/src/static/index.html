@@ -2725,8 +2725,9 @@
             const base = '/artifacts/' + encodeURIComponent(task.artifactId);
             return {
               prompt: task.prompt,
-              cover: () => requestApi(base + '/thumbnail?edge=320', {blob:true}),
-              media: () => requestApi(base + '/content', {blob:true})
+              path: task.engine, model: raw.model || raw.request_params?.model || task.model,
+              label: task.model, aspectRatio: task.requestedAspectRatio, resolution: task.requestedResolution,
+              cover: (artifact = task.artifactId) => requestApi('/artifacts/' + encodeURIComponent(artifact) + '/thumbnail?edge=320', {blob:true})
             };
           },
           works: () => switchView('tasks'),

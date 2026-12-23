@@ -196,7 +196,13 @@ function mountCreation(root, { call, blob, detail, preview }) {
   const providers = $('.cr-providers'), models = $('.cr-models'), alert = $('.cr-alert')
   let active = false, sending = false, menu = [], model, expand = false, draft = {}
   let intent, current, seq = 0, tick, rev = 0, urls = [], original
-  let ref = null, editing = false
+  let refs = [], editing = false
+  let previewName = ''
+  const nameOf = m => [family(m),via(m)].join(' · ')
+  function heading(text) {
+    previewName = text
+    $('.cr-name').textContent = text || (model ? nameOf(model) : '创作预览')
+  }
   const success = s => ['completed','succeeded','partial'].includes(s)
   const phase = s => success(s) ? '已完成' : ['canceled','cancelled','failed'].includes(s) ? '已停止' : '进行中'
   // Family names are for grouping only. Keep execution keys case-sensitive.
@@ -310,7 +316,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
   }
 
   function check() {
-    const blocked = !model || model.personalBlockers.length || ((model.referenceCount === 1 || editing) && !ref)
+    const blocked = !model || model.personalBlockers.length || (editing && !refs.length)
     submit.disabled = !!(blocked || loading || prompt.value.length > prompt.maxLength || sending || !prompt.value.trim() || intent && !current ||
       model?.budgetUnit && !(Number(draft.budgetLimit) > 0))
     submit.textContent = sending ? '正在提交…' : '生成' + noun
@@ -324,12 +330,13 @@ function mountCreation(root, { call, blob, detail, preview }) {
   }
   function switchTo(next) {
     if (sending || !next || identity(next) === identity(model)) return
-    const incompatible = ref && (!next.acceptsUpload || next.personalBlockers.length)
+    const allowed = next.personalBlockers.length ? 0 : editing ? next.edit?.max || 0 : next.maxImages || 0
+    const incompatible = refs.length > allowed
     if (!incompatible) return changeRoute(next)
     const dialog = node('dialog','','cr-picker')
     dialog.append(node('strong','新渠道不支持当前参考图'),
       node('p','切换将移除参考图，提示词会保留。'),
-      btn('取消',()=>dialog.close()),btn('移除并切换',()=>{dialog.close();ref=null;editing=false;changeRoute(next)}))
+      btn('取消',()=>dialog.close()),btn('移除并切换',()=>{dialog.close();refs.splice(0).forEach(release);editing=false;changeRoute(next)}))
     root.append(dialog)
     dialog.onclose = () => dialog.remove()
     dialog.showModal()
@@ -379,78 +386,200 @@ function mountCreation(root, { call, blob, detail, preview }) {
     wrap.append(row)
     return wrap
   }
+  function limit() {
+    return editing ? model.edit?.max || 0 : model.maxImages || 0
+  }
+  function release(item) {
+    if (item.tempURL) URL.revokeObjectURL(item.tempURL)
+    if (item.input.source === 'picked') void call({action:'release',handle:item.input.handle}).catch(()=>{})
+  }
+  function trimRefs() {
+    refs.splice(limit()).forEach(release)
+  }
+  function chips(container, items, remove) {
+    container.replaceChildren()
+    items.forEach((item,i)=>{
+      const chip = node('div','','cr-chip')
+      const img = node('img')
+      img.src = item.thumb
+      img.alt = (editing && i === 0 ? '底图' : '参考图') + (i+1)
+      const drop = btn('×',()=>remove(i))
+      drop.setAttribute('aria-label','移除'+img.alt)
+      chip.append(img, node('small',editing && i === 0 ? '底图' : String(i+1)), drop)
+      container.append(chip)
+    })
+  }
   function reference() {
     const wrap = $('.cr-reference')
-    wrap.replaceChildren()
-    $('.cr-mode').replaceChildren()
-    if (model.personalBlockers.length) {
-      wrap.append(node('span', [model.summary,model.endpoint].filter(Boolean).join(' · ') || model.model))
+    const mode = $('.cr-mode')
+    mode.replaceChildren(...['创建','编辑'].map((t,i)=>{
+      const b = btn(t,()=>{
+        if (editing === !!i) return
+        const max = i ? model.edit?.max : model.maxImages
+        if (refs.length > (max || 0) && !confirm('切换会移除不兼容的图片，继续吗？')) return
+        editing = !!i
+        choose(model)
+      }, !!i === editing)
+      b.disabled = i === 1 && (!model.edit || !!model.personalBlockers.length)
+      if (b.disabled) b.title = '该模型当前未开放编辑'
+      return b
+    }))
+    const max = limit()
+    wrap.innerHTML = title(4,editing ? '底图与参考图 <em>*</em>' : '参考图',max ? refs.length+' / '+max : '')
+    if (!max) {
+      wrap.append(node('span',model.edit ? '创建仅支持文字，修改已有图片请切换到编辑。' : '该模型当前仅开放文本生成'))
       return
     }
-    if (video && model.referenceCount === 0) {
-      wrap.append(node('span','文生视频 · 无需参考图'))
-      return
-    }
-    wrap.innerHTML = title(4,(video ? '起始图' : '参考图') + (video || editing ? ' <em>*</em>' : ''), ref ? '1 / 1' : '')
-    if (!video) {
-      const mode = $('.cr-mode')
-      mode.replaceChildren(...['创建','编辑'].map((t,i) => {
-        const button = btn(t, () => { editing = !!i; if (!editing) ref = null; reference(); check() }, !!i === editing)
-        button.disabled = i === 1 && !model.acceptsUpload
-        return button
-      }))
-    }
-    if (!model.acceptsUpload && !video) {
-      wrap.append(node('span','该模型当前仅开放文本生成'))
-      return
-    }
-    const row = node('div','','cr-choices')
-    row.append(btn(ref ? (ref.source === 'moss' ? '已选择 MOSS 作品' : '提交时选择本地文件') : '＋ 添加参考图', picker))
-    if (!ref) {
-      const add = row.firstChild
-      add.className = 'cr-add'
-      add.setAttribute('aria-label','添加参考图')
-      add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
-    }
-    if (ref) row.append(btn('移除',() => { ref = null; reference(); check() }))
+    const row = node('div','','cr-strip')
+    chips(row, refs, i => {
+      refs.splice(i,1).forEach(release)
+      if (editing && i === 0) refs.splice(0).forEach(release)
+      reference(); check()
+    })
+    const add = btn('',picker)
+    add.className = 'cr-add'
+    add.setAttribute('aria-label',refs.length === max ? '更换参考图' : '添加参考图')
+    add.title = add.getAttribute('aria-label')
+    add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
+    row.append(add)
     wrap.append(row)
+    if (editing) wrap.append(node('span',model.edit.scene ? '首张为无人场景底图，可另加一张风格参考。' : '首张为编辑底图。'))
   }
 
   function picker() {
     const dialog = node('dialog','','cr-picker')
-    const panel = node('div','','cr-pop')
-    const tabs = node('div','','cr-choices')
-    const select = source => { ref = source; editing = !video; dialog.close(); reference(); check() }
-    const items = ['本地上传','网址','图片历史','视频历史']
-    const selectTab = async index => {
-      for (const [i,button] of Array.from(tabs.children).entries()) button.setAttribute('aria-pressed',String(index===i))
-      panel.replaceChildren()
-      const msg = node('span')
-      if (index === 0 && model.acceptsUpload) {
-        msg.textContent = '为保护本地文件，提交时由 Studio 打开文件选择器。支持 PNG、JPEG、WebP。'
-        panel.append(msg,btn('使用本地图片',() => select({source:'upload'})))
-      } else if (index === 2 && video) {
-        panel.append(msg)
-        msg.textContent = '读取个人 MOSS 图片…'
-        try {
-          const photos = await call({action:'references'})
-          if (!panel.contains(msg)) return
-          msg.textContent = photos.length ? '选择已完成的 MOSS 图片' : '个人空间暂无可用的 MOSS 图片'
-          for (const item of photos) panel.append(btn('图片 · ' + item.taskId.slice(-8), () =>
-            select({source:'moss', taskId:item.taskId, sha256:item.sha256})))
-        } catch { msg.textContent = '当前无法读取个人图片，请稍后重试。' }
-      } else {
-        msg.textContent = ['当前模型未开放文件上传','该应用未开放网址导入，请使用本地文件。',
-          '当前模型未开放历史引用，请先下载原件。','当前未开放视频抽帧，请使用本地图片。'][index]
-        panel.append(msg)
+    const tabs = node('div','','cr-choices'), panel = node('div','','cr-pop')
+    const summary = node('strong'), strip = node('div','','cr-strip')
+    const msg = node('small','','cr-feedback')
+    msg.setAttribute('role','status')
+    const selected = refs.slice()
+    let page = 0, busy = false
+    const done = btn('完成',()=>{
+      refs.filter(item=>!selected.includes(item)).forEach(release)
+      refs = selected.slice()
+      dialog.close()
+      reference()
+      check()
+    })
+    const update = () => {
+      summary.textContent = '添加图片引用　'+selected.length+' / '+limit()
+      done.disabled = busy
+      chips(strip,selected,i=>{
+        const [removed] = selected.splice(i,1)
+        if (!refs.includes(removed)) release(removed)
+        msg.textContent=''
+        update()
+      })
+    }
+    const take = async read => {
+      if (busy) return
+      if (selected.length >= limit()) { msg.textContent='已达上限，请先移除需要更换的图片。';return }
+      busy = true
+      msg.textContent='正在核对原件…'
+      update()
+      try {
+        const item = await read()
+        if (!dialog.open || !active) { release(item);return }
+        if (selected.some(r => r.input.sha256 && r.input.sha256 === item.input.sha256)) {
+          release(item);msg.textContent='这张图已经选过了。';return
+        }
+        selected.push(item)
+        msg.textContent=''
+      } catch {
+        msg.textContent='未添加图片。请检查是否已取消、图片可读且不超过 20 MiB，或重新选择。'
+      } finally { busy=false;update() }
+    }
+    const pick = (args={})=>take(async()=>{
+      const {handle,thumbnail} = await call({action:'pick',...args})
+      return {input:{source:'picked',handle},thumb:thumbnail}
+    })
+    const addHistory = (taskId,o)=>take(async()=>{
+      const file = await verifiedFile(o)
+      const tempURL = URL.createObjectURL(file)
+      return {input:{source:'history',taskId,index:o.index,sha256:o.sha256},thumb:tempURL,tempURL}
+    })
+    const showTask = async (id,version,position) => {
+      const data = await call({action:'imageResult',taskId:id})
+      if (page !== version || !dialog.open) return
+      for (const o of data.outputs) {
+        if (position != null && o.index !== position) continue
+        const b = btn(id.slice(-6)+' · #'+(o.index+1),()=>addHistory(id,o))
+        b.className='cr-thumb'
+        panel.append(b)
+        if (preview) preview(id).then(t=>t.cover(o.artifactId)).then(file=>{
+          if (page !== version || !dialog.open) return
+          const img = node('img')
+          img.alt=''
+          img.src = URL.createObjectURL(file)
+          thumbs.push(img.src)
+          b.prepend(img)
+        }).catch(()=>{})
       }
     }
-    items.forEach((t,i) => tabs.append(btn(t,()=>selectTab(i))))
-    dialog.append(node('strong','添加图片引用'),tabs,panel,btn('取消',()=>dialog.close()))
+    const thumbs=[]
+    function flush() { thumbs.splice(0).forEach(url=>URL.revokeObjectURL(url)) }
+    async function selectTab(index,offset=0) {
+      const version = ++page
+      flush()
+      msg.textContent=''
+      for(const [i,b] of Array.from(tabs.children).entries()) b.setAttribute('aria-pressed',String(i===index))
+      panel.replaceChildren()
+      if (!index) {
+        panel.append(node('span','选择本地图片，确认生成时再上传。'),btn('选择文件',()=>pick()),
+          node('span','PNG · JPEG · WebP　每张不超过 20 MiB'))
+        return
+      }
+      if (index === 1) {
+        const field=node('input')
+        field.type='url'
+        field.placeholder='粘贴 Studio 图片作品详情链接'
+        const open = btn('读取图片',async()=>{
+          try {
+            const link=new URL(field.value.trim())
+            const match=/^#\/apps\/image-mcp\/tasks\/(imgtask-[a-f0-9]{16})(?:\?index=(\d+))?$/.exec(link.hash)
+            if (!match || link.origin !== location.origin || link.username || link.password || link.search) throw Error()
+            panel.replaceChildren(field,open)
+            msg.textContent='正在核验本人作品…'
+            await showTask(match[1],version,match[2] ? Number(match[2]) : null)
+            if (version===page) msg.textContent=panel.children.length>2?'请选择具体原图。':'没有找到对应图片。'
+          } catch { if(version===page) msg.textContent='只支持本人空间可读取的 Studio 图片作品详情链接。' }
+        })
+        panel.append(field,open)
+        return
+      }
+      msg.textContent='正在读取本人作品…'
+      try {
+        const images=index===2
+        const list=await call(images?{action:'history',offset,limit:6}:{action:'videoReferences',offset})
+        if(version!==page || !dialog.open)return
+        let unavailable=list.unavailable
+        if(images) {
+          const read = await Promise.allSettled(list.tasks.filter(t=>success(t.status)).map(t=>showTask(t.taskId,version)))
+          unavailable=read.some(r=>r.status==='rejected')
+        } else {
+          for(const {taskId,index:i} of list.items) panel.append(btn('视频 '+taskId.slice(-8)+' · 图片 '+(i+1),
+            ()=>pick({taskId,index:i})))
+        }
+        if(version!==page || !dialog.open)return
+        msg.textContent=unavailable?'部分原件不可读，可切换来源。':panel.children.length?'':images?'本页没有可用图片。':'本页视频没有已登记的参考图。'
+        if(offset)panel.append(btn('上一页',()=>selectTab(index,offset-6)))
+        if(list.total>offset+6)panel.append(btn('下一页',()=>selectTab(index,offset+6)))
+      }catch{if(page===version)msg.textContent='历史暂不可用，请重试或上传本地图片。'}
+    }
+    ;['本地上传','网址','图片历史','视频历史'].forEach((t,i)=>tabs.append(btn(t,()=>selectTab(i))))
+    const footer=node('div','','cr-row')
+    footer.append(msg,btn('取消',()=>dialog.close()),done)
+    dialog.append(summary,tabs,panel,strip,footer)
     root.append(dialog)
-    dialog.onclose = () => dialog.remove()
+    dialog.onclose=()=>{
+      page++
+      flush()
+      selected.filter(item=>!refs.includes(item)).forEach(release)
+      dialog.remove()
+    }
     dialog.showModal()
-    selectTab(model.acceptsUpload ? 0 : 2)
+    update()
+    void selectTab(0)
   }
   function choose(m) {
     const previous = model
@@ -461,7 +590,9 @@ function mountCreation(root, { call, blob, detail, preview }) {
     model = m
     prompt.maxLength = m.promptLimit || 2000
     $('output').textContent = prompt.value.length + ' / ' + prompt.maxLength
-    $('.cr-name').textContent = [family(m), via(m), opName(m) !== m.model && opName(m) !== '文生图' && opName(m)].filter(Boolean).join(' · ')
+    if (!previewName) heading('')
+    if (!m.edit || m.personalBlockers.length || (previous && identity(previous) !== identity(m) && !refs.length)) editing = false
+    trimRefs()
     drawMenu()
     reference()
     const rows = $('.cr-options')
@@ -471,7 +602,8 @@ function mountCreation(root, { call, blob, detail, preview }) {
       if (values.length) draft[key] = values.includes(old) ? old : values[0]
       if (values.length) rows.append(choices(n,t,key,values))
     }
-    option(5,'宽高比','aspectRatio',m.aspectRatios)
+    if (editing && m.edit.inheritAspect) rows.append(node('span','宽高比 · 跟随底图','cr-fixed'))
+    else option(5,'宽高比','aspectRatio',m.aspectRatios)
     if (video) {
       if(m.resolutions.length) option(6,'分辨率','resolution',m.resolutions)
       option(6,'输出规格','qualityProfile',m.qualityProfiles)
@@ -505,11 +637,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
       rows.append(label)
     } else {
       option(6,'分辨率','resolution',m.resolutions)
-    }
-    if (previous && (!m.acceptsUpload || m.personalBlockers.length) && ref) {
-      ref = null
-      editing = false
-      reference()
+      if (!m.resolutions.length && m.resolutionHint) rows.append(node('span','分辨率 · '+m.resolutionHint,'cr-fixed'))
     }
     if (stage.querySelector('[data-start]')) empty()
     alert.textContent = m.personalBlockers.join(' · ') || (m.channel && !m.nativeCandidates ? '使用组织渠道与额度，提交时核验，可能产生费用。' : '')
@@ -531,6 +659,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
     current = null
     intent = null
     original = null
+    heading('')
     describe()
     outputs.replaceChildren()
     bar.replaceChildren()
@@ -552,39 +681,92 @@ function mountCreation(root, { call, blob, detail, preview }) {
     check()
   }
 
-  async function showResults(serial) {
-    const data = await call({action:'result',intentId:intent})
-    if (preview && current?.taskId && serial === seq && active) {
-      preview(current.taskId).then(row => { if (serial === seq && active) describe(row.prompt) }).catch(()=>{})
-    }
+  async function verifiedFile(output) {
+    const file = await blob(output.artifactId)
+    if (!file.size || file.size !== output.bytes) throw Error('SIZE')
+    const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+    const sha = Array.from(new Uint8Array(digest), b=>b.toString(16).padStart(2,'0')).join('')
+    if (output.sha256 !== sha) throw Error('DIGEST')
+    const decoded = await createImageBitmap(file)
+    decoded.close()
+    return file
+  }
+  async function showResults(serial, entry) {
+    const taskId = current.taskId
+    const read = () => call(intent ? {action:'result',intentId:intent} : {action:'imageResult',taskId})
+    const meta = entry || preview?.(taskId)
+    heading('作品 · '+taskId.slice(-8))
+    meta?.then(row=>{
+      if (serial !== seq || !active) return
+      heading(nameOf(row))
+      describe(row.prompt,row)
+    }).catch(()=>{})
+    const data = await read()
     if (serial !== seq || !active) return
     const files = []
-    for (const output of data.outputs) {
-      const file = await blob(output.artifactId)
-      if (output.bytes && file.size !== output.bytes) throw Error('SIZE')
-      const digest = await crypto.subtle.digest('SHA-256',await file.arrayBuffer())
-      const sha = Array.from(new Uint8Array(digest), b=>b.toString(16).padStart(2,'0')).join('')
-      if (output.sha256 !== sha) throw Error('DIGEST')
-      if (serial !== seq || !active) return
-      const url = URL.createObjectURL(file)
-      urls.push(url)
-      files.push({url, file, output})
-    }
-    if (!files.length) throw Error('EMPTY_RESULT')
+    const missing = new Set()
     let baseline = null
+    const number = i => files[i].output.index+1
+    async function collect(group) {
+      const results = await Promise.allSettled(group.map(o=>verifiedFile(o)))
+      if (serial !== seq || !active) return
+      results.forEach((result,i)=>{
+        const output = group[i]
+        if (result.status !== 'fulfilled') { missing.add(output.index);return }
+        missing.delete(output.index)
+        const file=result.value
+        const url=URL.createObjectURL(file)
+        urls.push(url)
+        files.push({url,file,output})
+      })
+      files.sort((a,b)=>a.output.index-b.output.index)
+    }
+    async function retry() {
+      const prior = original
+      const button = bar.querySelector('.cr-retry')
+      button.disabled=true
+      try {
+        const latest = await read()
+        if (!active || serial !== seq) return
+        const pending = latest.outputs.filter(o=>missing.has(o.index) && data.outputs.some(p=>
+          p.index === o.index && p.sha256 === o.sha256 && p.artifactId === o.artifactId))
+        await collect(pending)
+        if (!active || serial !== seq) return
+        baseline=null
+        render(prior)
+      } catch { button.disabled=false; button.textContent='暂不可读 · 重试' }
+    }
+    await collect(data.outputs)
+    if (serial !== seq || !active) return
+    if (!files.length) throw Error('EMPTY_RESULT')
     const select = index => {
       original = files[index]
-      const media = node(video ? 'video' : 'img')
-      if (video) { media.controls = true; media.playsInline = true }
-      else media.alt = '第 ' + (index+1) + ' 张生成结果'
+      const media = node('img')
+      media.alt = '第 '+number(index)+' 张生成结果'
+      const status = node('span', current.status === 'partial' ? '部分完成' : '已完成')
+      media.onload=()=>{ status.textContent+=' · '+media.naturalWidth+' × '+media.naturalHeight }
       media.src = original.url
       stage.replaceChildren(media)
       stage.classList.remove('cr-live')
-      const link = node('a','下载原件')
+      const link = node('a','下载原图')
       link.href = original.url
-      link.download = original.output.artifactId + '.' + (video ? 'mp4' : original.file.type.split('/')[1] || 'png')
-      bar.replaceChildren(node('span',current.status === 'partial' ? '部分完成' : '已完成'),link,
-        btn('查看详情',()=>detail(current.taskId)))
+      link.download = original.output.artifactId + '.' + (original.file.type.split('/')[1] || 'png')
+      bar.replaceChildren(status,link,btn('查看详情',()=>detail(taskId)))
+      if (missing.size) {
+        const b = btn('重读 #'+Array.from(missing,n=>n+1).join('、#'),retry)
+        b.className='cr-retry'
+        bar.append(b)
+      }
+      const use = btn('作为参考',()=>{
+        if (!limit() || refs.length>=limit()) { alert.textContent='请先选择支持参考图的模型并留出参考位。';return }
+        const o=files[index].output
+        if(refs.some(r=>r.input.sha256===o.sha256))return
+        const tempURL=URL.createObjectURL(files[index].file)
+        refs.push({input:{source:'history',taskId,index:o.index,sha256:o.sha256},tempURL,thumb:tempURL})
+        reference()
+        check()
+      })
+      bar.append(use)
       if (files.length > 1) {
         const comparing = baseline !== null && baseline !== index
         bar.append(btn(comparing ? '退出对比' : '对比候选', () => {
@@ -593,7 +775,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
         }, comparing))
         if (comparing) {
           const before = node('img')
-          before.alt = '对比基准 · 第 ' + (baseline+1) + ' 张'
+          before.alt = '对比基准 · 第 ' + number(baseline) + ' 张'
           before.src = files[baseline].url
           const range = node('input')
           Object.assign(range, {type:'range',min:0,max:100,value:50})
@@ -602,26 +784,30 @@ function mountCreation(root, { call, blob, detail, preview }) {
           range.oninput()
           stage.append(before)
           const compare = node('label','','cr-row cr-compare')
-          compare.append(node('span','#'+(baseline+1)),range,node('span','#'+(index+1)))
+          compare.append(node('span','#'+number(baseline)),range,node('span','#'+number(index)))
           bar.append(compare)
-          link.textContent = '下载 #' + (index+1)
+          link.textContent = '下载 #' + number(index)
         }
       }
       Array.from(outputs.children).forEach((el,n)=>el.setAttribute('aria-pressed',String(index===n)))
     }
 
-    if (files.length>1) files.forEach(({url},i)=>{
-      const b = btn('',()=>{
-        if (baseline === i) baseline = null
-        select(i)
+    function render(previous) {
+      outputs.replaceChildren()
+      if (data.outputs.length>1) files.forEach(({url},i)=>{
+        const b = btn('',()=>{
+          if (baseline === i) baseline = null
+          select(i)
+        })
+        const img = node('img')
+        img.src = url
+        img.alt = '候选 ' + number(i)
+        b.append(img,node('small','#'+number(i)))
+        outputs.append(b)
       })
-      const img = node('img')
-      img.src = url
-      img.alt = '候选 ' + (i+1)
-      b.append(img)
-      outputs.append(b)
-    })
-    select(0)
+      select(Math.max(0,files.indexOf(previous)))
+    }
+    render()
   }
   async function update(row,serial) {
     if (!active || serial!==seq) return
@@ -672,7 +858,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
     for (const url of covers) URL.revokeObjectURL(url)
     covers.clear()
   }
-  function describe(text) {
+  function describe(text,source) {
     const box = $('.cr-caption')
     box.replaceChildren()
     if (!text) return
@@ -682,42 +868,33 @@ function mountCreation(root, { call, blob, detail, preview }) {
       catch { copy.textContent = '请选中文字复制' }
     })
     row.append(node('span','提示详情'),copy)
+    if (source) row.append(btn('复用参数',()=>{
+      const match=menu.find(m=>m.model===source.model && m.path===source.path && !m.personalBlockers.length)
+      if (!match) { alert.textContent='原模型或渠道不可用。';return }
+      if ((prompt.value || refs.length || model) && !confirm('用这张作品的模型、提示词和可用规格替换草稿？不会复制参考图或自动提交。')) return
+      refs.splice(0).forEach(release)
+      editing=false
+      choose(match)
+      for (const [key,list] of [['aspectRatio',match.aspectRatios],['resolution',match.resolutions]]) {
+        if (list.includes(source[key])) draft[key]=source[key]
+      }
+      prompt.value=text
+      choose(match)
+    }))
     box.append(row,node('p',text))
   }
   async function showPreview(task, entry, button) {
     if (sending || intent && (!current || phase(current.status) === '进行中')) return detail(task.taskId)
     const serial = clear()
+    current=task
     check()
     for (const item of $('.cr-list').children) item.setAttribute('aria-pressed',String(item === button))
-    message('正在读取预览','从个人创作空间读取'+noun,true)
-    bar.append(node('span','已完成'),btn('查看详情',()=>detail(task.taskId)))
-    try {
-      const data = await entry
-      if (!active || serial !== seq) return
-      describe(data.prompt)
-      const file = await data.media()
-      if (!active || serial !== seq) return
-      if (!file.size) throw Error('EMPTY_PREVIEW')
-      const media = node(video ? 'video' : 'img')
-      if (video) { media.controls = true; media.playsInline = true }
-      else media.alt = '历史作品预览'
-      const ready = () => {
-        if (serial !== seq || !active) return
-        const size = video ? [media.videoWidth,media.videoHeight] : [media.naturalWidth,media.naturalHeight]
-        const duration = video && Number.isFinite(media.duration) ? ' · ' + media.duration.toFixed(1) + ' 秒' : ''
-        bar.firstChild.textContent = '已完成 · ' + size.join(' × ') + duration
-        const download = node('a',video ? '下载视频' : '下载原图')
-        download.download = task.taskId + '.' + (video ? 'mp4' : ({'image/webp':'webp','image/jpeg':'jpg','image/png':'png'}[file.type] || 'img'))
-        download.href = media.src
-        bar.lastChild.before(download)
-      }
-      media.addEventListener(video ? 'loadedmetadata' : 'load',ready,{once:true})
-      media.src = URL.createObjectURL(file)
-      urls.push(media.src)
-      stage.classList.remove('cr-live')
-      stage.replaceChildren(media)
-    } catch {
-      if (active && serial === seq) message('暂时无法预览','可在详情中核对这条作品。')
+    message('正在读取预览','核验个人创作空间的原图',true)
+    try { await showResults(serial,entry) }
+    catch {
+      if (!active || serial!==seq) return
+      message('原件暂不可用','请重新读取或查看详情。')
+      bar.replaceChildren(btn('重新读取',()=>showPreview(task,entry,button)),btn('查看详情',()=>detail(task.taskId)))
     }
   }
   async function history(resume=false) {
@@ -775,13 +952,20 @@ function mountCreation(root, { call, blob, detail, preview }) {
     intent=crypto.randomUUID()
     sending=true
     check()
-    message('正在准备任务',ref?'核对参考图与生成规格':'核对模型与生成规格',true)
+    heading(nameOf(model))
+    message('正在准备任务',refs.length?'核对参考图与生成规格':'核对模型与生成规格',true)
     try {
       const row=await call({action:'submit',intentId:intent,revision:model.revision,model:model.model,path:model.path,
-        prompt:prompt.value.trim(),...draft,...(ref?{reference:ref}:{})})
+        prompt:prompt.value.trim(),...draft,...(editing?{edit:true}:{}),
+        ...(refs.length ? {references:refs.map(r=>r.input)} : {})})
       await update(row,serial)
-    } catch {
+    } catch (error) {
       if (serial!==seq) return
+      if (error?.message==='CHANNEL_UNAVAILABLE') {
+        intent=null
+        message('渠道未受理','请检查渠道状态或选择其他模型，草稿已保留。')
+        return
+      }
       // Only a matching journal entry can justify recovering an uncertain dispatch.
       try {
         const page=await call({action:'history',limit:1,offset:0})
@@ -855,6 +1039,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
       ++catalogVersion
       const key=intent
       clear()
+      refs.splice(0).forEach(release)
       intent=key
       $('dialog')?.close()
       stage.replaceChildren()
