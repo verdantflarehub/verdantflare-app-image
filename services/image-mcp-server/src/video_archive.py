@@ -36,6 +36,17 @@ def publish(client, tasks, artifacts, task, expected_sha256, actor, recheck):
         if hashlib.file_digest(raw, "sha256").hexdigest() != asset.sha256:
             raise ValueError("image_archive_mismatch")
 
+    def receipt(ref):
+        return dict(status="archived", project_id=task.project_id, image_task_id=task.task_id,
+                    image_artifact_id=asset.artifact_id, source_content_ref=ref,
+                    artifact_id="vfa1_" + _uuid(ref.get("version_id")),
+                    filename=asset.filename, sha256=asset.sha256, size=asset.size_bytes, media_type=asset.media_type)
+
+    saved = tasks.archived_moss_ref(actor, task, asset.sha256)
+    if saved:
+        recheck()
+        return receipt(saved)
+
     url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
     if not url or not token:
@@ -75,6 +86,4 @@ def publish(client, tasks, artifacts, task, expected_sha256, actor, recheck):
     ref = {k: _uuid(version.get(k)) for k in REF_KEYS}
     recheck()
     tasks.commit_moss_archive(write_id, ref)
-    return dict(status="archived", project_id=task.project_id, image_task_id=task.task_id,
-                image_artifact_id=asset.artifact_id, source_content_ref=ref,
-                filename=asset.filename, sha256=asset.sha256, size=asset.size_bytes, media_type=asset.media_type)
+    return receipt(ref)

@@ -15,6 +15,7 @@ from src import server
 from src.artifacts import ArtifactStore
 from src.channel_authority import CALLER
 from src.tasks import TaskStore
+from src.imports import ImportStore
 
 PROJECT = "019ac000-1111-7000-8000-000000000001"
 ACTOR = dict(organization_id="019ac000-1111-7000-8000-000000000002",
@@ -66,6 +67,13 @@ class ArchiveTest(unittest.TestCase):
             return httpx.Response(403 if self.deny else 200, json={})
         self.assertEqual(request.url.host, "store.test")
         self.requests.append(request)
+        if request.url.path == "/v2/artifacts/media/resolve":
+            self.assertEqual(request.headers["x-project-id"], PROJECT)
+            self.assertEqual(json.loads(request.content), dict(project_id=PROJECT, artifact_id="vfa1_" + REF["version_id"]))
+            return httpx.Response(200, json=self.version)
+        if request.method == "GET":
+            self.assertEqual(request.url.path, "/v2/artifacts/" + REF["version_id"] + "/content")
+            return httpx.Response(200, content=self.stored)
         if request.url.path == "/v2/artifacts/uploads":
             self.prepares.append(json.loads(request.content))
             self.assertEqual(self.prepares[-1], self.prepares[0])
@@ -90,6 +98,26 @@ class ArchiveTest(unittest.TestCase):
 
     def archive(self, **change):
         return server.image_archive_for_video(**{**self.args, **change}).structured_content
+
+    def test_reuse_original_and_rebind_once(self):
+        result = self.archive()
+        self.assertEqual(result["artifact_id"], "vfa1_" + REF["version_id"])
+        writes = len(self.requests)
+        self.assertEqual(self.archive(), result)
+        self.assertEqual(len(self.requests), writes)
+        args = dict(project_id=PROJECT, expected_sha256=self.img.sha256, artifact_id=result["artifact_id"])
+        with patch.object(server, "imports", ImportStore(self.assets)):
+            first = server.image_import(**args, filename="input.png").structured_content
+            second = server.image_import(**args, filename="renamed.png").structured_content
+            self.assertEqual(first["artifact"]["artifact_id"], second["artifact"]["artifact_id"])
+            self.assertEqual(second["artifact_id"], result["artifact_id"])
+            self.assertEqual([r.method for r in self.requests[writes:]], ["POST", "GET", "POST"])
+            self.assertIn("error", server.image_import(**args, filename="input.png", content_base64="eA==").structured_content)
+            self.version["source"]["project_id"] = "other"
+            self.assertIn("error", server.image_import(**args, filename="input.png").structured_content)
+            self.deny = True
+            self.assertIn("error", server.image_import(**args, filename="input.png").structured_content)
+            self.assertEqual(sum(r.method == "GET" for r in self.requests), 1)
 
     def test_visible_selected_result_only(self):
         self.assertIn("image.archive_for_video", {t["name"] for t in server.IMAGE_TOOLS_SCHEMA})

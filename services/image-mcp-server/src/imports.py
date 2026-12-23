@@ -21,7 +21,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .artifacts import ArtifactStore
+from .artifacts import ArtifactStore, ArtifactNotFound
 from .project_paths import validate_project_id
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -165,6 +165,72 @@ class ImportStore:
         for row in stale:
             self._part(row["id"]).unlink(missing_ok=True)
             db.execute("DELETE FROM imports WHERE id=?", (row["id"],))
+
+    def bind_station(self, client, actor, recheck, project_id, filename, expected_sha256, artifact_id):
+        from .providers.comfyui import new_uuid7
+        project = require_project(project_id)
+        mime = FORMATS[Path(require_filename(filename)).suffix.lower()]
+        digest = _require_sha(expected_sha256, "invalid_import_sha256")
+        if not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:]):
+            raise ValueError("invalid_station_reference")
+        base = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
+        token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN")
+        if not base or not token:
+            raise ValueError("station_unavailable")
+        headers = {"Authorization": "Bearer " + token, "X-User-Id": actor["user_id"],
+                   "X-Organization-Id": actor["organization_id"], "X-Project-Id": project,
+                   "X-Request-Id": new_uuid7(), "Accept-Encoding": "identity"}
+        response = client.post(base + "/v2/artifacts/media/resolve", headers=headers, timeout=45,
+                               follow_redirects=False, json={"project_id": project, "artifact_id": artifact_id})
+        response.raise_for_status()
+        version = response.json()
+        if (not isinstance(version, dict) or version.get("version_id") != artifact_id[5:]
+                or not isinstance(version.get("source"), dict) or version["source"].get("project_id") != project
+                or version.get("organization_id") != actor["organization_id"]
+                or version.get("sha256") != digest or version.get("mime") != mime
+                or type(version.get("size")) is not int or not 0 < version["size"] <= MAX_IMAGE_BYTES
+                or not all(UUID7.fullmatch(str(version.get(k))) for k in ("store_id", "artifact_id"))):
+            raise ValueError("station_reference_mismatch")
+        native = "art-" + hashlib.sha256(f"station\0{project}\0{artifact_id}".encode()).hexdigest()[:16]
+        recheck()
+        try:
+            asset = self.artifacts.get(native, project)
+        except ArtifactNotFound:
+            query = {k: version[k] for k in ("store_id", "artifact_id")}
+            url = base + "/v2/artifacts/" + version["version_id"] + "/content"
+            data = bytearray()
+            with client.stream("GET", url, params=query, headers=headers, follow_redirects=False, timeout=45) as raw:
+                raw.raise_for_status()
+                if raw.headers.get("content-encoding", "identity") != "identity":
+                    raise ValueError("station_reference_mismatch")
+                for block in raw.iter_bytes(128 * 1024):
+                    if len(data) + len(block) > version["size"]:
+                        raise ValueError("station_reference_mismatch")
+                    data.extend(block)
+            if len(data) != version["size"] or hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("station_reference_mismatch")
+            media = validate_image(bytes(data), filename)
+            recheck()
+            with self._transaction():
+                try:
+                    asset = self.artifacts.get(native, project)
+                except ArtifactNotFound:
+                    asset = self.artifacts.create_from_bytes(
+                        project_id=project, filename=filename, data=bytes(data), media_type=mime, artifact_id=native,
+                        metadata={"origin": "station", "station_id": artifact_id, "operation": "image.import", **media})
+        if (asset.sha256 != digest or asset.size_bytes != version["size"] or asset.media_type != mime
+                or asset.metadata.get("station_id") != artifact_id or asset.project_id != project):
+            raise ValueError("station_reference_mismatch")
+        path = self.artifacts.content_path(asset)
+        if path.is_symlink() or path.stat().st_size != asset.size_bytes:
+            raise ValueError("station_reference_mismatch")
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError("station_reference_mismatch")
+        media = validate_image(content, filename)
+        recheck()
+        return dict(status="completed", project_id=project, source_verification="station_artifact",
+                    artifact_id=artifact_id, **_record(asset, media, self.artifacts))
 
     def import_single(self, *, project_id, filename, expected_sha256, content_base64) -> dict:
         project_id = require_project(project_id)

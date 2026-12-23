@@ -925,6 +925,15 @@ class TaskStore:
                 raise ValueError("image_archive_mismatch")
             return row["write_id"]
 
+    def archived_moss_ref(self, actor, task, sha256):
+        self.ensure_ready()
+        with self._get_conn() as conn:
+            row = conn.execute("SELECT content_ref FROM moss_video_archives WHERE organization_id=? "
+                               "AND user_id=? AND project_id=? AND task_id=? AND artifact_id=? AND sha256=?",
+                               (actor["organization_id"], actor["user_id"], task.project_id,
+                                task.task_id, task.artifact_id, sha256)).fetchone()
+        return json.loads(row["content_ref"]) if row and row["content_ref"] else None
+
     def commit_moss_archive(self, write_id, ref):
         # Commit can succeed even when its response is lost. A later response
         # must still resolve to the same immutable version.

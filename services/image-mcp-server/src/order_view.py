@@ -48,6 +48,8 @@ def visible_outputs(task, artifacts, tasks, ratings, *, verify=False, selected=N
         item["delivery"] = "validated" if item["validation"] == "passed" else "original_only"
         if asset.metadata.get("content_ref"):
             item["content_ref"] = asset.metadata["content_ref"]
+            item["station_receipt"] = dict(artifact_id="vfa1_" + item["content_ref"]["version_id"],
+                                           sha256=asset.sha256, size=asset.size_bytes)
     return items
 
 

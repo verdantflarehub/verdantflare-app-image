@@ -472,11 +472,11 @@ IMAGE_TOOLS_SCHEMA.append({
     }},
 })
 _IMPORT_TOOLS = [
-    ("image.import", "Import one PNG/JPEG/WebP of up to 3 MiB as a native project image artifact; never fetches URLs.",
+    ("image.import", "Bind a Station artifact_id or import inline PNG/JPEG/WebP up to 3 MiB. No caller URLs.",
      {"project_id": {"type": "string"}, "filename": {"type": "string"},
       "expected_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
-      "content_base64": {"type": "string", "maxLength": 4194304}},
-     ["project_id", "filename", "expected_sha256", "content_base64"]),
+      "artifact_id": {"type": "string"}, "content_base64": {"type": "string", "maxLength": 4194304}},
+     ["project_id", "filename", "expected_sha256"]),
     ("image.import_prepare", "Prepare a resumable image import of up to 20 MiB. A claimed ContentRef is provenance only and grants no central read permission.",
      {"project_id": {"type": "string"}, "idempotency_key": {"type": "string"}, "filename": {"type": "string"},
       "size": {"type": "integer"}, "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
@@ -497,6 +497,10 @@ _IMPORT_TOOLS = [
 for _name, _description, _properties, _required in _IMPORT_TOOLS:
     IMAGE_TOOLS_SCHEMA.append({"name": _name, "description": _description,
                                "inputSchema": {"type": "object", "properties": _properties, "required": _required}})
+
+    if _name == "image.import":
+        IMAGE_TOOLS_SCHEMA[-1]["inputSchema"]["oneOf"] = [
+            {"required": ["artifact_id"]}, {"required": ["content_base64"]}]
 
 _SERVICE_SEMVER_RE = re.compile(
     r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
@@ -812,8 +816,25 @@ def _import_call(project_id: str, operation) -> types.CallToolResult:
 
 
 @mcp.tool(name="image.import")
-def image_import(project_id: str, filename: str, expected_sha256: str, content_base64: str) -> types.CallToolResult:
-    """Import one PNG/JPEG/WebP of up to 3 MiB as a native project image artifact; never fetches URLs."""
+def image_import(project_id: str, filename: str, expected_sha256: str, content_base64: str | None = None,
+                 artifact_id: str | None = None) -> types.CallToolResult:
+    """Bind a Station artifact_id or import inline PNG/JPEG/WebP up to 3 MiB. No caller URLs."""
+    def bind():
+        if content_base64 is not None:
+            raise ValueError("ambiguous_import_source")
+        actor = authorize(authority_client, project_id)
+
+        def recheck():
+            if authorize(authority_client, project_id) != actor:
+                raise ValueError("project_access_denied")
+
+        try:
+            return imports.bind_station(authority_client, actor, recheck, project_id, filename, expected_sha256, artifact_id)
+        except (httpx.HTTPError, OSError) as exc:
+            raise ValueError("station_reference_unavailable") from exc
+
+    if artifact_id is not None:
+        return _import_call(project_id, bind)
     return _import_call(project_id, lambda: imports.import_single(
         project_id=project_id, filename=filename, expected_sha256=expected_sha256, content_base64=content_base64))
 
@@ -1972,6 +1993,13 @@ def _build_result_payload(task, *, include_nsfw: bool = False) -> dict[str, Any]
         "received_count": len(visible_outputs),
         "outputs": visible_outputs,
     }
+    actor = CALLER.get()
+    if task.engine == "moss-image" and actor and lead_art.artifact_id == task.artifact_id:
+        ref = tasks.archived_moss_ref(actor, task, lead_art.sha256)
+        if ref:
+            res_payload["station_receipt"] = {"artifact_id": "vfa1_" + ref["version_id"],
+                                              "sha256": lead_art.sha256, "size": lead_art.size_bytes}
+            lead_out["station_receipt"] = res_payload["station_receipt"]
     for k in ("channel_call_id", "upstream_request_count", "provider_response_id"):
         if k in merged_meta and merged_meta[k] is not None:
             res_payload[k] = merged_meta[k]
