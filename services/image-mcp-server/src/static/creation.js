@@ -493,24 +493,112 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     }
   }
 
+  // Keep the picker inside the app's native dialog; only Studio can read a file.
+  function referenceDialog(max, title, apply, selectTab) {
+    const labels={upload:'上传',link:'网址',image:'图片历史',video:'视频历史'};
+    const paths={
+      upload:'M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5',
+      link:'M10 13a5 5 0 0 0 7 .4l4-4a5 5 0 0 0-7-7l-2.5 2.5M14 11a5 5 0 0 0-7-.4l-4 4a5 5 0 0 0 7 7l2.5-2.5',
+      image:'M3 11a9 9 0 1 1 .8 5M3 5v6h6m3-4v5l4 2',
+      video:'M4 5h10q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V7q0-2 2-2Zm12 5 6-4v12l-6-4',
+      close:'M5 5l14 14M5 19 19 5',up:'m6 15 6-6 6 6',
+      folder:'M3 19V5q0-2 2-2h5l3 3h6q2 0 2 2v1M3 19l4-10h16l-4 10Z'
+    };
+    const icon = key => path(paths[key])
+    const dialog = node('dialog','','cr-library')
+    dialog.setAttribute('aria-label', title)
+    dialog.innerHTML = `
+      <div class="cr-header">
+        <div class="cr-top"><span>${max > 1 ? '允许多张图片' : '仅限一张图片'}</span>
+          <output aria-live="polite"></output>
+          <button type="button" aria-label="关闭" data-do="close">${icon('close')}</button>
+        </div>
+        <h2>${title}</h2>
+        <div class="cr-tabs" role="tablist" aria-label="图片来源"></div>
+      </div>
+      <div class="cr-scroll">
+        <div class="cr-source" role="tabpanel"></div>
+        <div class="cr-feedback" role="status"></div>
+        <div class="cr-tray" aria-label="已选图片" hidden></div>
+      </div>
+      <div class="cr-bottom">
+        <button type="button" data-do="expand"></button>
+        <button type="button" data-do="cancel">取消</button>
+        <button type="button" data-do="done">完成</button>
+      </div>`
+    const get = selector => dialog.querySelector(selector)
+    const tabs = get('.cr-tabs'), panel = get('.cr-source'), msg = get('.cr-feedback')
+    const strip = get('.cr-tray'), expand = get('[data-do=expand]'), done = get('[data-do=done]')
+    get('[data-do=close]').onclick = get('[data-do=cancel]').onclick = () => dialog.close()
+    done.onclick = apply
+    expand.onclick = () => {
+      strip.hidden = !strip.hidden
+      expand.setAttribute('aria-expanded', String(!strip.hidden))
+      if (!strip.hidden) strip.scrollIntoView({ block:'nearest' })
+    }
+    Object.entries(labels).forEach(([key, label], i) => {
+      const tab = btn('', () => selectTab(i))
+      tab.innerHTML = icon(key) + label
+      tab.setAttribute('role','tab')
+      tab.onkeydown = e => {
+        if (!['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return
+        e.preventDefault()
+        const n = tabs.children.length
+        const next = e.key === 'Home' ? 0 : e.key === 'End' ? n-1 : (i+n+(e.key === 'ArrowLeft' ? -1 : 1))%n
+        tabs.children[next].focus()
+        selectTab(next)
+      }
+      tabs.append(tab)
+    })
+    function activate(index) {
+      Array.from(tabs.children).forEach((tab,i) => {
+        tab.setAttribute('aria-selected',String(i===index))
+        tab.tabIndex = i === index ? 0 : -1
+      })
+      get('.cr-scroll').scrollTop = 0
+      panel.setAttribute('aria-label',tabs.children[index].textContent)
+      panel.replaceChildren()
+      msg.textContent = ''
+    }
+    function upload(choose, receive) {
+      const zone = btn('', choose)
+      zone.className = 'cr-drop'
+      zone.setAttribute('aria-label','选择文件')
+      zone.innerHTML = `
+        <span class="cr-glyph">${icon('upload')}</span>
+        <strong>将图片拖放到此处</strong><span>或者点击选择文件</span>
+        <span class="cr-primary">${icon('folder')}选择文件</span>
+        <span class="cr-types"><span>支持格式</span><code>JPG</code><code>JPEG</code><code>PNG</code><code>WEBP</code><span>最多 ${max} 张</span></span>`
+      enableDrop(zone, receive)
+      panel.append(zone)
+    }
+    function count(n, busy) {
+      get('output').textContent = n + '/' + max
+      if (!n) strip.hidden = true
+      expand.disabled = !n
+      expand.setAttribute('aria-expanded', String(!strip.hidden))
+      expand.innerHTML = `已选 <b>${n}</b> 张 ${n ? icon('up') : ''}`
+      done.disabled = busy || !n
+    }
+    dialog.ondragover = dialog.ondrop = e => e.preventDefault()
+    root.append(dialog)
+    return { dialog, panel, strip, msg, activate, upload, count }
+  }
+
   function picker() {
-    const dialog = node('dialog','','cr-picker')
-    const tabs = node('div','','cr-choices'), panel = node('div','','cr-pop')
-    const summary = node('strong'), strip = node('div','','cr-strip')
-    const msg = node('small','','cr-feedback')
-    msg.setAttribute('role','status')
     const selected = refs.slice()
+    const { dialog, panel, strip, msg, activate, upload, count } =
+      referenceDialog(limit(), editing ? '选择编辑原图' : '添加图片引用', commit, selectTab)
     let page = 0, busy = false
-    const done = btn('完成',()=>{
+    function commit() {
       refs.filter(item=>!selected.includes(item)).forEach(release)
       refs = selected.slice()
       dialog.close()
       reference()
       check()
-    })
+    }
     const update = () => {
-      summary.textContent = '添加图片引用　'+selected.length+' / '+limit()
-      done.disabled = busy
+      count(selected.length, busy)
       chips(strip,selected,i=>{
         removeAt(selected,i,item=>{if (!refs.includes(item)) release(item)})
         msg.textContent=''
@@ -519,7 +607,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     }
     const take = async read => {
       if (busy) return
-      if (selected.length >= limit()) { msg.textContent='已达上限，请先移除需要更换的图片。';return }
+      if (limit() > 1 && selected.length >= limit()) { msg.textContent='已达上限，请先移除需要更换的图片。';return }
       busy = true
       msg.textContent='正在核对原件…'
       update()
@@ -528,6 +616,10 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         if (!dialog.open || !active) { items.forEach(release);return }
         if (items.some(item => selected.some(r => r.input.sha256 && r.input.sha256 === item.input.sha256))) {
           items.forEach(release);msg.textContent='这张图已经选过了。';return
+        }
+        if (limit() === 1 && selected.length) {
+          const old = selected.pop()
+          if (!refs.includes(old)) release(old)
         }
         selected.push(...items)
         msg.textContent=''
@@ -567,15 +659,11 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     async function selectTab(index,offset=0) {
       const version = ++page
       flush()
-      msg.textContent=''
-      for(const [i,b] of Array.from(tabs.children).entries()) b.setAttribute('aria-pressed',String(i===index))
-      panel.replaceChildren()
-      panel.classList.remove('vf-drop','is-over')
-      panel.ondragover = panel.ondragleave = panel.ondrop = null
+      activate(index)
       if (!index) {
-        enableDrop(panel, tickets => {
-          if (!tickets.length || selected.length + tickets.length > limit()) {
-            msg.textContent='请拖入有效图片，剩余可选 '+(limit()-selected.length)+' 张。'
+        upload(()=>pick(), tickets => {
+          if (!tickets.length || (limit() === 1 ? tickets.length > 1 : selected.length + tickets.length > limit())) {
+            msg.textContent=limit() === 1 ? '请只拖入一张图片。' : '请拖入有效图片，剩余可选 '+(limit()-selected.length)+' 张。'
             return
           }
           take(async () => {
@@ -590,8 +678,6 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
             return items
           })
         })
-        panel.append(node('span','将图片拖到这里，确认生成时再上传。'),btn('选择文件',()=>pick()),
-          node('span','PNG · JPEG · WebP　每张不超过 20 MiB'))
         return
       }
       if (index === 1) {
@@ -631,18 +717,12 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         if(list.total>offset+6)panel.append(btn('下一页',()=>selectTab(index,offset+6)))
       }catch{if(page===version)msg.textContent='历史暂不可用，请重试或上传本地图片。'}
     }
-    ;['本地上传','网址','图片历史','视频历史'].forEach((t,i)=>tabs.append(btn(t,()=>selectTab(i))))
-    const footer=node('div','','cr-row')
-    footer.append(msg,btn('取消',()=>dialog.close()),done)
-    dialog.append(summary,tabs,panel,strip,footer)
-    root.append(dialog)
     dialog.onclose=()=>{
       page++
       flush()
       selected.filter(item=>!refs.includes(item)).forEach(release)
       dialog.remove()
     }
-    dialog.ondragover = dialog.ondrop = e => e.preventDefault()
     dialog.showModal()
     update()
     void selectTab(0)
