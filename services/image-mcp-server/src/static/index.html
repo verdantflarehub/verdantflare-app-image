@@ -3727,7 +3727,15 @@
     document.getElementById('btnRefreshTasks').onclick = () => syncBackendTasks();
 
     // Filter Chips
-    document.querySelectorAll("#view-tasks .chip-btn").forEach(chip => {
+    if (isWujie) {
+      const shared = document.createElement('button')
+      shared.type = 'button'
+      shared.className = 'chip-btn'
+      shared.textContent = '组织公开'
+      shared.onclick = () => wujieSDK.capabilities.call('image.creation',{action:'gallery'})
+      document.querySelector('#view-tasks .filter-chips').append(shared)
+    }
+    document.querySelectorAll("#view-tasks .chip-btn[data-status]").forEach(chip => {
       chip.onclick = () => {
         document.querySelectorAll("#view-tasks .chip-btn").forEach(c => { c.classList.remove("active"); c.setAttribute("aria-pressed", "false"); });
         chip.classList.add("active");
