@@ -2716,6 +2716,7 @@
     const creator = isWujie && typeof mountCreation === 'function'
       ? mountCreation(document.getElementById('creation'), {
           call: body => wujieSDK.capabilities.call('image.creation', body),
+          openVideo: () => wujieSDK.capabilities.call('navigation.openApp', {appId:'video-mcp',path:'/studio'}),
           blob: artifact => requestApi('/artifacts/' + artifact + '/content', {blob:true}),
           preview: async id => {
             const raw = await requestApi('/api/tasks/' + encodeURIComponent(id));

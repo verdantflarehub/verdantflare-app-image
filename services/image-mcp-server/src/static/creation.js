@@ -1,6 +1,6 @@
 // Application-local Wujie panel. All authority and task IDs come from the
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
-function mountCreation(root, { call, blob, detail, preview }) {
+function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   const video = false
   // CSS allocates spare height. The handle adds a minimum only; it never pins
   // the rest of the form or prevents a larger viewport from filling the panel.
@@ -772,7 +772,21 @@ function mountCreation(root, { call, blob, detail, preview }) {
       })
       const toVideo = btn('用作视频参考',async()=>{
         const item=files[index]
+        if (toVideo.disabled || item!==original || !active || serial!==seq) return
+        toVideo.disabled=true
         const info=await meta?.catch(()=>null)
+        if (info?.path==='moss-image' && data.outputs.length===1 && openVideo && active && serial===seq && item===original) {
+          let offer
+          try {
+            offer=await call({action:'offerVideo',taskId,index:item.output.index,sha256:item.output.sha256,filter:$('.cr-recent select').value})
+            if (!active || serial!==seq || item!==original || !offer?.id) throw Error('REFERENCE_CHANGED')
+            await openVideo()
+            return
+          } catch {
+            if (offer?.id) await call({action:'dismissImage',id:offer.id}).catch(()=>{})
+          } finally { toVideo.disabled=false }
+        }
+        toVideo.disabled=false
         if (!active || serial!==seq || item!==original || root.querySelector('dialog[open]')) return
         const dialog=node('dialog','','cr-picker')
         const thumb=node('img','','cr-transfer')
@@ -929,13 +943,15 @@ function mountCreation(root, { call, blob, detail, preview }) {
     releaseCovers()
     list.replaceChildren(node('span','正在读取作品…'))
     try {
+      const restored=resume ? await call({action:'resumeImage'}).catch(()=>null) : null
       const page=await call({action:'history',limit:12,offset:0})
       if(!active || version!==rev) return
       list.replaceChildren()
       for(const item of page.intents.filter(r=>!r.taskId)) {
         list.append(btn('查回未确认任务',()=>recover(item.intentId)))
       }
-      let firstPreview
+      let firstPreview, returnPreview
+      if (restored && !sending && !current && !intent) $('.cr-recent select').value=restored.filter
       for(const task of page.tasks) {
         if ($('.cr-recent select').value && phase(task.status)!==$('.cr-recent select').value) continue
         const link=page.intents.find(r=>r.taskId===task.taskId)
@@ -948,6 +964,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
         b.append(node('span',task.taskId.slice(-8)))
         list.append(b)
         if (!entry) continue
+        if (restored?.taskId===task.taskId) returnPreview=()=>showPreview(task,entry,b)
         firstPreview ??= () => showPreview(task,entry,b)
         entry.then(async data => {
           if (!active || version !== rev) return
@@ -963,6 +980,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
       }
       if(!list.children.length) list.append(node('span',page.total?'没有匹配的作品':'生成后的作品会保存在个人创作空间。'))
       if(resume && !sending && !current) {
+        if (returnPreview && !intent) return void returnPreview()
         const key=intent || page.intents[0]?.intentId
         if(key) void recover(key)
         else if (stage.querySelector('[data-start]')) void firstPreview?.()
