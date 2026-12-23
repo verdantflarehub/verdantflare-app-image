@@ -319,7 +319,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
     const blocked = !model || model.personalBlockers.length || (editing && !refs.length)
     submit.disabled = !!(blocked || loading || prompt.value.length > prompt.maxLength || sending || !prompt.value.trim() || intent && !current ||
       model?.budgetUnit && !(Number(draft.budgetLimit) > 0))
-    submit.textContent = sending ? '正在提交…' : '生成' + noun
+    submit.textContent = sending ? '正在提交…' : editing ? '编辑图片' : '生成' + noun
     $('footer span').textContent = [draft.aspectRatio, draft.resolution || draft.qualityProfile,
       video ? (draft.durationSeconds && draft.durationSeconds + ' 秒') : model && !model.personalBlockers.length && (model.nativeCandidates || 1) + ' 张'].filter(Boolean).join(' · ')
   }
@@ -396,6 +396,12 @@ function mountCreation(root, { call, blob, detail, preview }) {
   function trimRefs() {
     refs.splice(limit()).forEach(release)
   }
+  // The style image must never silently become the new edit source.
+  function removeAt(items,i,dispose) {
+    const base = editing && i === 0 && items.length > 1
+    if (base && !confirm('移除底图也会移除附加参考图，继续吗？')) return
+    items.splice(i,base ? items.length : 1).forEach(dispose)
+  }
   function chips(container, items, remove) {
     container.replaceChildren()
     items.forEach((item,i)=>{
@@ -432,8 +438,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
     }
     const row = node('div','','cr-strip')
     chips(row, refs, i => {
-      refs.splice(i,1).forEach(release)
-      if (editing && i === 0) refs.splice(0).forEach(release)
+      removeAt(refs,i,release)
       reference(); check()
     })
     const add = btn('',picker)
@@ -465,8 +470,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
       summary.textContent = '添加图片引用　'+selected.length+' / '+limit()
       done.disabled = busy
       chips(strip,selected,i=>{
-        const [removed] = selected.splice(i,1)
-        if (!refs.includes(removed)) release(removed)
+        removeAt(selected,i,item=>{if (!refs.includes(item)) release(item)})
         msg.textContent=''
         update()
       })
@@ -766,7 +770,28 @@ function mountCreation(root, { call, blob, detail, preview }) {
         reference()
         check()
       })
-      bar.append(use)
+      const toVideo = btn('用作视频参考',async()=>{
+        const item=files[index]
+        const info=await meta?.catch(()=>null)
+        if (!active || serial!==seq || item!==original || root.querySelector('dialog[open]')) return
+        const dialog=node('dialog','','cr-picker')
+        const thumb=node('img','','cr-transfer')
+        thumb.src=item.url
+        thumb.alt='已选原图 #'+number(index)
+        dialog.append(node('strong',thumb.alt+' · '+taskId.slice(-8)),thumb)
+        if (info?.path==='moss-image' && data.outputs.length===1) {
+          dialog.append(node('p','在 Video MCP 添加参考图时，打开「图片历史」，选择「图片 · '+taskId.slice(-8)+'」。历史仅显示最近的 MOSS 单图。'))
+        }
+        const download=link.cloneNode(false)
+        download.textContent='下载原图 #'+number(index)
+        const row=node('div','','cr-row')
+        row.append(download,btn('返回',()=>dialog.close()))
+        dialog.append(node('p','当前不能自动带图。也可下载这张原图，在 Video MCP 的「添加参考图 → 本地上传」中使用。'),row)
+        root.append(dialog)
+        dialog.onclose=()=>dialog.remove()
+        dialog.showModal()
+      })
+      bar.append(use,toVideo)
       if (files.length > 1) {
         const comparing = baseline !== null && baseline !== index
         bar.append(btn(comparing ? '退出对比' : '对比候选', () => {
@@ -867,7 +892,8 @@ function mountCreation(root, { call, blob, detail, preview }) {
       try { await navigator.clipboard.writeText(text); copy.textContent = '已复制' }
       catch { copy.textContent = '请选中文字复制' }
     })
-    row.append(node('span','提示详情'),copy)
+    const spec = [source?.aspectRatio, source?.resolution].filter(Boolean).join(' · ')
+    row.append(node('span',spec ? '提示详情 · 原请求 '+spec : '提示详情'),copy)
     if (source) row.append(btn('复用参数',()=>{
       const match=menu.find(m=>m.model===source.model && m.path===source.path && !m.personalBlockers.length)
       if (!match) { alert.textContent='原模型或渠道不可用。';return }

@@ -100,6 +100,8 @@
 .cr-chip small {bottom:2px;left:2px}
 .cr-chip button {top:0;right:0;min-height:22px}
 .cr-picker .cr-pop {max-height:42vh;overflow:auto}
+.cr-picker .cr-transfer {display:block;margin:14px auto;max-width:100%;max-height:36vh;object-fit:contain;border-radius:7px}
+.cr-picker p {line-height:1.6;overflow-wrap:anywhere}
 .cr-picker .cr-pop input {flex:1;min-width:0;width:100%;padding:8px}
 .cr-feedback {flex:1;color:var(--muted)}
 .cr-pop .cr-thumb {display:grid;justify-items:center;font-size:11px;height:auto}
@@ -238,3 +240,7 @@
 .cr-studio.vf-stacked .vf-form textarea.write-main {flex:0 0 124px}
 .cr-studio.vf-stacked :is(.cr-right,.song-output,.sc-output) {padding:16px 6px}
 .cr-studio.vf-desk .vf-form footer button:disabled {opacity:.65}
+@media (min-width:841px) and (max-height:1050px) {
+  .cr-studio.vf-desk .vf-form .cr-label {margin:8px 0 5px}
+  .cr-studio.vf-desk .vf-form .vf-cards>button {min-height:80px;gap:3px 9px;padding:6px 10px}
+}
