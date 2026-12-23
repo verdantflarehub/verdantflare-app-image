@@ -2717,6 +2717,18 @@
       ? mountCreation(document.getElementById('creation'), {
           call: body => wujieSDK.capabilities.call('image.creation', body),
           blob: artifact => requestApi('/artifacts/' + artifact + '/content', {blob:true}),
+          preview: async id => {
+            const raw = await requestApi('/api/tasks/' + encodeURIComponent(id));
+            if (raw?.task_id !== id) throw Error('TASK_MISMATCH');
+            const task = mapBackendTask(raw);
+            if (task.isNsfw || !task.artifactId || !['completed','succeeded','partial'].includes(raw.status)) throw Error('NO_PREVIEW');
+            const base = '/artifacts/' + encodeURIComponent(task.artifactId);
+            return {
+              prompt: task.prompt,
+              cover: () => requestApi(base + '/thumbnail?edge=320', {blob:true}),
+              media: () => requestApi(base + '/content', {blob:true})
+            };
+          },
           works: () => switchView('tasks'),
           detail: id => { switchView('tasks', false); void openInspector(id); }
         }) : null;

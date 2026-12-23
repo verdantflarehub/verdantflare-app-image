@@ -1,6 +1,6 @@
 // Application-local Wujie panel. All authority and task IDs come from the
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
-function mountCreation(root, { call, blob, detail }) {
+function mountCreation(root, { call, blob, detail, preview }) {
   const video = false
   // CSS allocates spare height. The handle adds a minimum only; it never pins
   // the rest of the form or prevents a larger viewport from filling the panel.
@@ -181,6 +181,7 @@ function mountCreation(root, { call, blob, detail }) {
      </div>
      <div class="cr-stage" aria-live="polite"></div>
      <div class="cr-bar cr-row"></div><div class="cr-results"></div>
+     <div class="cr-caption"></div>
      <div class="cr-row cr-recent"><strong>最近生成</strong>
        <select aria-label="筛选状态"><option value="">全部状态</option><option>进行中</option><option>已完成</option><option>已停止</option></select>
      </div>
@@ -522,6 +523,7 @@ function mountCreation(root, { call, blob, detail }) {
     current = null
     intent = null
     original = null
+    describe()
     outputs.replaceChildren()
     bar.replaceChildren()
     return ++seq
@@ -544,6 +546,9 @@ function mountCreation(root, { call, blob, detail }) {
 
   async function showResults(serial) {
     const data = await call({action:'result',intentId:intent})
+    if (preview && current?.taskId && serial === seq && active) {
+      preview(current.taskId).then(row => { if (serial === seq && active) describe(row.prompt) }).catch(()=>{})
+    }
     if (serial !== seq || !active) return
     const files = []
     for (const output of data.outputs) {
@@ -652,9 +657,54 @@ function mountCreation(root, { call, blob, detail }) {
     try { await update(await call({action:'recover',intentId:key}),serial) }
     catch { if(serial===seq) missing() }
   }
+  // Historical tasks may predate intent receipts. Use only the dashboard's
+  // authenticated reads; never recover by guessing an intent or resubmitting.
+  const covers = new Set()
+  function releaseCovers() {
+    for (const url of covers) URL.revokeObjectURL(url)
+    covers.clear()
+  }
+  function describe(text) {
+    const box = $('.cr-caption')
+    box.replaceChildren()
+    if (!text) return
+    const row = node('div','','cr-row')
+    const copy = btn('复制提示词', async () => {
+      try { await navigator.clipboard.writeText(text); copy.textContent = '已复制' }
+      catch { copy.textContent = '请选中文字复制' }
+    })
+    row.append(node('span','提示详情'),copy)
+    box.append(row,node('p',text))
+  }
+  async function showPreview(task, entry, button) {
+    if (sending || intent && (!current || phase(current.status) === '进行中')) return detail(task.taskId)
+    const serial = clear()
+    check()
+    for (const item of $('.cr-list').children) item.setAttribute('aria-pressed',String(item === button))
+    message('正在读取预览','从个人创作空间读取'+noun,true)
+    bar.append(node('span','已完成'),btn('查看详情',()=>detail(task.taskId)))
+    try {
+      const data = await entry
+      if (!active || serial !== seq) return
+      describe(data.prompt)
+      const file = await data.media()
+      if (!active || serial !== seq) return
+      if (!file.size) throw Error('EMPTY_PREVIEW')
+      const media = node(video ? 'video' : 'img')
+      if (video) { media.controls = true; media.playsInline = true }
+      else media.alt = '历史作品预览'
+      media.src = URL.createObjectURL(file)
+      urls.push(media.src)
+      stage.classList.remove('cr-live')
+      stage.replaceChildren(media)
+    } catch {
+      if (active && serial === seq) message('暂时无法预览','可在详情中核对这条作品。')
+    }
+  }
   async function history(resume=false) {
     const version=++rev
     const list=$('.cr-list')
+    releaseCovers()
     list.replaceChildren(node('span','正在读取作品…'))
     try {
       const page=await call({action:'history',limit:12,offset:0})
@@ -663,17 +713,37 @@ function mountCreation(root, { call, blob, detail }) {
       for(const item of page.intents.filter(r=>!r.taskId)) {
         list.append(btn('查回未确认任务',()=>recover(item.intentId)))
       }
+      let firstPreview
       for(const task of page.tasks) {
         if ($('.cr-recent select').value && phase(task.status)!==$('.cr-recent select').value) continue
         const link=page.intents.find(r=>r.taskId===task.taskId)
-        const b=btn(states[task.status] || phase(task.status),()=>link?recover(link.intentId):detail(task.taskId),task.taskId===current?.taskId)
+        const entry = success(task.status) && preview ? preview(task.taskId) : null
+        const b = btn(states[task.status] || phase(task.status), () => {
+          if (link) void recover(link.intentId)
+          else if (entry) void showPreview(task,entry,b)
+          else detail(task.taskId)
+        }, task.taskId === current?.taskId)
         b.append(node('span',task.taskId.slice(-8)))
         list.append(b)
+        if (!entry) continue
+        firstPreview ??= () => showPreview(task,entry,b)
+        entry.then(async data => {
+          if (!active || version !== rev) return
+          const file = await data.cover()
+          if (!active || version !== rev || !file.size) return
+          const cover = node('img')
+          cover.alt = data.prompt || '作品 ' + task.taskId.slice(-8)
+          cover.src = URL.createObjectURL(file)
+          covers.add(cover.src)
+          b.replaceChildren(cover)
+          b.classList.add('cr-covered')
+        }).catch(() => { /* The task button remains usable without a cover. */ })
       }
       if(!list.children.length) list.append(node('span',page.total?'没有匹配的作品':'生成后的作品会保存在个人创作空间。'))
       if(resume && !sending && !current) {
         const key=intent || page.intents[0]?.intentId
         if(key) void recover(key)
+        else if (stage.querySelector('[data-start]')) void firstPreview?.()
       }
     } catch {
       if(version===rev) list.replaceChildren(node('span','无法读取历史，请稍后重试。'))
@@ -760,6 +830,7 @@ function mountCreation(root, { call, blob, detail }) {
     },
     hide() {
       closeModels()
+      releaseCovers()
       active=false
       ++rev
       ++catalogVersion
