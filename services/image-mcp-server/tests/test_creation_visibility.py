@@ -78,17 +78,17 @@ class CreationVisibilityTests(unittest.TestCase):
             "prompt": "night " + key, "channel_authority": {"organization_id": org},
         }).task_id
 
-    def test_my_works_matches_personal_and_verified_creator_before_pagination(self):
+    def test_organization_works_ignore_obsolete_creator_filter_before_pagination(self):
         first = self.seed("mine","old")
-        self.seed("team","unattributed")
+        unattributed = self.seed("team","unattributed")
         self.seed("theirs","private")
         own = self.store.create("team", "owned", "gemini", {
             "channel_authority":{"organization_id":"a","user_id":"alice"}}).task_id
         self.client.headers.update({"X-VF-Personal-Project":"mine"})
-        self.assertEqual(self.client.get("/api/tasks/stats").json()["total"],2)
-        self.assertEqual({r["task_id"] for r in self.client.get("/api/tasks").json()["tasks"]},{own,first})
+        self.assertEqual(self.client.get("/api/tasks/stats").json()["total"],3)
+        self.assertEqual({r["task_id"] for r in self.client.get("/api/tasks").json()["tasks"]},{own,first,unattributed})
         self.client.headers.update({"X-VF-Personal-Project":"theirs"})
-        self.assertEqual(self.client.get("/api/tasks").json()["total"],1)
+        self.assertEqual(self.client.get("/api/tasks").json()["total"],3)
 
     def test_authorize_before_count_offset_and_cursor(self):
         first = self.seed("mine", "first")

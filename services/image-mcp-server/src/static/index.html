@@ -1880,7 +1880,7 @@
       <div class="media-brand"><strong>Image MCP</strong><small>图片生成与编辑</small></div>
       <div class="tabs-group media-tabs" role="tablist">
         <button class="media-tab tab-item active" data-nav="tasks" role="tab" aria-selected="true">
-          <span class="tab-label">我的作品</span><span class="work-count" id="workCount" hidden></span>
+          <span class="tab-label">作品</span><span class="work-count" id="workCount" hidden></span>
         </button>
         <button class="media-tab tab-item" data-nav="studio" role="tab" aria-selected="false" hidden>
           <span class="tab-label">创建与编辑</span>
@@ -2217,7 +2217,7 @@
       // Simplify tab labels in embedded mode (like Video MCP)
       document.querySelectorAll('.tab-item').forEach(el => {
         const nav = el.dataset.nav;
-        const shortLabels = { tasks: isWujie ? '我的作品' : '任务', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
+        const shortLabels = { tasks: isWujie ? '作品' : '任务', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
         if (shortLabels[nav]) {
           const labelSpan = el.querySelector('.tab-label');
           if (labelSpan) labelSpan.textContent = shortLabels[nav];
@@ -2747,7 +2747,7 @@
       ++detailEpoch;
       const valid = creator ? ['tasks', 'studio', 'models', 'mcp'] : ['tasks', 'models', 'mcp'];
       const nav = valid.includes(targetNav) ? targetNav : 'tasks';
-      const labels = { tasks: '我的作品', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
+      const labels = { tasks: '作品', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
       // Cached navigation is delivered before the SDK leaves hidden state.
       // Defer reads until active; a rejected read must not consume show().
       if (nav === 'studio') {
@@ -3727,14 +3727,6 @@
     document.getElementById('btnRefreshTasks').onclick = () => syncBackendTasks();
 
     // Filter Chips
-    if (isWujie) {
-      const shared = document.createElement('button')
-      shared.type = 'button'
-      shared.className = 'chip-btn'
-      shared.textContent = '组织公开'
-      shared.onclick = () => wujieSDK.capabilities.call('image.creation',{action:'gallery'})
-      document.querySelector('#view-tasks .filter-chips').append(shared)
-    }
     document.querySelectorAll("#view-tasks .chip-btn[data-status]").forEach(chip => {
       chip.onclick = () => {
         document.querySelectorAll("#view-tasks .chip-btn").forEach(c => { c.classList.remove("active"); c.setAttribute("aria-pressed", "false"); });
