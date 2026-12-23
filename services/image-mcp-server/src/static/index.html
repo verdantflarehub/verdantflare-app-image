@@ -2748,8 +2748,11 @@
       const valid = creator ? ['tasks', 'studio', 'models', 'mcp'] : ['tasks', 'models', 'mcp'];
       const nav = valid.includes(targetNav) ? targetNav : 'tasks';
       const labels = { tasks: '我的作品', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
-      if (nav === 'studio') creator.show();
-      else creator?.hide();
+      // Cached navigation is delivered before the SDK leaves hidden state.
+      // Defer reads until active; a rejected read must not consume show().
+      if (nav === 'studio') {
+        if (!wujieHidden) creator.show();
+      } else creator?.hide();
       const crumbEl = document.getElementById('crumbCurrent');
       if (crumbEl) crumbEl.textContent = labels[nav] || '任务';
 

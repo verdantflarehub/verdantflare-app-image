@@ -1083,6 +1083,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     },
     hide() {
       closeModels()
+      $('.cr-list').replaceChildren()
       releaseCovers()
       active=false
       ++rev
