@@ -530,6 +530,8 @@ class TaskQueueManager:
                 "engine": "codex",
                 "channel_name": "ChatGPT",
                 "model": DEFAULT_IMAGE_MODEL,
+                "modes": ["generate"], "aspect_ratios": list(APIMART_ASPECT_RATIOS),
+                "max_reference_images": 1,
                 "supported_models": ["gpt-image-2.6-sunburst", "gpt-image-2.6-flare"],
                 "enabled": True,
             },
@@ -537,6 +539,8 @@ class TaskQueueManager:
                 "engine": "gemini",
                 "channel_name": "Google",
                 "model": DEFAULT_GEMINI_MODEL,
+                "modes": ["generate"], "aspect_ratios": ["16:9", "9:16", "1:1", "3:4", "4:3"],
+                "max_reference_images": 1,
                 "enabled": True,
                 "supported_models": list(ADVERTISED_GEMINI_MODELS),
                 "model_catalog": [dict(item) for item in GEMINI_MODEL_CATALOG],
@@ -609,6 +613,7 @@ class TaskQueueManager:
                 engine['enabled'] = False
             if channel is not None:
                 engine.update(channel=name, adapter_version=name + '-channel-v1',
+                    accepts_reference_artifacts=engine['engine'] != 'grok',
                     account_selection='explicit_or_configured_default',
                     budget_limit_required=True, budget_currency='USD',
                     budget_limit_kind='reservation_ceiling',
@@ -700,7 +705,8 @@ class TaskQueueManager:
                     engine['enabled'] = self.channel_directory.resolve(name, 'image.generate') == channel.endpoint
         engines.append(dict(engine="google-flow", channel="google-flow", channel_name="Google Flow",
                             model=google_flow.MODELS[0], supported_models=list(google_flow.MODELS),
-                            adapter_version=google_flow.RUNTIME,
+                            modes=["generate"], aspect_ratios=["16:9", "9:16", "1:1"],
+                            max_reference_images=1, accepts_reference_artifacts=True, adapter_version=google_flow.RUNTIME,
                             enabled=bool(self.flow_channel and (self.channel_directory is None or
                                 self.channel_directory.resolve("google-flow", "image") == self.flow_channel.endpoint)),
                             budget_currency="credits", project_write_authorization_required=True))

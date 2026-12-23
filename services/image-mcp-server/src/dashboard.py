@@ -954,6 +954,8 @@ def _history_scope(request: Request, project_id: str | None = None, *, orders: b
         allowed(project_id)
     return {
         "organization_id": caller["organization_id"] if caller else None,
+        **({"creator_id": caller["user_id"], "personal_project": request.headers["X-VF-Personal-Project"]}
+           if caller and not project_id and request.headers.get("X-VF-Personal-Project") else {}),
         "project_allowed": allowed if not project_id and (orders or _is_project_auth_active()) else None,
     }
 

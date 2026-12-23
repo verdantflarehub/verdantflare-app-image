@@ -1518,6 +1518,8 @@ class TaskStore:
         orders_only: bool = False,
         organization_id: str | None = None,
         project_allowed: Callable[[str], bool] | None = None,
+        creator_id: str | None = None,
+        personal_project: str | None = None,
     ) -> tuple[list[TaskRecord], int]:
         self.ensure_ready()
         conditions: list[str] = []
@@ -1570,6 +1572,16 @@ class TaskStore:
                 "THEN request_params ELSE '{}' END, '$.channel_authority.organization_id')), '') IN ('', ?)"
             )
             params.append(organization_id)
+        if creator_id:
+            # The trusted personal project also covers legacy records with no author.
+            # This filter only narrows the set; normal project ACLs still run below.
+            conditions.append(
+                "(project_id = ? OR (json_extract(CASE WHEN json_valid(request_params) "
+                "THEN request_params ELSE '{}' END, '$.channel_authority.user_id') = ? AND "
+                "json_extract(CASE WHEN json_valid(request_params) THEN request_params ELSE '{}' END, "
+                "'$.channel_authority.organization_id') = ?))"
+            )
+            params.extend([None if personal_project == "none" else personal_project, creator_id, organization_id])
         if project_allowed is not None:
             # Never hold a database cursor during Project RPCs. Only load the
             # distinct keys, then constrain both counts and pages to the same

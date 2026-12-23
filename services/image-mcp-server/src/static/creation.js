@@ -227,7 +227,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
   const drafts = new Map()
   let loading = false
   const status = m => m.personalBlockers.length ? m.personalBlockers[0].split(' · ')[0] :
-    m.nativeCandidates ? '一次生成 4 张' : m.readiness === 'scaled_to_zero' ? '按需唤醒' : '可用'
+    m.nativeCandidates ? '一次生成 4 张' : m.channel ? '按组织授权与额度' : m.readiness === 'scaled_to_zero' ? '按需唤醒' : '可用'
   const labels = {generate:'文生图',edit:'参考编辑',text_to_video:'文生视频',image_to_video:'图生视频',
     first_last_frame_to_video:'首尾帧',reference_to_video:'参考生视频',lip_sync:'对口型',reference:'参考生视频'}
   const opName = m => ({'h3-fasth3':'FastH3','h3-singularity':'Singularity'})[m.path] ||
@@ -310,7 +310,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
   }
 
   function check() {
-    const blocked = !model || model.personalBlockers.length || ((video || editing) && !ref)
+    const blocked = !model || model.personalBlockers.length || ((model.referenceCount === 1 || editing) && !ref)
     submit.disabled = !!(blocked || loading || prompt.value.length > prompt.maxLength || sending || !prompt.value.trim() || intent && !current ||
       model?.budgetUnit && !(Number(draft.budgetLimit) > 0))
     submit.textContent = sending ? '正在提交…' : '生成' + noun
@@ -385,6 +385,10 @@ function mountCreation(root, { call, blob, detail, preview }) {
     $('.cr-mode').replaceChildren()
     if (model.personalBlockers.length) {
       wrap.append(node('span', [model.summary,model.endpoint].filter(Boolean).join(' · ') || model.model))
+      return
+    }
+    if (video && model.referenceCount === 0) {
+      wrap.append(node('span','文生视频 · 无需参考图'))
       return
     }
     wrap.innerHTML = title(4,(video ? '起始图' : '参考图') + (video || editing ? ' <em>*</em>' : ''), ref ? '1 / 1' : '')
@@ -473,11 +477,11 @@ function mountCreation(root, { call, blob, detail, preview }) {
       option(6,'输出规格','qualityProfile',m.qualityProfiles)
       if (m.seconds) {
         const { minimum:min,maximum:max } = m.seconds
-        const durations = [...new Set([min,5,10,15,max].filter(v=>v>=min && v<=max))]
+        const durations = m.durations ? [...m.durations] : [...new Set([min,5,10,15,max].filter(v=>v>=min && v<=max))]
         if (!draft.durationSeconds && durations.includes(5)) draft.durationSeconds = 5
-        if (saved?.durationSeconds >= min && saved.durationSeconds <= max && !durations.includes(saved.durationSeconds)) durations.push(saved.durationSeconds)
+        if (!m.durations && saved?.durationSeconds >= min && saved.durationSeconds <= max && !durations.includes(saved.durationSeconds)) durations.push(saved.durationSeconds)
         option(7,'时长','durationSeconds',durations)
-        if (max-min+1 > durations.length) {
+        if (!m.durations && max-min+1 > durations.length) {
           const input = node('input')
           Object.assign(input,{type:'range',min,max,step:1,value:draft.durationSeconds})
           input.setAttribute('aria-label','自定义时长（秒）')
@@ -508,7 +512,7 @@ function mountCreation(root, { call, blob, detail, preview }) {
       reference()
     }
     if (stage.querySelector('[data-start]')) empty()
-    alert.textContent = m.personalBlockers.join(' · ')
+    alert.textContent = m.personalBlockers.join(' · ') || (m.channel && !m.nativeCandidates ? '使用组织渠道与额度，提交时核验，可能产生费用。' : '')
     check()
   }
   const states = { queued:'排队中', accepted:'已受理', pending:'等待中', waiting:'等待中', warming:'资源启动中',
