@@ -312,7 +312,78 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     if ($('.vf-menu').matches(':popover-open')) drawRows()
   }
 
+  // Only output specifications can override a default. Never rewrite the prompt.
+  function requestedSpecs(text) {
+    const clauses = text.normalize('NFKC').toLowerCase()
+      .replace(/“[^”]*”|「[^」]*」|"[^"]*"|『[^』]*』|'[^']*'/gu, ' ')
+      .split(/[,。;!?\n]/u)
+      .filter(part => !/或|还是|任选|二选一|\bor\b/u.test(part))
+      .map(part => part.split(/不要|不需要|避免|禁止|不用|而非|不是|无须|无需|写着|写有|字幕|\b(?:not|avoid)\b/u)[0])
+      .map(part => part.replace(/(?:时间|时钟|闹钟|早上|上午|下午|晚上)[^,。;!?\n\d]*\d{1,2}:\d{2}/gu, ' '))
+    const one = pattern => {
+      const values = new Set(clauses.flatMap(part => Array.from(part.matchAll(pattern), m => m[1].replace(/\s/g,''))))
+      if (values.size === 1) return [...values][0]
+    }
+    const ratio = one(/(?<![\d.])(?<!\d:)(\d{1,3}(?:\.\d+)?\s*:\s*\d{1,3}(?:\.\d+)?)(?![\d:]|\s*分)/g)
+    const orientation = one(/([横竖])(?:屏|版|幅)/g)
+    const resolution = one(/(?<![\w.])(\d{1,2}\s*k|\d{3,4}\s*p)(?!\w|色温|灯光)/g)
+    return {ratio, orientation, resolution}
+  }
+
+  // Keep unedited defaults apart from user picks, including during a catalog refresh.
+  let manual = new Set()
+  let defaults = {}
+  const renderOptions = new Map()
+  function syncSpecs(submitting = false) {
+    if (!model || model.personalBlockers.length) return true
+    const wanted = requestedSpecs(prompt.value)
+    const conflicts = []
+    const errors = []
+    function apply(key, label, value, choices, limit) {
+      const choice = choices.find(item => String(item).toLowerCase() === value)
+      if (value && choice === undefined) {
+        const available = choices.length ? '可选 ' + choices.join('、') : '无法指定该项'
+        errors.push(label + '要求 ' + value + '，当前模型' + (limit || available))
+      }
+      if (manual.has(key)) {
+        if (choice !== undefined && draft[key] !== choice) conflicts.push(label + '要求 ' + value + '，已选 ' + draft[key])
+      } else if (key in defaults) {
+        const next = choice ?? defaults[key]
+        if (draft[key] !== next) {
+          draft[key] = next
+          renderOptions.get(key)?.()
+        }
+      }
+    }
+    const inherited = editing && model.edit?.inheritAspect
+    const ratios = inherited ? [] : model.aspectRatios
+    let ratio = wanted.ratio
+    if (!ratio && wanted.orientation) {
+      const landscape = wanted.orientation === '横'
+      const matches = value => {
+        const [w,h] = String(value).split(':').map(Number)
+        return landscape ? w > h : w < h
+      }
+      const current = manual.has('aspectRatio') ? draft.aspectRatio : defaults.aspectRatio
+      const standard = landscape ? '16:9' : '9:16'
+      if (matches(current)) ratio = current
+      else if (ratios.includes(standard)) ratio = standard
+      else ratio = ratios.find(matches) || standard
+    }
+    apply('aspectRatio','画幅',ratio,ratios,inherited ? '的画幅跟随底图' : '')
+    apply('resolution','分辨率',wanted.resolution,model.budgetUnit ? [] : model.resolutions)
+    if (!submitting) return true
+    if (errors.length) {
+      prompt.setCustomValidity(errors.join('。') + '。请调整提示词或模型。')
+      prompt.reportValidity()
+      prompt.setCustomValidity('')
+      return false
+    }
+    return !conflicts.length || confirm(conflicts.join('。') + '。确定按手动选择生成？取消可返回修改。')
+  }
+
   function check() {
+    syncSpecs()
     const blocked = !model || model.personalBlockers.length || (editing && !refs.length)
     const tooLong = checkWriting(model?.promptLimit || 2000)
     submit.disabled = !!(blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current ||
@@ -343,6 +414,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     const wrap = node('div')
     wrap.innerHTML = title(index,label)
     const row = node('div','','cr-choices')
+    let fold
     const ratios = key === 'aspectRatio'
     if (ratios) {
       row.classList.add('cr-ratios')
@@ -352,7 +424,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         const more = btn('', () => { row.classList.toggle('open'); fold() })
         more.className = 'cr-search'
         wrap.querySelector('.cr-label').append(more)
-        function fold() {
+        fold = () => {
           const open = row.classList.contains('open')
           more.textContent = open ? '收起 ︿' : '更多 〉'
           const selected = values.indexOf(draft[key])
@@ -367,6 +439,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     for (const value of values) {
       const label = ({adaptive:'自适应','fasth3-nvfp4':'FastH3 · NVFP4','du-0':'Singularity · DU-0'})[value] || String(value)
       const b = btn(label + (key === 'durationSeconds' ? ' 秒' : ''), () => {
+        manual.add(key)
         draft[key] = value
         row.querySelectorAll('button').forEach(item => item.setAttribute('aria-pressed', String(item === b)))
         check()
@@ -381,6 +454,10 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       if (values.length === 1) row.append(node('span', b.textContent,'cr-fixed'))
       else row.append(b)
     }
+    renderOptions.set(key, () => {
+      row.querySelectorAll('button').forEach((button, i) => button.setAttribute('aria-pressed', String(draft[key] === values[i])))
+      fold?.()
+    })
     wrap.append(row)
     return wrap
   }
@@ -721,9 +798,18 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   }
   function choose(m) {
     const previous = model
-    if (previous) drafts.set(identity(previous), draft)
-    const saved = drafts.get(identity(m))
-    const compatible = draft.aspectRatio
+    if (previous) {
+      const values = {...defaults}
+      for (const key of manual) values[key] = draft[key]
+      if ('budgetLimit' in draft) values.budgetLimit = draft.budgetLimit
+      drafts.set(identity(previous), {values, manual})
+    }
+    const stored = drafts.get(identity(m))
+    const saved = stored?.values
+    const compatible = manual.has('aspectRatio') ? draft.aspectRatio : defaults.aspectRatio
+    const keepRatio = !stored && manual.has('aspectRatio') && m.aspectRatios.includes(compatible)
+    manual = stored?.manual ?? new Set(keepRatio ? ['aspectRatio'] : [])
+    renderOptions.clear()
     draft = {}
     model = m
     checkWriting(m.promptLimit || 2000)
@@ -776,6 +862,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       option(6,'分辨率','resolution',m.resolutions)
       if (!m.resolutions.length && m.resolutionHint) rows.append(node('span','分辨率 · '+m.resolutionHint,'cr-fixed'))
     }
+    defaults = {...draft}
     if (stage.querySelector('[data-start]')) empty()
     alert.textContent = m.personalBlockers.join(' · ') || (m.channel && !m.nativeCandidates ? '使用组织渠道与额度，提交时核验，可能产生费用。' : '')
     check()
@@ -1050,7 +1137,10 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       editing=false
       choose(match)
       for (const [key,list] of [['aspectRatio',match.aspectRatios],['resolution',match.resolutions]]) {
-        if (list.includes(source[key])) draft[key]=source[key]
+        if (list.includes(source[key])) {
+          manual.add(key)
+          draft[key] = source[key]
+        }
       }
       prompt.value=text
       choose(match)
@@ -1130,7 +1220,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   }
   $('form').onsubmit=async event=>{
     event.preventDefault()
-    if (sending || submit.disabled || !active) return
+    if (sending || submit.disabled || !active || !syncSpecs(true)) return
     const serial=clear()
     intent=crypto.randomUUID()
     sending=true
