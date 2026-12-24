@@ -1882,9 +1882,6 @@
         <button class="media-tab tab-item active" data-nav="tasks" role="tab" aria-selected="true">
           <span class="tab-label">作品</span><span class="work-count" id="workCount" hidden></span>
         </button>
-        <button class="media-tab tab-item" data-nav="studio" role="tab" aria-selected="false" hidden>
-          <span class="tab-label">创建与编辑</span>
-        </button>
         <button class="media-tab tab-item" data-nav="models" role="tab" aria-selected="false">
           <span class="tab-label">模型</span>
         </button>
@@ -2736,10 +2733,9 @@
         }) : null;
     if (creator) {
       document.getElementById('mainTabs').classList.add('media-head');
-      document.querySelector('#mainTabs [data-nav="studio"]').hidden = false;
       const createButton = document.getElementById('newImage');
       createButton.hidden = false;
-      createButton.onclick = () => switchView('studio');
+      createButton.onclick = () => creator.start(createButton, () => switchView('studio'));
     }
 
     function switchView(targetNav, notifyStudio = true) {
@@ -5836,7 +5832,7 @@
     function disposeDashboardResources() {
       if (disposed) return;
       closeHostPreview(); previewFocus.clear(); previewBlobs.clear();
-      creator?.hide();
+      creator?.hide(true);
       disposed = true; resetTaskQueryTransientState(); clearTimeout(taskActionStatusTimer); clearTimeout(taskSearchTimer); taskPageObserver?.disconnect(); cardThumbObserver?.disconnect(); clearInterval(taskPoll); if (liveDurationTimer) { clearInterval(liveDurationTimer); liveDurationTimer = null; } hostResizeObserver?.disconnect();
       stopWujieTheme?.(); stopWujieNav?.(); stopWujieContentPrefs?.(); stopWujieLife?.();
       for (const request of viewportRequests.values()) { clearTimeout(request.timer); request.resolve(0); }
@@ -5855,7 +5851,7 @@
         if (ev === 'hidden') {
           wujieHidden = true;
           syncLiveDurationTimer();
-          creator?.hide();
+          creator?.hide(true);
           closeHostPreview();
         } else if (ev === 'active') {
           wujieHidden = false;

@@ -477,18 +477,35 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     if (base && !confirm('移除底图也会移除附加参考图，继续吗？')) return
     items.splice(i,base ? items.length : 1).forEach(dispose)
   }
-  function chips(container, items, remove) {
-    container.replaceChildren()
-    items.forEach((item,i)=>{
-      const chip = node('div','','cr-chip')
-      const img = node('img')
-      img.src = item.thumb
-      img.alt = (editing && i === 0 ? '底图' : '参考图') + (i+1)
-      const drop = btn('×',()=>remove(i))
-      drop.setAttribute('aria-label','移除'+img.alt)
-      chip.append(img, node('small',editing && i === 0 ? '底图' : String(i+1)), drop)
-      container.append(chip)
-    })
+  function chip(item, index, remove, select, selected = false) {
+    const tile = node('div', '', 'cr-chip')
+    const base = editing && index === 0 && !select
+    const name = base ? '底图' : '第 ' + (index + 1) + ' 张图片'
+    const image = node('img')
+    image.alt = name
+    image.src = item.thumb
+    const face = select ? btn('', select, selected) : tile
+    if (select) {
+      face.className = 'cr-candidate'
+      face.setAttribute('aria-label', '选用' + name)
+      tile.append(face)
+    }
+    face.append(image, node('small', base ? '底图' : String(index + 1).padStart(2, '0')))
+    const close = btn('×', remove)
+    close.className = 'cr-remove'
+    close.setAttribute('aria-label', '移除' + name)
+    tile.append(close)
+    return tile
+  }
+
+  function pickButton(label) {
+    const add = btn('', picker)
+    add.className = 'cr-add'
+    add.title = label
+    add.setAttribute('aria-label', label)
+    add.setAttribute('aria-haspopup', 'dialog')
+    add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
+    return add
   }
   function reference() {
     const wrap = $('.cr-reference')
@@ -512,16 +529,15 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       return
     }
     const row = node('div','','cr-strip')
-    chips(row, refs, i => {
-      removeAt(refs,i,release)
-      reference(); check()
-    })
-    const add = btn('',picker)
-    add.className = 'cr-add'
-    add.setAttribute('aria-label',refs.length === max ? '更换参考图' : '添加参考图')
-    add.title = add.getAttribute('aria-label')
-    add.innerHTML = path('M12 19H3V4h17v8M3 16l5-5 4 4 3-3 3 3M8 8h1M18 15v7m-3.5-3.5h7')
-    row.append(add)
+    refs.forEach((item, i) => row.append(chip(item, i, () => {
+      removeAt(refs, i, release)
+      reference()
+      check()
+    })))
+    if (refs.length < max || max === 1) {
+      const role = editing && max === 1 ? '底图' : '参考图'
+      row.append(pickButton((refs.length === max ? '更换' : '添加') + role))
+    }
     wrap.append(row)
     if (editing) wrap.append(node('span',model.edit.scene ? '首张为无人场景底图，可另加一张风格参考。' : '首张为编辑底图。'))
   }
@@ -557,7 +573,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     dialog.setAttribute('aria-label', title)
     dialog.innerHTML = `
       <div class="cr-header">
-        <div class="cr-top"><span>${max > 1 ? '允许多张图片' : '仅限一张图片'}</span>
+        <div class="cr-top"><span>${max > 1 ? '允许多张图片' : '选用一张图片'}</span>
           <output aria-live="polite"></output>
           <button type="button" aria-label="关闭" data-do="close">${icon('close')}</button>
         </div>
@@ -616,16 +632,16 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         <span class="cr-glyph">${icon('upload')}</span>
         <strong>将图片拖放到此处</strong><span>或者点击选择文件</span>
         <span class="cr-primary">${icon('folder')}选择文件</span>
-        <span class="cr-types"><span>支持格式</span><code>JPG</code><code>JPEG</code><code>PNG</code><code>WEBP</code><span>最多 ${max} 张</span></span>`
+        <span class="cr-types"><span>支持格式</span><code>JPG</code><code>JPEG</code><code>PNG</code><code>WEBP</code><span>${max === 1 ? '可一次添加多张，选用 1 张' : '最多 ' + max + ' 张'}</span></span>`
       enableDrop(zone, receive)
       panel.append(zone)
     }
-    function count(n, busy) {
+    function count(n, busy, visible = n) {
       get('output').textContent = n + '/' + max
-      if (!n) strip.hidden = true
-      expand.disabled = !n
+      if (!visible) strip.hidden = true
+      expand.disabled = !visible
       expand.setAttribute('aria-expanded', String(!strip.hidden))
-      expand.innerHTML = `已选 <b>${n}</b> 张 ${n ? icon('up') : ''}`
+      expand.innerHTML = `已选 <b>${n}</b> 张 ${visible ? icon('up') : ''}`
       done.disabled = busy || !n
     }
     dialog.ondragover = dialog.ondrop = e => e.preventDefault()
@@ -633,12 +649,31 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     return { dialog, panel, strip, msg, activate, upload, count }
   }
 
+  // One trusted drop ticket per file. Dispose partial results before reporting a failed batch.
+  async function readUploads(tickets) {
+    if (!tickets) {
+      const response = await call({ action: 'pick', multiple: true })
+      return Array.isArray(response) ? response : [response]
+    }
+    const results = await Promise.allSettled(tickets.map(ticket => call({ action: 'drop', ticket })))
+    const items = results.filter(result => result.status === 'fulfilled').map(result => result.value)
+    if (!items.length || items.length !== tickets.length) {
+      for (const item of items) void call({ action: 'release', handle: item.handle }).catch(() => {})
+      throw Error('INVALID_REFERENCE')
+    }
+    return items
+  }
+
   function picker() {
     const selected = refs.slice()
+    let candidates = []
+    const dispose = item => { if (!refs.includes(item)) release(item) }
     const { dialog, panel, strip, msg, activate, upload, count } =
       referenceDialog(limit(), editing ? '选择编辑原图' : '添加图片引用', commit, selectTab)
     let page = 0, busy = false
+    strip.hidden = !selected.length
     function commit() {
+      if (busy || !selected.length || selected.length > limit()) return
       refs.filter(item=>!selected.includes(item)).forEach(release)
       refs = selected.slice()
       dialog.close()
@@ -646,11 +681,26 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       check()
     }
     const update = () => {
-      count(selected.length, busy)
-      chips(strip,selected,i=>{
-        removeAt(selected,i,item=>{if (!refs.includes(item)) release(item)})
-        msg.textContent=''
-        update()
+      const items = candidates.length ? candidates : selected
+      count(selected.length, busy, items.length)
+      strip.replaceChildren()
+      items.forEach((item, i) => {
+        function select() {
+          selected.splice(0, selected.length, item)
+          update()
+          strip.children[i].querySelector('.cr-candidate').focus()
+        }
+        const tile = chip(item, i, () => {
+          if (candidates.length) {
+            if (selected[0] === item) selected.length = 0
+            candidates.splice(i, 1)
+            dispose(item)
+          } else removeAt(selected, i, dispose)
+          msg.textContent = ''
+          update()
+        }, candidates.length ? select : null, selected[0] === item)
+        if (busy) tile.querySelectorAll('button').forEach(button => { button.disabled = true })
+        strip.append(tile)
       })
       // Reorder only the staged references. The source in edit mode is pinned.
       const first = editing ? 1 : 0
@@ -676,30 +726,56 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     const take = async read => {
       if (busy) return
       if (limit() > 1 && selected.length >= limit()) { msg.textContent='已达上限，请先移除需要更换的图片。';return }
+      const version = page
       busy = true
-      msg.textContent='正在核对原件…'
+      msg.textContent = '正在核对原件…'
       update()
       try {
         const items = [await read()].flat()
-        if (!dialog.open || !active) { items.forEach(release);return }
-        if (items.some(item => selected.some(r => r.input.sha256 && r.input.sha256 === item.input.sha256))) {
-          items.forEach(release);msg.textContent='这张图已经选过了。';return
+        if (!dialog.open || !active || version !== page) {
+          items.forEach(release)
+          return
         }
-        if (limit() === 1 && selected.length) {
-          const old = selected.pop()
-          if (!refs.includes(old)) release(old)
+        const remaining = limit() - selected.length
+        if (limit() > 1 && items.length > remaining) {
+          items.forEach(release)
+          msg.textContent = '还可添加 ' + remaining + ' 张，请重新选择。'
+          return
         }
-        selected.push(...items)
-        if (limit() === 1) strip.hidden = false
-        msg.textContent=''
-      } catch {
-        msg.textContent='未添加图片。请检查是否已取消、图片可读且不超过 20 MiB，或重新选择。'
-      } finally { busy=false;update() }
+        const hashes = new Set(selected.map(item => item.sha256 || item.input.sha256))
+        for (const item of items) {
+          const hash = item.sha256 || item.input.sha256
+          if (hash && hashes.has(hash)) {
+            items.forEach(release)
+            msg.textContent = '图片重复，本次未添加。'
+            return
+          }
+          hashes.add(hash)
+        }
+        if (limit() === 1) {
+          const prior = candidates.length ? candidates : selected
+          prior.forEach(dispose)
+          selected.length = 0
+          candidates = items.length > 1 ? items : []
+        }
+        if (!candidates.length) selected.push(...items)
+        strip.hidden = false
+        msg.textContent = ''
+      } catch (error) {
+        if (version !== page) return
+        msg.textContent = error.message === 'REFERENCE_LIMIT' ? '暂存空间不足，请减少图片后重试。'
+          : '未添加图片。请检查是否已取消、图片可读且不超过 20 MiB，或重新选择。'
+      } finally {
+        busy = false
+        if (dialog.open) {
+          update()
+          if (version === page && !strip.hidden) strip.scrollIntoView({ block: 'nearest' })
+        }
+      }
     }
-    const pick = (args={})=>take(async()=>{
-      const {handle,thumbnail} = await call({action:'pick',...args})
-      return {input:{source:'picked',handle},thumb:thumbnail}
-    })
+    const picked = ({handle, thumbnail, sha256}) => ({input:{source:'picked', handle}, thumb:thumbnail, sha256})
+    const pick = args => take(async () => picked(await call({action:'pick', ...args})))
+    const uploadFiles = tickets => take(async () => (await readUploads(tickets)).map(picked))
     const addHistory = (taskId,o)=>take(async()=>{
       const file = await verifiedFile(o)
       const tempURL = URL.createObjectURL(file)
@@ -730,23 +806,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       flush()
       activate(index)
       if (!index) {
-        upload(()=>pick(), tickets => {
-          if (!tickets.length || (limit() === 1 ? tickets.length > 1 : selected.length + tickets.length > limit())) {
-            msg.textContent=limit() === 1 ? '请只拖入一张图片。' : '请拖入有效图片，剩余可选 '+(limit()-selected.length)+' 张。'
-            return
-          }
-          take(async () => {
-            const results = await Promise.allSettled(tickets.map(ticket=>call({action:'drop',ticket})))
-            const items = results.filter(r=>r.status==='fulfilled').map(({value})=>({
-              input:{source:'picked',handle:value.handle}, thumb:value.thumbnail
-            }))
-            if (items.length !== tickets.length) {
-              items.forEach(release)
-              throw Error('INVALID_REFERENCE')
-            }
-            return items
-          })
-        })
+        upload(() => uploadFiles(), uploadFiles)
         return
       }
       if (index === 1) {
@@ -789,7 +849,8 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     dialog.onclose=()=>{
       page++
       flush()
-      selected.filter(item=>!refs.includes(item)).forEach(release)
+      const pending = candidates.length ? candidates : selected
+      pending.forEach(dispose)
       dialog.remove()
     }
     dialog.showModal()
@@ -1300,6 +1361,34 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   }
   let catalogVersion=0
   return {
+    start(trigger, open) {
+      if (!(prompt.value || manual.size || editing || refs.length)) return open()
+      const dialog = trigger.ownerDocument.createElement('dialog')
+      dialog.className = 'media-draft'
+      dialog.setAttribute('aria-label', '创建图片')
+      dialog.innerHTML = `<form method="dialog">
+        <strong>创建图片</strong><button value="cancel" aria-label="关闭">×</button>
+        <p>新建会替换当前草稿，已有作品会保留。</p>
+        <footer><button value="new">确认新建</button><button value="resume" autofocus>继续草稿</button></footer>
+      </form>`
+      dialog.onclose = () => {
+        dialog.remove()
+        if (dialog.returnValue === 'new') {
+          refs.splice(0).forEach(release)
+          prompt.value = ''
+          checkWriting()
+          editing = false
+          model = undefined
+          draft = {}
+          defaults = {}
+          drafts.clear()
+          manual.clear()
+        } else if (dialog.returnValue !== 'resume') return
+        open()
+      }
+      trigger.after(dialog)
+      dialog.showModal()
+    },
     show() {
       if(active) return
       active=true
@@ -1307,7 +1396,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       if (!model) providers.replaceChildren(node('span','正在读取生成能力…'))
       void reload()
     },
-    hide() {
+    hide(leavingApp = false) {
       closeModels()
       $('.cr-list').replaceChildren()
       releaseCovers()
@@ -1316,7 +1405,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       ++catalogVersion
       const key=intent
       clear()
-      refs.splice(0).forEach(release)
+      if (leavingApp) refs.splice(0).forEach(release)
       intent=key
       $('dialog')?.close()
       stage.replaceChildren()
