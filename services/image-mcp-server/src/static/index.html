@@ -788,6 +788,9 @@
       vertical-align: middle;
     }
 
+    .card-top-badges > .service { min-width: 0; }
+    .card-top-badges > :last-child { flex-shrink: 0; }
+
     .tag-badge {
       font-size: 10px;
       font-weight: 700;
@@ -3354,7 +3357,7 @@
           </div>
         </div>
       `;
-      const tableMarkup = empty ? '' : `<table class="task-table"><thead><tr><th>任务 / 提示词</th><th>模型 × 渠道</th><th>输出规格 (模式 / 格式 / 比例 / 像素 / 大小)</th><th>状态</th><th class="task-table-secondary">耗时</th><th>操作</th></tr></thead><tbody>${filtered.map(t => { const slot = formatTaskDurationSlot(t); return `<tr data-row-task-id="${escapeHtml(t.id)}"><td><button data-open-task="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button><small>${escapeHtml(t.id)}</small></td><td><span class="identity-channel">${escapeHtml(t.model)} × ${channelLogo(t.engine || t.channelLabel)}${escapeHtml(t.channelLabel)}</span></td><td class="num" data-output-task="${escapeHtml(t.id)}">${escapeHtml(t.modeCode)} · ${escapeHtml(t.formatLabel)} · ${escapeHtml(t.aspectRatio)} · ${escapeHtml(t.resShort)} · ${escapeHtml(t.sizeLabel)}</td><td>${escapeHtml(t.phase === 'submission_unknown' ? '待核对' : t.phase === 'collect_retry' ? '回收中' : isQueuedTask(t) ? '排队中' : ({succeeded:'已完成',running:'生成中',queued:'排队中',failed:'已失败'}[t.status] || t.status))}${t.isNsfw ? ' <span class="tag-badge danger" style="margin-left:4px;">18+</span>' : ''}</td><td class="task-table-secondary num" title="${escapeHtml(buildDurationTooltip(t))}"><span class="table-dur-pill ${slot.tableCls}" data-table-duration="${escapeHtml(t.id)}">${escapeHtml(slot.text)}</span></td><td>${renderMoreMenu(escapeHtml(t.id), Boolean(t.isNsfw))}</td></tr>`; }).join('')}</tbody></table>`;
+      const tableMarkup = empty ? '' : `<table class="task-table"><thead><tr><th>任务 / 提示词</th><th>模型 × 渠道</th><th>输出规格 (模式 / 格式 / 比例 / 像素 / 大小)</th><th>状态</th><th class="task-table-secondary">耗时</th><th>操作</th></tr></thead><tbody>${filtered.map(t => { const slot = formatTaskDurationSlot(t); return `<tr data-row-task-id="${escapeHtml(t.id)}"><td><button data-open-task="${escapeHtml(t.id)}">${escapeHtml(t.title)}</button><small>${escapeHtml(t.id)}</small></td><td><span class="identity-channel">${escapeHtml(t.model)} × ${channelLogo(t.engine || t.channelLabel)}${escapeHtml(t.channelLabel)}</span></td><td class="num" data-output-task="${escapeHtml(t.id)}">${escapeHtml(t.modeCode)} · ${escapeHtml(t.formatLabel)} · ${escapeHtml(t.aspectRatio)} · ${escapeHtml(t.resShort)} · ${escapeHtml(t.sizeLabel)}</td><td>${escapeHtml(t.phase === 'submission_unknown' ? '待核对' : t.phase === 'collect_retry' ? '回收中' : isQueuedTask(t) ? '排队中' : ({succeeded:'已完成',running:'生成中',queued:'排队中',failed:'已失败'}[t.status] || t.status))}${t.isNsfw ? ' <span class="tag-badge danger" style="margin-left:4px;" title="受限制内容">NSFW</span>' : ''}</td><td class="task-table-secondary num" title="${escapeHtml(buildDurationTooltip(t))}"><span class="table-dur-pill ${slot.tableCls}" data-table-duration="${escapeHtml(t.id)}">${escapeHtml(slot.text)}</span></td><td>${renderMoreMenu(escapeHtml(t.id), Boolean(t.isNsfw))}</td></tr>`; }).join('')}</tbody></table>`;
       if (tableMarkup !== lastTableMarkup) { taskTableContainer.innerHTML = tableMarkup; lastTableMarkup = tableMarkup; }
       if (empty) { galleryContainer.replaceChildren(); lastGalleryMarkup = ''; syncLiveDurationTimer(); return; }
       const markup = filtered.map(task => {
@@ -3386,7 +3389,7 @@
             <div class="card-top-badges">
               <span class="service" title="模型 × 渠道：${t.modelShort} × ${t.channelLabel}">${t.modelShort} × ${chLogo}${t.channelLabel}</span>
               <span style="display:inline-flex;align-items:center;gap:6px;">
-                ${t.isNsfw ? '<span class="tag-badge danger" title="18+ 分级标记">18+</span>' : ''}
+                ${t.isNsfw ? '<span class="tag-badge danger" title="受限制内容">NSFW</span>' : ''}
                 <span class="tag-badge ${t.status === 'succeeded' ? 'accent' : (t.status === 'running' && !isQueuedTask(task) ? 'amber' : (t.status === 'failed' ? 'danger' : ''))}">
                   ${t.phase === 'submission_unknown' ? '待核对' : t.phase === 'collect_retry' ? '回收中' : isQueuedTask(task) ? '排队中' : t.status === 'succeeded' ? '已完成' : (t.status === 'running' ? '生成中' : (t.status === 'failed' ? '已失败' : '排队中'))}
                 </span>
