@@ -65,36 +65,6 @@ class TestServer(unittest.TestCase):
             self.assertEqual(mcp_data["id"], 1)
             self.assertIn("capabilities", mcp_data["result"])
 
-    def test_artifact_import_tool(self):
-        from unittest.mock import patch, MagicMock
-        from src.server import artifact_import
-
-        with patch("src.server.artifacts.import_from_url") as mock_import:
-            from src.artifacts import ArtifactRecord
-            mock_rec = ArtifactRecord(
-                artifact_id="art-test-123",
-                project_id="test-proj",
-                filename="test.png",
-                media_type="image/png",
-                size_bytes=100,
-                sha256="abc123sha",
-                created_at="2026-09-11T00:00:00Z",
-            )
-            mock_import.return_value = mock_rec
-
-            res = artifact_import(
-                project_id="test-proj",
-                source_url="https://example.com/test.png",
-                filename="test.png",
-                expected_sha256="abc123sha",
-            )
-            self.assertIsNotNone(res)
-            self.assertEqual(len(res.content), 1)
-            import json
-            data = json.loads(res.content[0].text)
-            self.assertEqual(data["status"], "completed")
-            self.assertEqual(data["artifact"]["artifact_id"], "art-test-123")
-
     def test_api_upload_artifact(self):
         with TestClient(app) as client:
             upload_files = {"file": ("test.png", b"fake-png-content", "image/png")}
@@ -110,27 +80,29 @@ class TestServer(unittest.TestCase):
 
 
     def test_image_import_requires_project_write_and_registers_tools(self):
-        import base64, hashlib, io, json
+        import asyncio
         from unittest import mock
-        from PIL import Image
         from src import server
-        buffer = io.BytesIO()
-        Image.new("RGB", (8, 8)).save(buffer, format="PNG")
-        data = buffer.getvalue()
-        args = dict(project_id="import-test-project", filename="a.png",
-                    expected_sha256=hashlib.sha256(data).hexdigest(), content_base64=base64.b64encode(data).decode())
+        from src.providers.comfyui import new_uuid7
+        args = dict(project_id=new_uuid7(), artifact_id="vfa1_"+new_uuid7(), purpose="reference")
         with mock.patch.object(server, "authorize", side_effect=ValueError("project_access_denied")):
-            denied = server.image_import(**args)
-        self.assertTrue(denied.is_error)
-        self.assertEqual(json.loads(denied.content[0].text)["error"]["code"], "PERMISSION_DENIED")
-        with mock.patch.object(server, "authorize", return_value={}):
-            ok = json.loads(server.image_import(**args).content[0].text)
-        self.assertEqual(ok["artifact"]["sha256"], hashlib.sha256(data).hexdigest())
-        names = {tool["name"] for tool in server.IMAGE_TOOLS_SCHEMA}
-        self.assertTrue({"image.import", "image.import_prepare", "image.import_chunk",
-                         "image.import_status", "image.import_commit"} <= names)
-        caps = json.loads(server.image_capabilities().content[0].text)
-        self.assertEqual(caps["import"]["max_image_bytes"], 20 * 1024 * 1024)
+            self.assertTrue(server.image_import(**args).is_error)
+        closed = {"artifact.import", "image.import_prepare", "image.import_chunk", "image.import_status",
+                  "image.import_commit", "image.import_delete"}
+        for tools in (server.IMAGE_TOOLS_SCHEMA, [dict(name=t.name, inputSchema=t.input_schema)
+                                                for t in asyncio.run(server.mcp.list_tools())]):
+            schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
+            self.assertFalse(closed.intersection(schemas))
+            self.assertEqual(set(schemas["image.import"]["properties"]), set(args))
+        with mock.patch.object(server.imports, "bind_station") as bind:
+            for name in closed:
+                self.assertTrue(asyncio.run(server.mcp.call_tool(name, args)).is_error)
+            for key, value in [("source_url", "https://example.test"), ("content_base64", "eA=="),
+                               ("source_content_ref", {}), ("purpose", {"url": "file:/x"})]:
+                reply = asyncio.run(server.mcp.call_tool("image.import", {**args, key: value}))
+                self.assertTrue(reply.is_error)
+            bind.assert_not_called()
+        self.assertEqual(server.IMPORT_LIMITS["source"], "station_artifact_id")
 
     def test_image_status_recovers_submission_unknown_on_demand(self):
         import json

@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from src.style_library import StyleError, StyleLibrary
 
 USER = {"organization_id": "org", "user_id": "alice"}
-REF = {"source_project_id": "demo", "artifact_id": "art-1234567890abcdef"}
+REF = {"source_project_id": "demo", "artifact_id": "vfa1_019ac000-1111-7000-8000-000000000005"}
 PROFILE = dict(name="春日", code="729ga9i", kind="profile", tags=["Green", "green"])
 
 

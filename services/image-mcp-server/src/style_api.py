@@ -1,5 +1,7 @@
 """Shared service boundary for the internal web proxy and MCP tools."""
 import asyncio
+import httpx
+from .media_input import TOOLS, bind_inputs, public_schema, public_result
 from mcp.server.mcpserver import MCPServer
 import json
 import os
@@ -46,11 +48,15 @@ class StyleAPI:
             if not projects[project]:
                 return False
             try:
-                record = self.artifacts.get(artifact, project)
-                return (record.project_id == project and record.artifact_id == artifact
-                        and record.media_type.startswith("image/")
-                        and self.artifacts.content_path(record).is_file())
-            except (ArtifactError, ArtifactNotFound, ValueError, OSError):
+                from .imports import ImportStore
+
+                def recheck():
+                    if authorize(self.client, project, caller, require_write=False) != caller:
+                        raise ValueError("project_access_denied")
+
+                ImportStore(self.artifacts).bind_station(self.client, caller, recheck, project, None, None, artifact)
+                return True
+            except (ArtifactError, ArtifactNotFound, ValueError, OSError, httpx.HTTPError):
                 return False
 
         activity = None
@@ -112,11 +118,35 @@ class ImageServer(MCPServer):
         self.style_tools = {}
 
     async def list_tools(self):
-        return [*await super().list_tools(), *self.style_tools.values()]
+        tools = await super().list_tools()
+        return [*(t.model_copy(update={"input_schema": public_schema(t.name, t.input_schema)}) for t in tools),
+                *self.style_tools.values()]
 
     async def call_tool(self, name, arguments, context=None):
+        if name in TOOLS:
+            try:
+                schema = next(t.input_schema for t in await self.list_tools() if t.name == name)
+                if not isinstance(arguments, dict) or arguments.keys() - schema["properties"].keys():
+                    raise ValueError("invalid_arguments")
+                arguments = await asyncio.to_thread(bind_inputs, arguments, self.resolve_inputs)
+            except (ValueError, ArtifactError, ArtifactNotFound, OSError, httpx.HTTPError):
+                data = {"error": {"code": "invalid_or_unavailable_media", "retryable": False}}
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                            structured_content=data, is_error=True)
+        if name == "artifact.import" or name.startswith("image.import_") or (
+                name == "image.import" and (not isinstance(arguments, dict)
+                or set(arguments) != {"project_id", "artifact_id", "purpose"}
+                or not all(isinstance(value, str) for value in arguments.values()))):
+            data = {"error": {"code": "fixed_artifact_id_required", "retryable": False}}
+            return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                        structured_content=data, is_error=True)
         if name not in self.style_tools:
-            return await super().call_tool(name, arguments, context)
+            reply = await super().call_tool(name, arguments, context)
+            if name in {"image.capabilities", "image.import", "image.archive_for_video"}:
+                return reply
+            data = public_result(reply.structured_content or {})
+            return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                        structured_content=data, is_error=reply.is_error)
         try:
             data = await asyncio.to_thread(self.styles.execute, name.removeprefix("image.style_"), arguments)
             error = False

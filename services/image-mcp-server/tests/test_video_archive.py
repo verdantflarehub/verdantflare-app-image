@@ -101,13 +101,26 @@ class ArchiveTest(unittest.TestCase):
     def archive(self, **change):
         return server.image_archive_for_video(**{**self.args, **change}).structured_content
 
+    def test_mcp_binding_and_native_reference_rejection(self):
+        import asyncio
+        fixed = self.archive()["artifact_id"]
+        with patch.object(server, "imports", ImportStore(self.assets)):
+            args = dict(project_id=PROJECT, artifact_id=fixed, purpose="reference")
+            reply = asyncio.run(server.mcp.call_tool("image.import", args))
+            self.assertEqual(reply.structured_content, dict(status="completed", artifact_id=fixed, purpose="reference"))
+            self.assertEqual(json.loads(reply.content[0].text), reply.structured_content)
+            args["artifact_id"] = self.img.artifact_id
+            denied = asyncio.run(server.mcp.call_tool("image.import", args))
+            self.assertTrue(denied.is_error)
+            self.assertEqual(sum(r.method == "GET" for r in self.requests), 1)
+
     def test_missing_and_corrupt_binding_recovers_by_fixed_id(self):
         fixed = self.archive()["artifact_id"]
         imports = ImportStore(self.assets)
         with patch.object(server, "imports", imports):
             for damage in ("missing", "corrupt", None):
-                result = server.image_import(project_id=PROJECT, expected_sha256=self.img.sha256,
-                                             artifact_id=fixed, filename="copy.png").structured_content
+                result = imports.bind_station(self.client, ACTOR, lambda: None, PROJECT, "copy.png",
+                                              self.img.sha256, fixed)
                 asset = self.assets.get(result["artifact"]["artifact_id"], PROJECT)
                 path = self.assets.content_path(asset)
                 self.assertEqual(path.read_bytes(), self.stored)
@@ -125,18 +138,17 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(self.archive(), result)
         self.assertEqual([r.url.path for r in self.requests[writes:]], ["/v2/artifacts/media/resolve"])
         writes = len(self.requests)
-        args = dict(project_id=PROJECT, expected_sha256=self.img.sha256, artifact_id=result["artifact_id"])
+        args = dict(project_id=PROJECT, artifact_id=result["artifact_id"], purpose="source")
         with patch.object(server, "imports", ImportStore(self.assets)):
-            first = server.image_import(**args, filename="input.png").structured_content
-            second = server.image_import(**args, filename="renamed.png").structured_content
-            self.assertEqual(first["artifact"]["artifact_id"], second["artifact"]["artifact_id"])
-            self.assertEqual(second["artifact_id"], result["artifact_id"])
+            first = server.image_import(**args).structured_content
+            second = server.image_import(**dict(args, purpose="mask")).structured_content
+            self.assertEqual(first, dict(status="completed", artifact_id=result["artifact_id"], purpose="source"))
+            self.assertEqual(second, dict(first, purpose="mask"))
             self.assertEqual([r.method for r in self.requests[writes:]], ["POST", "GET", "POST"])
-            self.assertIn("error", server.image_import(**args, filename="input.png", content_base64="eA==").structured_content)
             self.version["source"]["project_id"] = "other"
-            self.assertIn("error", server.image_import(**args, filename="input.png").structured_content)
+            self.assertIn("error", server.image_import(**args).structured_content)
             self.deny = True
-            self.assertIn("error", server.image_import(**args, filename="input.png").structured_content)
+            self.assertIn("error", server.image_import(**args).structured_content)
             self.assertEqual(sum(r.method == "GET" for r in self.requests), 1)
 
     def test_saved_receipt_survives_cache_loss_and_rechecks_station(self):
@@ -214,7 +226,7 @@ class ArchiveTest(unittest.TestCase):
         self.lose_response = False
         with patch.object(server, "tasks", TaskStore(self.tasks.db_path)):
             receipt = self.archive()
-        self.assertEqual(receipt["source_content_ref"], REF)
+        self.assertEqual(set(receipt), {"status", "artifact_id", "sha256", "size", "media_type"})
         self.assertEqual(receipt["sha256"], self.img.sha256)
         self.assertEqual(self.version["source"], dict(project_id=PROJECT, service_id="image",
                                                      run_id=self.args["task_id"], kind="task_output"))
@@ -232,13 +244,13 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(len(self.prepares), 1)
 
     def test_durable_ref_cannot_change_on_retry(self):
-        self.assertEqual(self.archive()["source_content_ref"], REF)
+        self.assertEqual(self.archive()["artifact_id"], "vfa1_" + REF["version_id"])
         with self.tasks._get_conn() as db:
             row = db.execute("SELECT * FROM moss_video_archives").fetchone()
         self.assertEqual(json.loads(row["content_ref"]), REF)
         with self.assertRaisesRegex(ValueError, "image_archive_mismatch"):
             self.tasks.commit_moss_archive(row["write_id"], dict(REF, version_id=REF["store_id"]))
-        self.assertEqual(self.archive()["source_content_ref"], REF)
+        self.assertEqual(self.archive()["artifact_id"], "vfa1_" + REF["version_id"])
 
     def test_revocation_before_commit_keeps_image(self):
         previous = self.station
@@ -253,4 +265,4 @@ class ArchiveTest(unittest.TestCase):
         self.assertFalse(self.committed)
         self.assertTrue(self.assets.content_path(self.img).exists())
         self.deny = False
-        self.assertEqual(self.archive()["source_content_ref"], REF)
+        self.assertEqual(self.archive()["artifact_id"], "vfa1_" + REF["version_id"])

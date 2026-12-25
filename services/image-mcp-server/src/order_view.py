@@ -90,6 +90,8 @@ def summarize(records, artifacts, tasks, ratings):
                              can_recover=failed and not expired and not item))
             if item:
                 rows[-1].update(details(tasks, task, item))
+                if item.get("station_receipt"):
+                    rows[-1]["station_receipt"] = item["station_receipt"]
     if group:
         present = {entry["turn"] for entry in rows}
         for turn in range(1, group["total"] + 1):

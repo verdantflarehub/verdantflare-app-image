@@ -64,7 +64,8 @@ from .sr_dashboard import (
     sr_static_asset,
 )
 from .faceswap import handle_faceswap, recover_face_request
-from .imports import LIMITS as IMPORT_LIMITS, ImportStore
+from .media_input import public_schema
+from .imports import LIMITS as IMPORT_LIMITS, ImportStore, UUID7
 from .outputs import (
     OutputResolutionError,
     build_task_outputs,
@@ -349,7 +350,7 @@ IMAGE_TOOLS_SCHEMA = [
     },
     {
         "name": "image.archive_for_video",
-        "description": "Archive one selected MOSS result for same-project video.import_prepare. Requires write access.",
+        "description": "Archive one selected MOSS result for same-project video use. Requires write access.",
         "inputSchema": {
             "type": "object", "additionalProperties": False,
             "properties": {"project_id": {"type": "string"}, "task_id": {"type": "string"},
@@ -471,36 +472,14 @@ IMAGE_TOOLS_SCHEMA.append({
         "limit": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0},
     }},
 })
-_IMPORT_TOOLS = [
-    ("image.import", "Bind a Station artifact_id or import inline PNG/JPEG/WebP up to 3 MiB. No caller URLs.",
-     {"project_id": {"type": "string"}, "filename": {"type": "string"},
-      "expected_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
-      "artifact_id": {"type": "string"}, "content_base64": {"type": "string", "maxLength": 4194304}},
-     ["project_id", "filename", "expected_sha256"]),
-    ("image.import_prepare", "Prepare a resumable image import of up to 20 MiB. A claimed ContentRef is provenance only and grants no central read permission.",
-     {"project_id": {"type": "string"}, "idempotency_key": {"type": "string"}, "filename": {"type": "string"},
-      "size": {"type": "integer"}, "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
-      "purpose": {"type": "string"},
-      "source_content_ref": {"anyOf": [{"type": "object", "additionalProperties": {"type": "string"}}, {"type": "null"}]}},
-     ["project_id", "idempotency_key", "filename", "size", "sha256", "purpose"]),
-    ("image.import_chunk", "Append up to 512 KiB at the confirmed offset; identical repeated bytes are safe.",
-     {"project_id": {"type": "string"}, "import_id": {"type": "string"}, "offset": {"type": "integer"},
-      "content_base64": {"type": "string"}, "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}},
-     ["project_id", "import_id", "offset", "content_base64", "sha256"]),
-    ("image.import_status", "Read the durable offset and final immutable identity after an interrupted image import.",
-     {"project_id": {"type": "string"}, "import_id": {"type": "string"}}, ["project_id", "import_id"]),
-    ("image.import_commit", "Verify all bytes and fully decode the image before publishing a native project image artifact.",
-     {"project_id": {"type": "string"}, "import_id": {"type": "string"}}, ["project_id", "import_id"]),
-    ("image.import_delete", "Delete a resumable import's native bytes and previews; retain its key so it cannot be revived.",
-     {"project_id": {"type": "string"}, "import_id": {"type": "string"}}, ["project_id", "import_id"]),
-]
-for _name, _description, _properties, _required in _IMPORT_TOOLS:
-    IMAGE_TOOLS_SCHEMA.append({"name": _name, "description": _description,
-                               "inputSchema": {"type": "object", "properties": _properties, "required": _required}})
-
-    if _name == "image.import":
-        IMAGE_TOOLS_SCHEMA[-1]["inputSchema"]["oneOf"] = [
-            {"required": ["artifact_id"]}, {"required": ["content_base64"]}]
+IMAGE_TOOLS_SCHEMA.append({
+    "name": "image.import", "description": "Bind an authorized Station image by fixed ID.",
+    "inputSchema": {"type": "object", "additionalProperties": False,
+                    "properties": {"project_id": {"type": "string"},
+                                   "artifact_id": {"type": "string", "pattern": "^vfa1_" + UUID7.pattern + "$"},
+                                   "purpose": {"type": "string", "enum": ["reference", "source", "mask", "style"]}},
+                    "required": ["project_id", "artifact_id", "purpose"]},
+})
 
 _SERVICE_SEMVER_RE = re.compile(
     r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
@@ -540,6 +519,8 @@ def resolve_service_version(
 SERVICE_VERSION = resolve_service_version()
 style_api = StyleAPI(tasks, artifacts, authority_client)
 style_api.register(mcp, IMAGE_TOOLS_SCHEMA)
+for tool in IMAGE_TOOLS_SCHEMA:
+    tool["inputSchema"] = public_schema(tool["name"], tool["inputSchema"])
 registry = EtcdRegistry(domain="image", tools=IMAGE_TOOLS_SCHEMA, version=SERVICE_VERSION)
 
 
@@ -765,26 +746,6 @@ def _track_batch(tool):
     return call
 
 
-@mcp.tool(name="artifact.import")
-def artifact_import(
-    project_id: str, source_url: str, filename: str, expected_sha256: str
-) -> types.CallToolResult:
-    record = artifacts.import_from_url(
-        project_id=project_id,
-        source_url=source_url,
-        filename=filename,
-        expected_sha256=expected_sha256,
-    )
-    return _result(
-        {
-            "status": "completed",
-            "project_id": project_id,
-            "artifact": record.to_dict(),
-            "download_path": artifacts.download_path(record.artifact_id),
-        }
-    )
-
-
 @mcp.tool(name="image.capabilities")
 def image_capabilities() -> types.CallToolResult:
     caps = queue_manager.capabilities(allow_stale=True)
@@ -792,6 +753,24 @@ def image_capabilities() -> types.CallToolResult:
 
 
 imports = ImportStore(artifacts)
+
+
+def _resolve_inputs(project, ids):
+    actor = authorize(authority_client, project)
+
+    def recheck():
+        if authorize(authority_client, project) != actor:
+            raise ValueError("project_access_denied")
+
+    bindings = {}
+    for fixed in ids:
+        bound = imports.bind_station(authority_client, actor, recheck, project, None, None, fixed)
+        bindings[fixed] = bound["artifact"]["artifact_id"]
+    return bindings
+
+
+
+mcp.resolve_inputs = _resolve_inputs
 # Stable error codes only; validator text never carries storage paths.
 _IMPORT_ERRORS = {
     "project_access_denied": ("PERMISSION_DENIED", False),
@@ -816,12 +795,11 @@ def _import_call(project_id: str, operation) -> types.CallToolResult:
 
 
 @mcp.tool(name="image.import")
-def image_import(project_id: str, filename: str, expected_sha256: str, content_base64: str | None = None,
-                 artifact_id: str | None = None) -> types.CallToolResult:
-    """Bind a Station artifact_id or import inline PNG/JPEG/WebP up to 3 MiB. No caller URLs."""
+def image_import(project_id: str, artifact_id: str, purpose: str) -> types.CallToolResult:
+    """Bind an authorized Station image by fixed ID for reference, source, mask or style."""
     def bind():
-        if content_base64 is not None:
-            raise ValueError("ambiguous_import_source")
+        if purpose not in ("reference", "source", "mask", "style"):
+            raise ValueError("invalid_import_purpose")
         actor = authorize(authority_client, project_id)
 
         def recheck():
@@ -829,48 +807,12 @@ def image_import(project_id: str, filename: str, expected_sha256: str, content_b
                 raise ValueError("project_access_denied")
 
         try:
-            return imports.bind_station(authority_client, actor, recheck, project_id, filename, expected_sha256, artifact_id)
+            imports.bind_station(authority_client, actor, recheck, project_id, None, None, artifact_id)
         except (httpx.HTTPError, OSError) as exc:
             raise ValueError("station_reference_unavailable") from exc
+        return dict(status="completed", artifact_id=artifact_id, purpose=purpose)
 
-    if artifact_id is not None:
-        return _import_call(project_id, bind)
-    return _import_call(project_id, lambda: imports.import_single(
-        project_id=project_id, filename=filename, expected_sha256=expected_sha256, content_base64=content_base64))
-
-
-@mcp.tool(name="image.import_prepare")
-def image_import_prepare(project_id: str, idempotency_key: str, filename: str, size: int, sha256: str,
-                         purpose: str, source_content_ref: dict[str, str] | None = None) -> types.CallToolResult:
-    """Prepare a resumable image import of up to 20 MiB. A claimed ContentRef grants no central read permission."""
-    return _import_call(project_id, lambda: imports.prepare(
-        project_id=project_id, idempotency_key=idempotency_key, filename=filename, size=size, sha256=sha256,
-        purpose=purpose, source_content_ref=source_content_ref))
-
-
-@mcp.tool(name="image.import_chunk")
-def image_import_chunk(project_id: str, import_id: str, offset: int, content_base64: str, sha256: str) -> types.CallToolResult:
-    """Append up to 512 KiB at the confirmed offset; identical repeated bytes are safe."""
-    return _import_call(project_id, lambda: imports.chunk(
-        project_id=project_id, import_id=import_id, offset=offset, content_base64=content_base64, sha256=sha256))
-
-
-@mcp.tool(name="image.import_status")
-def image_import_status(project_id: str, import_id: str) -> types.CallToolResult:
-    """Read the durable offset and final immutable identity after an interrupted image import."""
-    return _import_call(project_id, lambda: imports.status(project_id=project_id, import_id=import_id))
-
-
-@mcp.tool(name="image.import_commit")
-def image_import_commit(project_id: str, import_id: str) -> types.CallToolResult:
-    """Verify all bytes and fully decode the image before publishing a native project image artifact."""
-    return _import_call(project_id, lambda: imports.commit(project_id=project_id, import_id=import_id))
-
-
-@mcp.tool(name="image.import_delete")
-def image_import_delete(project_id: str, import_id: str) -> types.CallToolResult:
-    """Delete only this project's resumable import; repeat to resume interrupted cleanup."""
-    return _import_call(project_id, lambda: imports.delete(project_id=project_id, import_id=import_id))
+    return _import_call(project_id, bind)
 
 
 async def api_capabilities(request: Request) -> JSONResponse:
@@ -1586,7 +1528,7 @@ async def image_faceswap(
 
     将源身份应用到目标图片的指定人脸，保留实际处理参数与模型信息。
     - target_artifact_id: 阶段一原始大片 Artifact ID
-    - source_identity_artifact_id: 源身份图片 Artifact ID 或资产路径
+    - source_identity_artifact_id: 源身份图片固定 Artifact ID
     - identity_strength: 身份强度 [0.5,1]，默认 0.95
     - restore_face: 是否开启面部超分修复，默认 True
     - restoration_fidelity: 超分修复保真度权重，默认 0.85
@@ -2280,7 +2222,8 @@ def image_archive_for_video(project_id: str, task_id: str, expected_sha256: str)
         # Short synchronous writes use the batch guard. Worker entries require
         # a queued task owner and would survive an interrupted archive.
         activity = tasks.begin_activity("batch")
-        return _result(publish(authority_client, tasks, artifacts, task, expected_sha256, actor, recheck))
+        receipt = publish(authority_client, tasks, artifacts, task, expected_sha256, actor, recheck)
+        return _result({key: receipt[key] for key in ("status", "artifact_id", "sha256", "size", "media_type")})
     except (TaskNotFound, ArtifactNotFound):
         code = "image_archive_not_available"
     except (httpx.HTTPError, OSError, sqlite3.Error, ArtifactError):

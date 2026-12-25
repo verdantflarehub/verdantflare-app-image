@@ -40,12 +40,8 @@ PIL_FORMATS = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
 LIMITS = {
     "formats": sorted(set(FORMATS.values())),
     "max_image_bytes": MAX_IMAGE_BYTES,
-    "max_single_call_bytes": MAX_SINGLE_BYTES,
-    "max_chunk_bytes": MAX_CHUNK_BYTES,
     "max_pixels": MAX_PIXELS,
-    "stale_import_seconds": STALE_SECONDS,
-    "source_url": False,
-    "delete_tool": "image.import_delete",
+    "source": "station_artifact_id",
 }
 
 
@@ -170,9 +166,7 @@ class ImportStore:
     def bind_station(self, client, actor, recheck, project_id, filename, expected_sha256, artifact_id):
         from .providers.comfyui import new_uuid7
         project = require_project(project_id)
-        mime = FORMATS[Path(require_filename(filename)).suffix.lower()]
-        digest = _require_sha(expected_sha256, "invalid_import_sha256")
-        if not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:]):
+        if not isinstance(artifact_id, str) or not artifact_id.startswith("vfa1_") or not UUID7.fullmatch(artifact_id[5:]):
             raise ValueError("invalid_station_reference")
         base = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
         token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN")
@@ -185,7 +179,17 @@ class ImportStore:
                                follow_redirects=False, json={"project_id": project, "artifact_id": artifact_id})
         response.raise_for_status()
         version = response.json()
-        if (not isinstance(version, dict) or version.get("version_id") != artifact_id[5:]
+        if not isinstance(version, dict):
+            raise ValueError("station_reference_mismatch")
+        if filename is None:
+            ext = next((ext for ext, mime in FORMATS.items() if version.get("mime") == mime), None)
+            if not ext:
+                raise ValueError("station_reference_mismatch")
+            filename = "station" + ext
+        mime = FORMATS[Path(require_filename(filename)).suffix.lower()]
+        digest = _require_sha(version.get("sha256") if expected_sha256 is None else expected_sha256,
+                              "invalid_import_sha256")
+        if (version.get("version_id") != artifact_id[5:]
                 or not isinstance(version.get("source"), dict) or version["source"].get("project_id") != project
                 or version.get("organization_id") != actor["organization_id"]
                 or version.get("sha256") != digest or version.get("mime") != mime
@@ -236,7 +240,8 @@ class ImportStore:
                 except ArtifactNotFound:
                     asset = self.artifacts.create_from_bytes(
                         project_id=project, filename=filename, data=bytes(data), media_type=mime, artifact_id=native,
-                        metadata={"origin": "station", "station_id": artifact_id, "operation": "image.import", **media})
+                        metadata={"origin": "station", "station_id": artifact_id, "operation": "image.import",
+                                  "content_ref": {k: version[k] for k in ("store_id", "artifact_id", "version_id")}, **media})
                 else:
                     path = cached_path(asset)
                     stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)

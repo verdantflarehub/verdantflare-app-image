@@ -12,6 +12,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Literal
 
+from .media_input import FIXED
+
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
 
@@ -28,7 +30,7 @@ class Strict(BaseModel):
 
 Name = Annotated[str, Field(min_length=1, max_length=80)]
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
-Artifact = Annotated[str, Field(pattern=r"^art-[0-9a-f]{16}$")]
+Artifact = Annotated[str, Field(pattern=FIXED)]
 ProfileCode = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$")]
 SrefCode = Annotated[str, Field(pattern=r"^[0-9]{1,32}$")]
 Tag = Annotated[str, Field(min_length=1, max_length=32)]
