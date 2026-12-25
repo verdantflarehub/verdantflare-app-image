@@ -2268,6 +2268,18 @@ def image_result(task_id: str, execution_proof_only: bool = False, original: boo
             return _result({"execution_proof": dict(order_id=task.order_id, task_id=task.task_id,
                                                      status=task.status, phase=task.phase)})
         return _result({'execution_proof': proof(task, artifacts, tasks_store=tasks)})
+    if (task.status == "completed" and getattr(task, "order_id", None)
+            and task.engine not in {"google-flow", "midjourney"}):
+        from .order_view import registered_result
+        actor = authorize(authority_client, task.project_id, require_write=False)
+        try:
+            result = registered_result(task, tasks, _active_ratings(), actor, original=original, index=output_index)
+        except (ValueError, httpx.HTTPError, OSError):
+            return _result(dict(task_id=task.task_id, order_id=task.order_id, status="collection_failed",
+                                error="original_receipt_unavailable", can_recover=True), is_error=True)
+        if authorize(authority_client, task.project_id, require_write=False) != actor:
+            raise ValueError("project_access_denied")
+        return _result(result)
     if original or output_index is not None:
         if not getattr(task, "order_id", None):
             raise ValueError("original_not_available")

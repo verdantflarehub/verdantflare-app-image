@@ -108,6 +108,55 @@ def summarize(records, artifacts, tasks, ratings):
                 cancellation_requested=canceled)
 
 
+def registered_result(task, tasks, ratings, actor, *, original, index):
+    """Return only verified slots. Reading the order must never trigger a new submission."""
+    from .order_media import verify_original
+
+    rows = tasks.list_task_outputs(task.task_id)
+    expected = (task.request_params.get("channel_result_meta") or {}).get("expected_output_count") or 1
+    owner = task.request_params.get("channel_authority") or {}
+    if any(not actor.get(k) or actor[k] != owner.get(k) for k in ("organization_id", "user_id")):
+        raise TaskNotFound("output_not_found")
+    if not rows or len(rows) != expected or any(row["output_index"] != i for i, row in enumerate(rows)):
+        raise ValueError("original_receipt_required")
+    available = []
+    hidden = 0
+    for row in rows:
+        slot = row["output_index"]
+        if index is not None and index != slot:
+            continue
+        if row["project_id"] != task.project_id or row["state"] != "committed":
+            raise ValueError("original_receipt_required")
+        if ratings.is_nsfw(row["artifact_id"], allow_task_fallback=False):
+            continue
+        pinned = tasks.station_output(task, actor, slot)
+        if pinned is None:
+            pinned = dict(sha256=row["sha256"], size=row["size_bytes"], mime=row["media_type"])
+        if (row["sha256"], row["size_bytes"], row["media_type"]) != (
+                pinned["sha256"], pinned["size"], pinned["mime"]):
+            raise ValueError("original_receipt_required")
+        validation = classify(task, row)
+        if not original and validation != "passed":
+            hidden += 1
+            continue
+        ref = verify_original(tasks, task, actor, slot, pinned)
+        receipt = dict(artifact_id="vfa1_"+ref["version_id"], sha256=pinned["sha256"], size=pinned["size"])
+        available.append(dict(index=slot, station_receipt=receipt, artifact_id=receipt["artifact_id"],
+                              sha256=pinned["sha256"], size_bytes=pinned["size"], media_type=pinned["mime"],
+                              width=row["width"], height=row["height"], validation=validation,
+                              delivery="validated" if validation == "passed" else "original_only"))
+    if not available and not hidden:
+        raise TaskNotFound("output_not_found")
+    payload = dict(task_id=task.task_id, order_id=task.order_id, project_id=task.project_id,
+                   status=task.status, outputs=available, result_kind="original" if original else "validated",
+                   received_count=len(available), available_count=len(available))
+    if available:
+        payload.update(available[0])
+    else:
+        payload["error"] = "original_only"
+    return payload
+
+
 def result(task, artifacts, tasks, ratings, *, original, index):
     items = visible_outputs(task, artifacts, tasks, ratings, verify=True, selected=index)
     if index is not None and not items:

@@ -35,6 +35,8 @@ def test_fixed_references_preserve_roles_and_order():
     ("image.create", dict(prompt="--cref https://example.test")),
     ("image.create", dict(sref="https://example.test")),
     ("image.upscale", dict(content_base64="eA==")),
+    ("image.result", dict(content_base64="eA==")),
+    ("image.status", dict(preview={"url": "https://example.test"})),
     ("image.faceswap", dict(source_identity_artifact_id="file:///a.png")),
 ])
 def test_forbidden_arguments_never_resolve(name, extra):

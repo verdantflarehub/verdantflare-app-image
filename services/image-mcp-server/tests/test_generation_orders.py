@@ -32,8 +32,10 @@ class ImageOrderTest(unittest.TestCase):
         from src.providers.comfyui import new_uuid7
 
         versions = {}
+        self.enterContext(patch.object(server, "authorize", return_value=self.authorize.return_value))
         self.puts = []
         self.lose_put = False
+        self.committed = set()
         self.designations = []
 
         def station(request):
@@ -48,13 +50,19 @@ class ImageOrderTest(unittest.TestCase):
                 fixed = json.loads(request.content)["artifact_id"]
                 return httpx.Response(200, json=next(v for v in versions.values() if "vfa1_"+v["version_id"] == fixed))
             if request.method == "GET":
+                key = request.url.path.split("/")[-1]
+                if key in self.committed:
+                    return httpx.Response(200, json=dict(state="committed", upload_id=key,
+                        artifact_id=versions[key]["artifact_id"], version_id=versions[key]["version_id"]))
                 return httpx.Response(200, json=dict(state="prepared"))
             if request.method == "PUT":
                 self.puts.append(request.read())
                 if self.lose_put:
                     raise httpx.ReadError("lost response")
                 return httpx.Response(200)
-            return httpx.Response(200, json=versions[request.url.path.split("/")[-2]])
+            key = request.url.path.split("/")[-2]
+            self.committed.add(key)
+            return httpx.Response(200, json=versions[key])
 
         self.enterContext(patch.dict(os.environ, IMAGE_ARTIFACT_SERVICE_URL="https://artifact.test",
                                      IMAGE_ARTIFACT_SERVICE_TOKEN="t"*40))
@@ -173,7 +181,8 @@ class ImageOrderTest(unittest.TestCase):
                 self.assertEqual(asyncio.run(orders())["total"], 0)
             self.assertEqual(server.image_list(view="orders", limit=1, offset=1).structured_content["orders"], [])
             third = server.image_result(second, turn=3, output_index=0).structured_content
-            self.assertEqual(third["artifact_id"], first["items"][2]["artifact_id"])
+            self.assertTrue(third["artifact_id"].startswith("vfa1_"))
+            self.assertEqual(third["artifact_id"], third["outputs"][0]["station_receipt"]["artifact_id"])
             with patch.object(server, "_authorize_task_operation", side_effect=PermissionError):
                 self.assertEqual(server.image_list(view="orders").structured_content["total"], 0)
             again = asyncio.run(server.image_wait(second, 1)).structured_content
@@ -286,7 +295,7 @@ class ImageOrderTest(unittest.TestCase):
             self.assertNotIn("download_path", default)
             original = server.image_result(task.task_id, original=True, output_index=0).structured_content
             self.assertEqual(original["validation"], "mismatch")
-            asset = self.queue.artifacts.get(original["artifact_id"], task.project_id)
+            asset = self.queue.artifacts.get(self.store.get(task.task_id).artifact_id, task.project_id)
             self.assertEqual(self.queue.artifacts.content_path(asset).read_bytes(), raw)
             from src.order_delivery import deliver, details
             import base64
@@ -327,8 +336,19 @@ class ImageOrderTest(unittest.TestCase):
             self.queue.artifacts.content_path(asset).write_bytes(b"x"*len(raw))
             with self.assertRaises(ValueError):
                 run("read", version="original", index=0)
-            with self.assertRaisesRegex(ValueError, "output_integrity_failed"):
-                server.image_result(task.task_id, original=True)
+            self.queue.artifacts.remove_local(asset.artifact_id, task.project_id)
+            replay = asyncio.run(server.mcp.call_tool("image.result", dict(task_id=task.task_id, original=True)))
+            self.assertEqual(replay.structured_content["artifact_id"], original["artifact_id"])
+            self.assertEqual(len(self.puts), 2)
+            with patch.object(self.store, "station_output", return_value=None):
+                restored = server.image_result(task.task_id, original=True)
+                self.assertEqual(restored.structured_content, original)
+                self.committed.clear()
+                lost = server.image_result(task.task_id, original=True)
+                self.assertTrue(lost.is_error)
+                self.assertEqual(lost.structured_content["order_id"], task.order_id)
+                self.assertNotIn("artifact_id", lost.structured_content)
+            self.channel.submit.assert_called_once()
             self.channel.result.assert_called_once()
 
     def test_interrupted_central_handoff_uses_same_original_and_receipt(self):

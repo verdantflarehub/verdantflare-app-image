@@ -76,9 +76,54 @@ def prepare_original(task, index, body):
     return "/v2/artifacts/generation-originals", {"upload": body, "output_id": output_id}
 
 
+def verify_original(tasks, task, actor, index, pinned):
+    from .channel_authority import create_client
+    url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
+    token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
+    if not url or not token:
+        raise ValueError("artifact_service_unavailable")
+    digest, mime = pinned["sha256"], pinned["mime"]
+    with tasks._get_conn() as db:
+        row = db.execute("SELECT write_id, upload_id FROM image_originals WHERE task_id=? AND idx=? AND sha256=?",
+                         (task.task_id, index, digest)).fetchone()
+    if not row:
+        raise ValueError("original_receipt_required")
+    ref = pinned.get("content_ref")
+    headers = {"Authorization": "Bearer "+token, "X-Project-Id": task.project_id,
+               "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
+               "X-Request-Id": new_uuid7()}
+    with create_client(45) as client:
+        if not ref:
+            # A missing local receipt is recoverable only from this slot's committed upload.
+            if not is_uuid7(row["upload_id"]):
+                raise ValueError("original_receipt_required")
+            internal = {k: v for k, v in headers.items() if k != "X-Project-Id"}
+            upload = client.get(url+"/v2/artifacts/uploads/"+row["upload_id"], headers=internal,
+                                follow_redirects=False).raise_for_status().json()
+            if (not isinstance(upload, dict) or upload.get("state") != "committed"
+                    or upload.get("upload_id") != row["upload_id"]
+                    or not all(is_uuid7(upload.get(k)) for k in ("artifact_id", "version_id"))):
+                raise ValueError("original_receipt_required")
+            ref = {k: upload[k] for k in ("artifact_id", "version_id")}
+            headers["X-Request-Id"] = new_uuid7()
+        version = client.post(url+"/v2/artifacts/media/resolve", headers=headers, follow_redirects=False,
+                              json=dict(project_id=task.project_id, artifact_id="vfa1_"+ref["version_id"])
+                              ).raise_for_status().json()
+    expected = dict(**ref, sha256=digest, size=pinned["size"], mime=mime, created_by=actor["user_id"],
+                    organization_id=actor["organization_id"])
+    if (not isinstance(version, dict) or not isinstance(version.get("source"), dict)
+            or not all(is_uuid7(version.get(k)) for k in ("store_id", "artifact_id", "version_id"))):
+        raise ValueError("artifact_receipt_mismatch")
+    source = version["source"]
+    if (any(version.get(k) != v for k, v in expected.items()) or source.get("run_id") != task.order_id
+            or source.get("task_id") != row["write_id"] or source.get("kind") != "task_output"
+            or source.get("project_id") != task.project_id or source.get("service_id") != "image"):
+        raise ValueError("artifact_receipt_mismatch")
+    return {k: version[k] for k in ("store_id", "artifact_id", "version_id")}
+
+
 def publish_original(tasks, task, index, data, mime, digest):
     """Preserve the exact provider bytes under the order and output designation."""
-    from .channel_authority import create_client
     url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
     if not task.order_id:
@@ -92,21 +137,7 @@ def publish_original(tasks, task, index, data, mime, digest):
     if pinned:
         if (pinned["sha256"], pinned["size"], pinned["mime"]) != (digest, len(data), mime):
             raise ValueError("original_conflict")
-        ref = pinned["content_ref"]
-        headers = {"Authorization": "Bearer "+token, "X-Project-Id": task.project_id,
-                   "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
-                   "X-Request-Id": new_uuid7()}
-        with create_client(45) as client:
-            version = client.post(url+"/v2/artifacts/media/resolve", headers=headers, follow_redirects=False,
-                                  json=dict(project_id=task.project_id, artifact_id="vfa1_"+ref["version_id"])
-                                  ).raise_for_status().json()
-        expected = dict(**ref, sha256=digest, size=len(data), mime=mime, created_by=actor["user_id"],
-                        organization_id=actor["organization_id"])
-        source = version.get("source") or {}
-        if (any(version.get(k) != v for k, v in expected.items()) or source.get("run_id") != task.order_id
-                or source.get("project_id") != task.project_id or source.get("service_id") != "image"):
-            raise ValueError("artifact_receipt_mismatch")
-        return ref
+        return verify_original(tasks, task, actor, index, pinned)
     with tasks._get_conn() as db:
         db.execute("INSERT OR IGNORE INTO image_originals(task_id,idx,sha256,write_id) VALUES(?,?,?,?)",
                    (task.task_id, index, digest, new_uuid7()))

@@ -123,11 +123,14 @@ class ImageServer(MCPServer):
                 *self.style_tools.values()]
 
     async def call_tool(self, name, arguments, context=None):
+        if name.startswith("image.") and name not in self.style_tools:
+            schema = next((t.input_schema for t in await self.list_tools() if t.name == name), None)
+            if schema and (not isinstance(arguments, dict) or arguments.keys() - schema["properties"].keys()):
+                data = {"error": {"code": "invalid_arguments", "retryable": False}}
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                            structured_content=data, is_error=True)
         if name in TOOLS:
             try:
-                schema = next(t.input_schema for t in await self.list_tools() if t.name == name)
-                if not isinstance(arguments, dict) or arguments.keys() - schema["properties"].keys():
-                    raise ValueError("invalid_arguments")
                 arguments = await asyncio.to_thread(bind_inputs, arguments, self.resolve_inputs)
             except (ValueError, ArtifactError, ArtifactNotFound, OSError, httpx.HTTPError):
                 data = {"error": {"code": "invalid_or_unavailable_media", "retryable": False}}
