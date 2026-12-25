@@ -218,6 +218,7 @@ class TestMossProviderExecution(unittest.TestCase):
                 artifacts=artifacts,
                 codex_provider=MagicMock(),
                 gemini_provider=MagicMock(),
+                google_authorize=MagicMock(return_value={"organization_id": "org", "user_id": "user"}),
                 moss_provider=moss_provider,
                 moss_gpu=moss_gpu,
             )
@@ -301,6 +302,7 @@ class TestMossProviderExecution(unittest.TestCase):
                 artifacts=artifacts,
                 codex_provider=MagicMock(),
                 gemini_provider=MagicMock(),
+                google_authorize=MagicMock(return_value={"organization_id": "org", "user_id": "user"}),
                 moss_provider=moss_provider,
                 moss_gpu=moss_gpu,
             )

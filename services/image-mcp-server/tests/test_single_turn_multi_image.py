@@ -108,7 +108,10 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
             chatgpt_channel=self.channel,
         )
 
+        from tests.local_archive import install_station
+        install_station(self, self.authorize_mock.return_value)
         self._patches = [
+            patch.object(server_mod, "authorize", self.authorize_mock),
             patch.dict(os.environ, {"IMAGE_MCP_BEARER_TOKEN": "multi-secret-token"}, clear=False),
             patch.object(server_mod, "tasks", self.tasks),
             patch.object(server_mod, "artifacts", self.artifacts),
@@ -155,13 +158,14 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
         # 1. image.result returns unified ordered outputs + received_count + top-level primary compat
         res_data = json.loads(server_mod.image_result(task.task_id).content[0].text)
         self.assertEqual(res_data["received_count"], 3)
-        self.assertEqual(res_data["artifact_id"], task.artifact_id)
-        self.assertEqual(res_data["channel_call_id"], "call-multi-1")
-        self.assertEqual(res_data["upstream_request_count"], 1)
-        self.assertEqual(res_data["provider_response_id"], "resp-multi-001")
+        native = [row["artifact_id"] for row in self.tasks.list_task_outputs(task.task_id)]
+        fixed = ["vfa1_" + self.tasks.station_output(task, self.authorize_mock.return_value, idx)
+                 ["content_ref"]["version_id"] for idx in range(3)]
+        self.assertEqual(res_data["artifact_id"], fixed[0])
+        self.assertEqual(len(set(fixed)), 3)
         outputs = res_data["outputs"]
         self.assertEqual([o["index"] for o in outputs], [0, 1, 2])
-        self.assertEqual(outputs[0]["artifact_id"], task.artifact_id)
+        self.assertEqual([item["artifact_id"] for item in outputs], fixed)
         self.assertEqual(
             [(o["width"], o["height"], o["media_type"]) for o in outputs],
             [(64, 48, "image/png"), (80, 60, "image/png"), (96, 72, "image/png")],
@@ -191,7 +195,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
         self.assertEqual(detail_resp.status_code, 200)
         detail = detail_resp.json()
         self.assertEqual(detail["received_count"], 3)
-        self.assertEqual([o["artifact_id"] for o in detail["outputs"]], [o["artifact_id"] for o in outputs])
+        self.assertEqual([o["artifact_id"] for o in detail["outputs"]], native)
 
         list_resp = self.client.get("/api/tasks?project_id=proj-a", headers=self.auth_headers)
         self.assertEqual(list_resp.status_code, 200)
@@ -203,7 +207,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
         p = proof(task, self.artifacts, tasks_store=self.tasks)
         self.assertEqual(p["received_count"], 3)
         self.assertEqual([o["index"] for o in p["outputs"]], [0, 1, 2])
-        self.assertEqual([o["artifact_id"] for o in p["outputs"]], [o["artifact_id"] for o in outputs])
+        self.assertEqual([o["artifact_id"] for o in p["outputs"]], native)
         self.assertEqual(p["channel_call_id"], "call-multi-1")
         self.assertEqual(p["upstream_request_count"], 1)
 
@@ -414,7 +418,8 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
     def test_per_artifact_project_authorization_and_nsfw_bidirectional_isolation(self) -> None:
         task = self._run_multi_job(idem="idem-sec", project_id="proj-a")
         outputs = json.loads(server_mod.image_result(task.task_id).content[0].text)["outputs"]
-        a0, a1, a2 = [o["artifact_id"] for o in outputs]
+        fixed = [o["artifact_id"] for o in outputs]
+        a0, a1, a2 = [row["artifact_id"] for row in self.tasks.list_task_outputs(task.task_id)]
 
         # 1. Unauthenticated requests rejected with 401
         for path in (
@@ -481,7 +486,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
 
         res_mcp = json.loads(server_mod.image_result(task.task_id).content[0].text)
         self.assertEqual(res_mcp["received_count"], 2)
-        self.assertEqual([o["artifact_id"] for o in res_mcp["outputs"]], [a0, a2])
+        self.assertEqual([o["artifact_id"] for o in res_mcp["outputs"]], [fixed[0], fixed[2]])
 
         # With X-VF-Include-NSFW: 1, all 3 outputs visible
         inc_headers = {**self.auth_headers, "X-VF-Include-NSFW": "1"}

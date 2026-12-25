@@ -1874,7 +1874,27 @@ def _is_partial_persistence_task(task) -> bool:
     )
 
 
+def _has_registered_outputs(task):
+    return (task.status == "completed" and task.engine not in {"google-flow", "midjourney", "moss-image"}
+            and (getattr(task, "order_id", None) or task.request_params.get("channel_authority")))
+
+
+def _registered_result(task, original=False, index=None):
+    from .order_view import registered_result
+    actor = authorize(authority_client, task.project_id, require_write=False)
+    try:
+        result = registered_result(task, tasks, _active_ratings(), actor, original=original, index=index)
+    except (ValueError, httpx.HTTPError, OSError):
+        return dict(task_id=task.task_id, order_id=task.order_id, status="collection_failed",
+                    received_count=0, error="original_receipt_unavailable", can_recover=True)
+    if authorize(authority_client, task.project_id, require_write=False) != actor:
+        raise ValueError("project_access_denied")
+    return result
+
+
 def _build_result_payload(task, *, include_nsfw: bool = False) -> dict[str, Any]:
+    if _has_registered_outputs(task):
+        return _registered_result(task)
     if getattr(task, "order_id", None):
         from .order_view import result
         return result(task, artifacts, tasks, _active_ratings(), original=False, index=None)
@@ -2268,18 +2288,9 @@ def image_result(task_id: str, execution_proof_only: bool = False, original: boo
             return _result({"execution_proof": dict(order_id=task.order_id, task_id=task.task_id,
                                                      status=task.status, phase=task.phase)})
         return _result({'execution_proof': proof(task, artifacts, tasks_store=tasks)})
-    if (task.status == "completed" and getattr(task, "order_id", None)
-            and task.engine not in {"google-flow", "midjourney"}):
-        from .order_view import registered_result
-        actor = authorize(authority_client, task.project_id, require_write=False)
-        try:
-            result = registered_result(task, tasks, _active_ratings(), actor, original=original, index=output_index)
-        except (ValueError, httpx.HTTPError, OSError):
-            return _result(dict(task_id=task.task_id, order_id=task.order_id, status="collection_failed",
-                                error="original_receipt_unavailable", can_recover=True), is_error=True)
-        if authorize(authority_client, task.project_id, require_write=False) != actor:
-            raise ValueError("project_access_denied")
-        return _result(result)
+    if _has_registered_outputs(task):
+        result = _registered_result(task, original, output_index)
+        return _result(result, is_error=result.get("status") == "collection_failed")
     if original or output_index is not None:
         if not getattr(task, "order_id", None):
             raise ValueError("original_not_available")

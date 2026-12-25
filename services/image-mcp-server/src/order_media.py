@@ -115,19 +115,19 @@ def verify_original(tasks, task, actor, index, pinned):
             or not all(is_uuid7(version.get(k)) for k in ("store_id", "artifact_id", "version_id"))):
         raise ValueError("artifact_receipt_mismatch")
     source = version["source"]
-    if (any(version.get(k) != v for k, v in expected.items()) or source.get("run_id") != task.order_id
+    if (any(version.get(k) != v for k, v in expected.items()) or source.get("run_id") != (task.order_id or task.task_id)
             or source.get("task_id") != row["write_id"] or source.get("kind") != "task_output"
             or source.get("project_id") != task.project_id or source.get("service_id") != "image"):
         raise ValueError("artifact_receipt_mismatch")
     return {k: version[k] for k in ("store_id", "artifact_id", "version_id")}
 
 
-def publish_original(tasks, task, index, data, mime, digest):
+def publish_original(tasks, task, index, data, mime, digest, *, recheck=None):
     """Preserve the exact provider bytes under the order and output designation."""
     url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
-    if not task.order_id:
-        return None
+    if not task.order_id and not recheck:
+        raise ValueError("archive_authorization_required")
     if not url or not token:
         raise ValueError("artifact_service_unavailable")
     actor = task.request_params["channel_authority"]
@@ -144,7 +144,9 @@ def publish_original(tasks, task, index, data, mime, digest):
         row = db.execute("SELECT * FROM image_originals WHERE task_id=? AND idx=?", (task.task_id, index)).fetchone()
     if row["sha256"] != digest:
         raise ValueError("original_conflict")
-    ref = _upload_output(tasks, task, actor, index, data, mime, row, url, token)
+    ref = _upload_output(tasks, task, actor, index, data, mime, row, url, token, recheck)
+    if recheck:
+        recheck()
     tasks.pin_station_output(task, actor, index, digest, len(data), mime, ref)
     return ref
 
@@ -202,20 +204,20 @@ def _publish_correction(tasks, task, actor, index, op, method, original, data, r
         row = db.execute("SELECT * FROM image_corrections WHERE task_id=? AND idx=?", identity[:2]).fetchone()
         if row is None or tuple(row)[:len(identity)] != identity:
             raise TaskConflict("operation_conflict")
-    ref = _upload_output(tasks, task, actor, index, data, "image/png", row, url, token, recheck)
+    ref = _upload_output(tasks, task, actor, index, data, "image/png", row, url, token, recheck, correction=True)
     fixed = "vfa1_" + ref["version_id"]
     if fixed == source_id:
         raise ValueError("artifact_receipt_mismatch")
     return dict(artifact_id=fixed, sha256=row["sha256"], size=len(data))
 
 
-def _upload_output(tasks, task, actor, index, data, mime, row, url, token, recheck=None):
+def _upload_output(tasks, task, actor, index, data, mime, row, url, token, recheck=None, *, correction=False):
     from .channel_authority import create_client
 
-    table = "image_corrections" if recheck else "image_originals"
+    table = "image_corrections" if correction else "image_originals"
     digest = row["sha256"]
     source = dict(kind="task_output", service_id="image", project_id=task.project_id,
-                  run_id=task.order_id, task_id=row["write_id"])
+                  run_id=task.order_id or task.task_id, task_id=row["write_id"])
     headers = {"Authorization": "Bearer "+token, "X-User-Id": actor["user_id"],
                "X-Organization-Id": actor["organization_id"]}
     with create_client(120) as client:
@@ -228,7 +230,7 @@ def _upload_output(tasks, task, actor, index, data, mime, row, url, token, reche
         if not upload_id:
             path, body = prepare_original(task, index, dict(write_id=row["write_id"], source=source,
                                                          sha256=digest, size=len(data), mime=mime))
-            if recheck:
+            if correction:
                 body["output_id"] += ":corrected"
             upload_id = str(uuid.UUID(request("POST", path, json=body).raise_for_status().json()["upload_id"]))
             with tasks._get_conn() as db:

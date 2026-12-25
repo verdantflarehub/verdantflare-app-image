@@ -81,7 +81,8 @@ def sr_client(tmp_path, monkeypatch):
     ratings.ensure_ready()
     sr_provider = ImageSRProvider(base_url="http://image-sr.invalid:8080")
     enqueue_mock = AsyncMock()
-    queue_mgr = SimpleNamespace(sr_provider=sr_provider, enqueue=enqueue_mock)
+    queue_mgr = SimpleNamespace(sr_provider=sr_provider, enqueue=enqueue_mock,
+                                prepare=lambda engine, project, params: sr_provider.normalize(params))
 
     test_app = Starlette(
         routes=[

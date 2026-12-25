@@ -135,7 +135,7 @@ def registered_result(task, tasks, ratings, actor, *, original, index):
         if (row["sha256"], row["size_bytes"], row["media_type"]) != (
                 pinned["sha256"], pinned["size"], pinned["mime"]):
             raise ValueError("original_receipt_required")
-        validation = classify(task, row)
+        validation = classify(task, row) if task.order_id else "passed"
         if not original and validation != "passed":
             hidden += 1
             continue

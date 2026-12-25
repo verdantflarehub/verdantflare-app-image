@@ -16,8 +16,23 @@ except ImportError:
 @unittest.skipUnless(HAS_STARLETTE, "需要安装 starlette 与 mcp 库才能运行集成测试")
 class TestServer(unittest.TestCase):
     def setUp(self):
-        os.environ["IMAGE_ARTIFACT_ROOT"] = "/tmp/image-test-artifacts"
-        os.environ["IMAGE_MCP_BEARER_TOKEN"] = "test-secret-token"
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch, AsyncMock
+        from src import server
+        from src.artifacts import ArtifactStore
+        from src.tasks import TaskStore
+        from src.content_rating import ContentRatingStore
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, IMAGE_ARTIFACT_ROOT=str(root),
+                                     IMAGE_MCP_BEARER_TOKEN="test-secret-token", FACEFUSION_REQUEST_TOKEN=""))
+        store = TaskStore(root / "tasks.db")
+        self.enterContext(patch.multiple(server, tasks=store, artifacts=ArtifactStore(root / "assets"),
+            ratings=ContentRatingStore(store.db_path, domain="image"), midjourney_channel=None,
+            channel_discovery=None, registry=AsyncMock()))
+        for method in ("start", "stop"):
+            self.enterContext(patch.object(server.queue_manager, method, new=AsyncMock()))
 
     def test_health_endpoint(self):
         with TestClient(app) as client:

@@ -1,4 +1,7 @@
 import asyncio
+import io
+from PIL import Image
+from tests.local_archive import install_station
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,16 +27,20 @@ class TestTaskQueueManager(unittest.TestCase):
                 tasks.ensure_ready()
                 artifacts.ensure_ready()
 
+                actor = install_station(self)
+                png = io.BytesIO()
+                Image.new("RGB", (32, 32), "blue").save(png, "PNG")
                 mock_codex = MagicMock()
                 mock_codex.generate.return_value = b"fake-codex-img"
                 mock_gemini = MagicMock()
-                mock_gemini.generate.return_value = b"fake-gemini-img"
+                mock_gemini.generate.return_value = png.getvalue()
 
                 queue_mgr = TaskQueueManager(
                     tasks=tasks,
                     artifacts=artifacts,
                     codex_provider=mock_codex,
                     gemini_provider=mock_gemini,
+                    google_authorize=MagicMock(return_value=actor),
                 )
                 queue_mgr.worker_count = 2
                 await queue_mgr.start()
@@ -44,14 +51,14 @@ class TestTaskQueueManager(unittest.TestCase):
                         project_id="proj-q",
                         idempotency_key="q-1",
                         engine="gemini",
-                        request_params={"prompt": "test gemini prompt"},
+                        request_params={"channel_authority": actor, "prompt": "test gemini prompt"},
                     )
                     await queue_mgr.enqueue(
                         task_id=t1.task_id,
                         project_id="proj-q",
                         engine="gemini",
                         action="generate",
-                        params={"prompt": "test gemini prompt"},
+                        params={"channel_authority": actor, "prompt": "test gemini prompt"},
                     )
 
                     # 等待队列消费
@@ -73,12 +80,13 @@ class TestTaskQueueManager(unittest.TestCase):
                         data=b"fake-ref-data",
                         media_type="image/png",
                     )
-                    mock_codex.edit.return_value = b"fake-edited-img"
+                    mock_codex.edit.return_value = png.getvalue()
                     t2 = tasks.create(
                         project_id="proj-q",
                         idempotency_key="q-2",
                         engine="codex",
                         request_params={
+                            "channel_authority": actor,
                             "action": "edit",
                             "source_artifact_id": art_rec.artifact_id,
                             "aspect_ratio": "9:16",
@@ -92,6 +100,7 @@ class TestTaskQueueManager(unittest.TestCase):
                         engine="codex",
                         action="edit",
                         params={
+                            "channel_authority": actor,
                             "source_artifact_id": art_rec.artifact_id,
                             "aspect_ratio": "9:16",
                             "resolution": "2k",
@@ -119,6 +128,7 @@ class TestTaskQueueManager(unittest.TestCase):
                         idempotency_key="q-3",
                         engine="gemini",
                         request_params={
+                            "channel_authority": actor,
                             "action": "generate",
                             "prompt": "gemini portrait with reference",
                             "aspect_ratio": "9:16",
@@ -131,6 +141,7 @@ class TestTaskQueueManager(unittest.TestCase):
                         engine="gemini",
                         action="generate",
                         params={
+                            "channel_authority": actor,
                             "action": "generate",
                             "prompt": "gemini portrait with reference",
                             "aspect_ratio": "9:16",
@@ -145,6 +156,9 @@ class TestTaskQueueManager(unittest.TestCase):
 
                     final_rec3 = tasks.get(t3.task_id)
                     self.assertEqual(final_rec3.status, "completed")
+                    self.assertEqual(len(self.local_puts), 3)
+                    for task in (t1, t2, t3):
+                        self.assertIsNotNone(tasks.station_output(task, actor, 0))
                     mock_gemini.generate.assert_called_once()
                     g_kwargs = mock_gemini.generate.call_args.kwargs
                     self.assertEqual(g_kwargs["aspect_ratio"], "9:16")

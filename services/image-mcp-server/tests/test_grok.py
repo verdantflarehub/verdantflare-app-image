@@ -109,17 +109,31 @@ class GrokImageTest(unittest.TestCase):
         self.assertEqual(self.tasks.get(first.task_id).status, 'running')
 
     def test_recover_collected_bytes_without_second_post(self):
-        q = TaskQueueManager(self.tasks, self.artifacts, Mock(), Mock())
+        from tests.local_archive import install_station
+        actor = install_station(self)
+        q = TaskQueueManager(self.tasks, self.artifacts, Mock(), Mock(), google_authorize=Mock(return_value=actor))
         q.grok_provider = self.provider(lambda r: httpx.Response(200, json={'data':[{'b64_json':base64.b64encode(self.png).decode()}]}))
-        p = self.params(q.grok_provider)
+        p = dict(self.params(q.grok_provider), channel_authority=actor)
         task = self.tasks.create('demo', 'one', 'grok', p)
         self.tasks.claim_grok(task.task_id)
         job = TaskJob(task.task_id, 'demo', 'grok', 'generate', p)
         q._execute_grok(job)
         artifact_id = self.tasks.get(task.task_id).artifact_id
-        self.tasks.update_status(task.task_id, 'running', phase='collect_retry')
+        self.assertEqual(self.tasks.get(task.task_id).phase, "archive_pending")
+        self.drop_put = True
+        q._finish_local_archive(task.task_id)
+        self.assertEqual(self.tasks.get(task.task_id).status, "running")
+        self.drop_put = False
+        q.tasks = TaskStore(self.tasks.db_path)
+        q.tasks.recover_hanging_tasks()
         q.grok_provider.generate = Mock(side_effect=AssertionError('Duplicate charge'))
+        q.google_authorize.side_effect = ValueError("project_access_denied")
         q.recover_grok()
+        self.assertEqual(self.tasks.get(task.task_id).phase, "archive_pending")
+        q.google_authorize.side_effect = None
+        q.recover_grok()
+        self.assertEqual(self.local_puts, [self.png])
+        q.grok_provider.generate.assert_not_called()
         self.assertEqual(self.tasks.get(task.task_id).artifact_id, artifact_id)
         self.assertEqual(self.tasks.get(task.task_id).status, 'completed')
 

@@ -296,6 +296,8 @@ class ComfyUILocalChannelTests(unittest.TestCase):
         # Cross-org caller sees zero ORG_A workflows
         tok_b = CALLER.set({"organization_id": ORG_B, "user_id": USER_A})
         try:
+            cached_b = self.queue.capabilities(allow_stale=True)
+            self.assertEqual(next(e for e in cached_b["engines"] if e["engine"] == "comfyui")["supported_models"], [])
             caps_b = self.queue.capabilities()
         finally:
             CALLER.reset(tok_b)
@@ -647,6 +649,7 @@ class ComfyUILocalChannelTests(unittest.TestCase):
 
         app = Starlette(routes=[Route("/api/tasks/{task_id}", dash_mod.api_delete_task, methods=["DELETE"])])
         app.state.tasks = self.tasks
+        app.state.artifacts = self.artifacts
         app.state.queue_manager = self.queue
 
         with (
@@ -703,11 +706,11 @@ class ComfyUILocalChannelTests(unittest.TestCase):
     def test_static_index_derives_capability_badges_from_operations(self) -> None:
         index_html = (Path(__file__).resolve().parents[1] / "src" / "static" / "index.html").read_text(encoding="utf-8")
         dynamic_push_block = index_html.split("const deriveCapsFromOperations = (ops) =>", 1)[1].split("const totalCount =", 1)[0]
-        self.assertIn("if (ops.includes('generate')) outCaps.push(['T2I', '文生图']);", dynamic_push_block)
-        self.assertIn("if (ops.includes('edit')) outCaps.push(['I2I', '图生图']);", dynamic_push_block)
+        self.assertIn("if (ops.includes('generate') || ops.includes('image.generate')) outCaps.push(['T2I', '文生图']);", dynamic_push_block)
+        self.assertIn("if (ops.includes('edit') || ops.includes('image.edit')) outCaps.push(['I2I', '图生图']);", dynamic_push_block)
         self.assertIn("const isComfyUIDynamic = lowerCode.startsWith('comfyui:')", dynamic_push_block)
         self.assertIn("if (isComfyUIDynamic && Array.isArray(catalogItem.operations)", dynamic_push_block)
-        self.assertIn("caps: isComfyUIDynamic ? deriveCapsFromOperations(resolvedOps)", dynamic_push_block)
+        self.assertIn("caps: deriveCapsFromOperations(resolvedOps)", dynamic_push_block)
 
     def test_digest_mismatch_retains_catalog_entry_marks_unavailable_and_rejects_submit(self) -> None:
         from starlette.applications import Starlette

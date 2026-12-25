@@ -10,6 +10,7 @@ import json
 import threading
 import base64
 import uuid
+from contextvars import copy_context
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -257,6 +258,7 @@ class TaskQueueManager:
         self._caps_lock = threading.Lock()
         self._caps_cache: dict[str, Any] | None = None
         self._caps_until: float = 0.0
+        self._caps_scope = None
         self._caps_refreshing: bool = False
 
     async def start(self) -> None:
@@ -351,7 +353,16 @@ class TaskQueueManager:
 
     def prepare(self, engine, project_id, params):
         normalized = self._prepare_request(engine, project_id, params)
-        if normalized.get("channel_runtime") or engine == "image-sr":
+        if not normalized.get("channel_runtime") and not normalized.get("channel_authority"):
+            if not self.google_authorize:
+                raise ValueError("project_authorization_not_configured")
+            actor = self.google_authorize(project_id, None)
+            if engine == "comfyui":
+                saved = normalized["comfyui_authority"]
+                if any(saved.get(k) != actor[k] for k in ("organization_id", "user_id")):
+                    raise ValueError("project_access_denied")
+            normalized["channel_authority"] = actor
+        if normalized.get("channel_runtime") or engine in {"image-sr", "codex", "gemini", "grok", "moss-image", "comfyui"}:
             from .order_media import pin_inputs
             pinned = pin_inputs(self.artifacts, project_id, normalized)
             if pinned:
@@ -581,7 +592,7 @@ class TaskQueueManager:
             with ThreadPoolExecutor(max_workers=3) as pool:
                 fut_google = pool.submit(self.google_channel.capabilities) if need_google else None
                 fut_apimart = pool.submit(self.apimart_channel.capabilities) if need_apimart else None
-                fut_comfy = pool.submit(self.comfyui_provider.capability)
+                fut_comfy = pool.submit(copy_context().run, self.comfyui_provider.capability)
                 if fut_google is not None:
                     try:
                         remote_google = fut_google.result()
@@ -883,25 +894,30 @@ class TaskQueueManager:
             })
         return out
 
-    def _refresh_capabilities_bg(self) -> None:
+    def _refresh_capabilities_bg(self, scope) -> None:
         try:
             fresh = self._build_capabilities(probe_remote=True)
             with self._caps_lock:
                 self._caps_cache = fresh
+                self._caps_scope = scope
                 self._caps_until = time.monotonic() + 30.0
         except Exception:
             with self._caps_lock:
-                self._caps_until = time.monotonic() + 10.0
+                if self._caps_scope == scope:
+                    self._caps_until = time.monotonic() + 10.0
         finally:
             with self._caps_lock:
                 self._caps_refreshing = False
 
     def capabilities(self, *, allow_stale: bool = False):
+        from .channel_authority import CALLER
+        caller = CALLER.get() or {}
+        scope = (caller.get("organization_id"), caller.get("user_id"), os.getenv("STATION_ORGANIZATION_ID"))
         if allow_stale:
             now = time.monotonic()
             should_refresh = False
             with self._caps_lock:
-                cached = self._caps_cache
+                cached = self._caps_cache if self._caps_scope == scope else None
                 if cached is not None and now < self._caps_until:
                     return cached
                 if not self._caps_refreshing:
@@ -909,7 +925,7 @@ class TaskQueueManager:
                     should_refresh = True
             if should_refresh:
                 threading.Thread(
-                    target=self._refresh_capabilities_bg,
+                    target=copy_context().run, args=(self._refresh_capabilities_bg, scope),
                     name="image-capabilities-refresh",
                     daemon=True,
                 ).start()
@@ -920,6 +936,7 @@ class TaskQueueManager:
         fresh = self._build_capabilities(probe_remote=True)
         with self._caps_lock:
             self._caps_cache = fresh
+            self._caps_scope = scope
             self._caps_until = time.monotonic() + 30.0
         return fresh
 
@@ -1031,15 +1048,11 @@ class TaskQueueManager:
                     if job.params.get('channel_runtime') in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME, midjourney.RUNTIME}:
                         await loop.run_in_executor(self._exec_pool, self._execute_channel, job)
                         continue
-                    elif job.engine == "grok":
+                    await loop.run_in_executor(self._exec_pool, self._check_archive_authority,
+                                               job.project_id, job.params)
+                    if job.engine == "grok":
                         await loop.run_in_executor(self._exec_pool, self._execute_grok, job)
                     elif job.engine == "moss-image":
-                        actor = job.params.get("channel_authority")
-                        if (not actor or not self.google_authorize or not os.getenv("IMAGE_ARTIFACT_SERVICE_URL")
-                                or not os.getenv("IMAGE_ARTIFACT_SERVICE_TOKEN")
-                                or await loop.run_in_executor(self._exec_pool, self.google_authorize,
-                                                              job.project_id, actor) != actor):
-                            raise ValueError("image_archive_unavailable")
                         await loop.run_in_executor(self._exec_pool, self._execute_moss, job)
                         # The GPU has settled. Only the original archive may be retried.
                         await loop.run_in_executor(self._exec_pool, self._finish_moss_archive, job.task_id)
@@ -1056,15 +1069,7 @@ class TaskQueueManager:
                         raise ValueError(f"未知的任务动作: {job.action}")
 
                     duration = round(time.time() - start_time, 2)
-                    await loop.run_in_executor(
-                        self._exec_pool,
-                        lambda: self.tasks.update_status(
-                            job.task_id,
-                            status="completed",
-                            duration_seconds=duration,
-                        ),
-                    )
-                    print(f"[TaskQueue] 任务成功: {job.task_id} (action: {job.action}, engine: {job.engine}) 耗时: {duration}s", flush=True)
+                    await loop.run_in_executor(self._exec_pool, self._finish_local_archive, job.task_id, duration)
                 except asyncio.CancelledError:
                     # Canceling the asyncio waiter does not stop its executor.
                     # Preserve the durable activity until settlement is known.
@@ -1433,7 +1438,7 @@ class TaskQueueManager:
         high_freq_targets: list[TaskRecord] = []
         low_freq_targets: list[TaskRecord] = []
         for record in records:
-            if record.engine == "moss-image" and record.phase == "archive_pending":
+            if record.phase == "archive_pending":
                 if run_low_freq:
                     low_freq_targets.append(record)
                 continue
@@ -1497,8 +1502,9 @@ class TaskQueueManager:
                     print(f"[TaskQueue] _collect_channels 巡检异常: {exc!r}", flush=True)
 
     def _recover_channel_unknown(self, rec: TaskRecord) -> None:
-        if rec.engine == "moss-image" and rec.phase == "archive_pending":
-            self._track_recovery(rec.task_id, lambda: self._finish_moss_archive(rec.task_id))
+        if rec.phase == "archive_pending":
+            finish = self._finish_moss_archive if rec.engine == "moss-image" else self._finish_local_archive
+            self._track_recovery(rec.task_id, lambda: finish(rec.task_id))
             return
         self._track_recovery(rec.task_id, lambda: self._recover_channel_task(rec))
 
@@ -2162,8 +2168,10 @@ class TaskQueueManager:
                 artifact_id="art-" + hashlib.sha256(job.task_id.encode()).hexdigest()[:16],
                 filename="grok." + info["extension"], data=data,
                 media_type=info["media_type"], metadata=info)
-            self.tasks.update_status(job.task_id, "completed", artifact_id=rec.artifact_id,
-                                     error="", phase="completed")
+            self.tasks.update_status(job.task_id, "running", artifact_id=rec.artifact_id, error="",
+                                     phase="archive_pending", expected_status="running")
+        if recover_only:
+            self._finish_local_archive(job.task_id)
 
     def _recover_grok_result(self, rec: TaskRecord) -> None:
         job = TaskJob(rec.task_id, rec.project_id, rec.engine, rec.request_params["action"], rec.request_params)
@@ -2173,6 +2181,9 @@ class TaskQueueManager:
         records, _ = self.tasks.list_tasks(engine="grok", status="running", limit=10000, include_nsfw=True)
         for rec in records:
             if rec.request_params.get('channel_runtime') == 'grok-channel-v1':
+                continue
+            if rec.phase == "archive_pending":
+                self._recover_channel_unknown(rec)
                 continue
             if self._grok_journal(rec.task_id).with_suffix(".json").exists():
                 try:
@@ -2215,7 +2226,7 @@ class TaskQueueManager:
                 "running",
                 artifact_id=record.artifact_id,
                 error="",
-                phase="completed",
+                phase="archive_pending", expected_status="running",
             )
 
     def authorize_task_caller(self, rec: TaskRecord, *, require_write: bool) -> dict[str, str]:
@@ -2239,6 +2250,9 @@ class TaskQueueManager:
     def _poll_comfyui_running_task(self, task_id: str) -> None:
         rec = self.tasks.get(task_id)
         if rec.engine != "comfyui" or rec.status != "running":
+            return
+        if rec.phase == "archive_pending":
+            self._finish_local_archive(rec.task_id)
             return
         journal = self._comfyui_journal(rec.task_id)
         cancel_marker = journal.with_suffix(".cancel")
@@ -2292,10 +2306,10 @@ class TaskQueueManager:
                     )
                     self.tasks.update_status(
                         rec.task_id,
-                        "completed",
+                        "running",
                         artifact_id=art_rec.artifact_id,
                         error="",
-                        phase="completed",
+                        phase="archive_pending", expected_status="running",
                     )
                 except ComfyUIProviderError as exc:
                     if exc.uncertain:
@@ -2315,6 +2329,8 @@ class TaskQueueManager:
                 )
         finally:
             lock.release()
+        if self.tasks.get(task_id).phase == "archive_pending":
+            self._finish_local_archive(task_id)
 
     def cancel_comfyui_task(self, rec: TaskRecord) -> ComfyUICancelResult:
         if rec.engine != "comfyui":
@@ -2371,6 +2387,63 @@ class TaskQueueManager:
                 await asyncio.to_thread(self.moss_gpu.maybe_scale_down)
             except Exception:
                 pass
+
+    def _check_archive_authority(self, project, params):
+        actor = params.get("channel_authority")
+        if (not actor or not self.google_authorize or not os.getenv("IMAGE_ARTIFACT_SERVICE_URL")
+                or not os.getenv("IMAGE_ARTIFACT_SERVICE_TOKEN")
+                or self.google_authorize(project, actor) != actor):
+            raise ValueError("image_archive_unavailable")
+
+    def _finish_local_archive(self, task_id, duration=None):
+        from .order_media import publish_original, verify_original
+        from .imports import validate_image
+
+        with self._task_lock(task_id):
+            task = self.tasks.get(task_id)
+            if (task.status != "running" or task.phase != "archive_pending" or task.order_id
+                    or task.engine == "moss-image" or not task.artifact_id):
+                return
+            actor = task.request_params.get("channel_authority")
+
+            def recheck():
+                current = self.tasks.get(task_id)
+                if (current.status != "running" or current.phase != "archive_pending"
+                        or current.artifact_id != task.artifact_id or current.project_id != task.project_id
+                        or current.request_params.get("channel_authority") != actor):
+                    raise ValueError("image_archive_mismatch")
+                self._check_archive_authority(task.project_id, current.request_params)
+
+            try:
+                recheck()
+                pinned = self.tasks.station_output(task, actor, 0)
+                if pinned:
+                    rows = self.tasks.list_task_outputs(task_id)
+                    if (len(rows) != 1 or rows[0]["artifact_id"] != task.artifact_id
+                            or rows[0]["sha256"] != pinned["sha256"] or rows[0]["output_index"] != 0):
+                        raise ValueError("image_archive_mismatch")
+                    verify_original(self.tasks, task, actor, 0, pinned)
+                else:
+                    asset = self.artifacts.get(task.artifact_id, task.project_id)
+                    path = self.artifacts.content_path(asset)
+                    if (asset.project_id != task.project_id or asset.artifact_id != task.artifact_id
+                            or path.is_symlink() or path.stat().st_size != asset.size_bytes):
+                        raise ValueError("image_archive_mismatch")
+                    data = path.read_bytes()
+                    media = validate_image(data, asset.filename)
+                    if media["media_type"] != asset.media_type or hashlib.sha256(data).hexdigest() != asset.sha256:
+                        raise ValueError("image_archive_mismatch")
+                    if not self.tasks.record_task_output(task_id=task_id, project_id=task.project_id,
+                            artifact_id=asset.artifact_id, output_index=0, sha256=asset.sha256,
+                            size_bytes=asset.size_bytes, **media):
+                        return
+                    publish_original(self.tasks, task, 0, data, asset.media_type, asset.sha256, recheck=recheck)
+                recheck()
+            except (ValueError, OSError, sqlite3.Error, httpx.HTTPError, ArtifactError, ArtifactNotFound):
+                # Keep the original task and upload key. Recovery never dispatches the generator.
+                return
+            self.tasks.update_status(task_id, "completed", expected_status="running", error="",
+                                     duration_seconds=duration, phase="completed")
 
     def _finish_moss_archive(self, task_id):
         from .channel_authority import create_client
@@ -2770,7 +2843,8 @@ class TaskQueueManager:
             media_type=media_type,
             metadata=meta,
         )
-        self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id)
+        self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id,
+                                 phase="archive_pending", expected_status="running")
 
     def _execute_edit(self, job: TaskJob) -> None:
         p = job.params
@@ -2858,7 +2932,8 @@ class TaskQueueManager:
                 "background": background,
             },
         )
-        self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id)
+        self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id,
+                                 phase="archive_pending", expected_status="running")
 
     def _execute_sr(self, job: QueuedJob) -> None:
         source_id = str(job.params.get("source_artifact_id") or "").strip()
@@ -2999,7 +3074,7 @@ class TaskQueueManager:
                 job.task_id,
                 "running",
                 artifact_id=record.artifact_id,
-                phase="completed",
+                phase="archive_pending", expected_status="running",
             )
         finally:
             if grant is not None:

@@ -604,7 +604,7 @@ async def api_sr_create_task(request: Request) -> Response:
         norm_input["seed"] = raw_seed
 
     try:
-        normalized = sr_provider.normalize(norm_input)
+        normalized = await asyncio.to_thread(queue_manager.prepare, "image-sr", project_id, norm_input)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
 
