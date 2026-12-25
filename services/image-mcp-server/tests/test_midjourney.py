@@ -275,6 +275,21 @@ class MidjourneyTests(unittest.TestCase):
             job = self.create(manager, "eleven")
             manager.tasks.midjourney_intent(job.task_id, job.params)
 
+    def test_native_titles_match_apimart_without_sharing_capabilities(self):
+        manager = self.manager()
+        self.channel.catalog = {"capabilities": []}
+        engines = manager._build_capabilities(probe_remote=False)["engines"]
+        native = next(row for row in engines if row["engine"] == "midjourney")
+        expected = {
+            "midjourney-v9": "Midjourney v9",
+            "midjourney-v8.2": "Midjourney v8.2",
+            "midjourney-niji-8": "Midjourney Niji 8",
+        }
+        self.assertEqual(native["supported_models"], list(expected))
+        for key in ("display_name", "card_title"):
+            self.assertEqual({m["model_id"]: m[key] for m in native["model_catalog"]}, expected)
+        self.assertTrue(all(not m["operations"] for m in native["model_catalog"]))
+
     def test_personal_candidates_only_for_fresh_and_enabled_generation(self):
         manager = self.manager()
         self.channel.catalog = {"capabilities": [

@@ -211,7 +211,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   })[m.path] || m.path
   function family(m) {
     const id = m.model.toLowerCase()
-    if (/^midjourney-/.test(id)) return id.replace('midjourney-','').replace('niji-','Niji ').replace(/^v/,'MJ V')
+    if (id.startsWith('midjourney-')) return modelDisplayName(id, m.path)
     if (/^minimax[\/_-]h3/.test(id)) return /h3[-_/]max/.test(id) ? 'MiniMax H3 Max' : 'MiniMax H3'
     if (/^seedance|^bytedance\/seedance/.test(id)) return id.replace(/.*seedance[-_]/,'Seedance ').replace(/(\d)_(\d)/,'$1.$2').replace(/-reference-to-video$/,'').replaceAll('_',' ')
     return ({'moss-image':'MOSS Image'})[m.path] ||

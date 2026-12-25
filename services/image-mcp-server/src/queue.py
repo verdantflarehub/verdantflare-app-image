@@ -732,13 +732,16 @@ class TaskQueueManager:
                 except Exception:
                     pass
             remote = self.midjourney_channel.catalog or {}
-            for mid in SUPPORTED_APIMART_MODELS:
+            # Share the APIMart titles, never its execution capabilities.
+            for label in APIMART_MODEL_CATALOG:
+                mid = label["model_id"]
                 caps = [c for c in remote.get("capabilities", []) if c.get("model_id") == mid]
                 enabled = [c for c in caps if c.get("execution_state") == "enabled" and
                            (self.channel_directory is None or self.channel_directory.resolve("midjourney", c["capability_id"]) == self.midjourney_channel.endpoint)]
                 generate_id = midjourney.CAPABILITY_PREFIX_BY_MODEL[mid] + "generate"
                 generate = [c for c in enabled if c["capability_id"] == generate_id]
-                entry = dict(model_id=mid, display_name=mid, card_title=mid, card_group=mid,
+                entry = dict(model_id=mid, display_name=label["display_name"],
+                    card_title=label["card_title"], card_group=mid,
                     operations=[c.get("operation") or c["capability_id"].rsplit(".", 1)[-1] for c in enabled],
                     execution_state="enabled" if enabled else "adapter_connected_unverified",
                     readiness="not_checked" if not checked else "unavailable")
