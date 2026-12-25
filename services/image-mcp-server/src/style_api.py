@@ -137,7 +137,13 @@ class ImageServer(MCPServer):
                                             structured_content=data, is_error=True)
         if name in TOOLS:
             try:
-                arguments = await asyncio.to_thread(bind_inputs, arguments, self.resolve_inputs)
+                from .tryon_inputs import is_edit
+                if is_edit(name, arguments):
+                    # Preserve the fixed IDs. Admission checks the full recorded
+                    # edit instead of importing these into the project library.
+                    arguments = bind_inputs(arguments, lambda project, ids: {key: key for key in ids})
+                else:
+                    arguments = await asyncio.to_thread(bind_inputs, arguments, self.resolve_inputs)
             except (ValueError, ArtifactError, ArtifactNotFound, OSError, httpx.HTTPError):
                 data = {"error": {"code": "invalid_or_unavailable_media", "retryable": False}}
                 return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],

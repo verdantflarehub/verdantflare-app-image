@@ -837,7 +837,9 @@ async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolRe
 @mcp.tool(name="image.capabilities")
 def image_capabilities() -> types.CallToolResult:
     caps = queue_manager.capabilities(allow_stale=True)
-    return _result({**caps, "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
+    from .tryon_inputs import configured
+    return _result({**caps, "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION,
+                    "tryon_private_photo": configured()})
 
 
 imports = ImportStore(artifacts)
@@ -1478,7 +1480,11 @@ async def image_edit(
     if allow_multi_image is not None:
         params["allow_multi_image"] = bool(allow_multi_image)
     try:
-        params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
+        if idempotency_key.startswith("tryon:"):
+            params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params,
+                                             tryon_key=idempotency_key)
+        else:
+            params = await asyncio.to_thread(queue_manager.prepare, engine, project_id, params)
     except ValueError as exc:
         if str(exc) in _STOPPED_CHANNEL_CODES:
             return _channel_stopped_result(engine, str(exc))

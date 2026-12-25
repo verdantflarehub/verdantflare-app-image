@@ -349,7 +349,9 @@ class TaskQueueManager:
         if saved and saved != self._endpoint_digest(record.engine):
             raise ChannelUnavailable("channel_binding_changed")
 
-    def prepare(self, engine, project_id, params):
+    def prepare(self, engine, project_id, params, *, tryon_key=None):
+        if "tryon_key" in params or "tryon_engine" in params:
+            raise ValueError("reserved_channel_parameter")
         normalized = self._prepare_request(engine, project_id, params)
         if not normalized.get("channel_runtime") and not normalized.get("channel_authority"):
             if not self.google_authorize:
@@ -362,7 +364,14 @@ class TaskQueueManager:
             normalized["channel_authority"] = actor
         if normalized.get("channel_runtime") or engine in {"image-sr", "codex", "gemini", "grok", "moss-image", "comfyui"}:
             from .order_media import pin_inputs
-            pinned = pin_inputs(self.artifacts, project_id, normalized)
+            if tryon_key is not None:
+                from . import tryon_inputs
+                if engine not in ("gemini", "codex") or normalized.get("model") != params.get("model"):
+                    raise ValueError("tryon_input_unavailable")
+                normalized.update(tryon_key=tryon_key, tryon_engine=engine)
+                pinned = tryon_inputs.transfer(project_id, normalized, "prepare")
+            else:
+                pinned = pin_inputs(self.artifacts, project_id, normalized)
             if pinned:
                 normalized["order_inputs"] = pinned
             if params.get("upscale") and normalized.get("upscale"):
@@ -1215,7 +1224,10 @@ class TaskQueueManager:
     def _execute_channel(self, job, recovery=False):
         record = self.tasks.get(job.task_id)
         self._check_binding(record)
-        if not recovery and not record.phase and record.request_params.get("order_inputs"):
+        if record.request_params.get("tryon_key"):
+            if record.request_params != job.params or job.engine != job.params["tryon_engine"]:
+                raise ValueError("source_integrity_failed")
+        elif not recovery and not record.phase and record.request_params.get("order_inputs"):
             from .order_media import pin_inputs
             if pin_inputs(self.artifacts, job.project_id, job.params) != record.request_params["order_inputs"]:
                 raise ValueError("source_integrity_failed")
@@ -1257,19 +1269,27 @@ class TaskQueueManager:
                     job.action == 'inpaint' or job.params.get('mask_artifact_id') or job.params.get('mask')
                 ):
                     raise ValueError('unsupported_parameter')
-                images = []
-                ids = [job.params.get('source_artifact_id')]
-                ids.extend(job.params.get('reference_artifact_ids') or [])
-                ids.extend(job.params.get('reference_images') or [])
-                for artifact_id in dict.fromkeys(item for item in ids if item):
-                    artifact = self.artifacts.get(artifact_id, job.project_id)
-                    data = self.artifacts.content_path(artifact).read_bytes()
-                    if hashlib.sha256(data).hexdigest() != artifact.sha256:
-                        raise ValueError('source_integrity_failed')
-                    if is_grok and job.params.get('source_sha256') != artifact.sha256:
-                        raise ValueError('source_integrity_failed')
-                    images.append({'mime_type': artifact.media_type,
-                                   'data': base64.b64encode(data).decode()})
+                if job.params.get("tryon_key"):
+                    from . import tryon_inputs
+                    if actor != job.params["channel_authority"]:
+                        raise ValueError("project_access_denied")
+                    originals = tryon_inputs.transfer(job.project_id, job.params, "read")
+                    images = [{"mime_type": pin["mime"], "data": base64.b64encode(data).decode()}
+                              for pin, data in zip(job.params["order_inputs"], originals, strict=True)]
+                else:
+                    images = []
+                    ids = [job.params.get('source_artifact_id')]
+                    ids.extend(job.params.get('reference_artifact_ids') or [])
+                    ids.extend(job.params.get('reference_images') or [])
+                    for artifact_id in dict.fromkeys(item for item in ids if item):
+                        artifact = self.artifacts.get(artifact_id, job.project_id)
+                        data = self.artifacts.content_path(artifact).read_bytes()
+                        if hashlib.sha256(data).hexdigest() != artifact.sha256:
+                            raise ValueError('source_integrity_failed')
+                        if is_grok and job.params.get('source_sha256') != artifact.sha256:
+                            raise ValueError('source_integrity_failed')
+                        images.append({'mime_type': artifact.media_type,
+                                       'data': base64.b64encode(data).decode()})
                 payload = {'prompt': job.params['prompt'], 'images': images}
                 effective_action = 'edit' if (job.action in ('edit', 'inpaint') or images) else job.action
                 if runtime == 'google-channel-v1' and job.params.get('aspect_ratio'):
@@ -1352,6 +1372,8 @@ class TaskQueueManager:
                 self._check_channel_discovery(job.engine, effective_action, channel)
                 if {"budget_limit", "budget_unit", "price_ceiling"} & job.params.keys():
                     raise ValueError("unsupported_parameter")
+                if job.params.get("tryon_key"):
+                    tryon_inputs.transfer(job.project_id, job.params, "dispatch")
                 if not self.tasks.channel_intent(job.task_id):
                     return
                 result = channel.submit(organization, job.task_id, job.task_id,
@@ -2868,15 +2890,24 @@ class TaskQueueManager:
         quality = p.get("quality", "auto")
         background = p.get("background", "auto")
 
-        source_rec = self.artifacts.get(source_id, job.project_id)
-        source_bytes = self.artifacts.content_path(source_rec).read_bytes()
+        if p.get("tryon_key"):
+            from . import tryon_inputs
+            if (engine != p["tryon_engine"] or p != self.tasks.get(job.task_id).request_params
+                    or self.google_authorize(job.project_id, p["channel_authority"]) != p["channel_authority"]):
+                raise ValueError("project_access_denied")
+            source_bytes_list = tryon_inputs.transfer(job.project_id, p, "read")
+            source_bytes = source_bytes_list[0]
+            tryon_inputs.transfer(job.project_id, p, "dispatch")
+        else:
+            source_rec = self.artifacts.get(source_id, job.project_id)
+            source_bytes = self.artifacts.content_path(source_rec).read_bytes()
 
-        source_bytes_list: list[bytes] = [source_bytes]
-        if ref_ids and isinstance(ref_ids, list):
-            for rid in ref_ids:
-                if rid and rid != source_id:
-                    rec = self.artifacts.get(rid, job.project_id)
-                    source_bytes_list.append(self.artifacts.content_path(rec).read_bytes())
+            source_bytes_list: list[bytes] = [source_bytes]
+            if ref_ids and isinstance(ref_ids, list):
+                for rid in ref_ids:
+                    if rid and rid != source_id:
+                        rec = self.artifacts.get(rid, job.project_id)
+                        source_bytes_list.append(self.artifacts.content_path(rec).read_bytes())
 
         mask_bytes = None
         if mask_id:
