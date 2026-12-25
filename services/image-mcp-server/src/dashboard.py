@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import httpx
 import json
 import os
 import re
@@ -1924,11 +1925,22 @@ async def api_order_delivery(request: Request) -> Response:
         ratings = _get_ratings_store(request)
         if ratings.is_nsfw(task.task_id, allow_task_fallback=False):
             raise TaskNotFound("not_found")
+        def recheck():
+            if (not _is_project_auth_active() or ratings.is_nsfw(task.task_id, allow_task_fallback=False)):
+                raise PermissionError("project_access_denied")
+            actor = authorize(request.app.state.authority_client, task.project_id,
+                              _extract_verified_caller(request), require_write=True)
+            if actor["organization_id"] != _saved_task_org(task):
+                raise PermissionError("project_access_denied")
+            return actor
+
         value = await asyncio.to_thread(deliver, request.app.state.tasks, request.app.state.artifacts,
-                                        ratings, task, kind, body)
+                                        ratings, task, kind, body, recheck=recheck)
         return JSONResponse(value, headers={"Cache-Control":"private, no-store"})
     except (PermissionError, TaskNotFound, ArtifactNotFound):
         return JSONResponse({"code":"NOT_FOUND"}, status_code=404)
+    except httpx.HTTPError:
+        return JSONResponse({"code":"ARCHIVE_UNAVAILABLE"}, status_code=503)
     except (TaskConflict, ArtifactError, ValueError, OSError):
         return JSONResponse({"code":"ORDER_ACTION_FAILED"}, status_code=409)
 

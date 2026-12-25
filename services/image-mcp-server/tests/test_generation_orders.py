@@ -32,9 +32,13 @@ class ImageOrderTest(unittest.TestCase):
         from src.providers.comfyui import new_uuid7
 
         versions = {}
+        self.puts = []
+        self.lose_put = False
+        self.designations = []
 
         def station(request):
             if request.url.path == "/v2/artifacts/generation-originals":
+                self.designations.append(json.loads(request.content)["output_id"])
                 upload = json.loads(request.content)["upload"]
                 key = new_uuid7()
                 versions[key] = dict(**upload, store_id=new_uuid7(), artifact_id=new_uuid7(),
@@ -46,6 +50,9 @@ class ImageOrderTest(unittest.TestCase):
             if request.method == "GET":
                 return httpx.Response(200, json=dict(state="prepared"))
             if request.method == "PUT":
+                self.puts.append(request.read())
+                if self.lose_put:
+                    raise httpx.ReadError("lost response")
                 return httpx.Response(200)
             return httpx.Response(200, json=versions[request.url.path.split("/")[-2]])
 
@@ -286,13 +293,31 @@ class ImageOrderTest(unittest.TestCase):
             saved = self.store.get(task.task_id)
             def run(kind, **kwargs):
                 return deliver(self.store, self.queue.artifacts, ratings.return_value, saved, kind,
-                               dict(source_sha256=asset.sha256, output_index=0, **kwargs))
+                               dict(source_sha256=asset.sha256, output_index=0, **kwargs),
+                               recheck=lambda: self.authorize.return_value)
             check = run("revalidate", operation_id="c"*32)
             self.assertEqual(check["validation"], "mismatch")
             self.assertEqual(run("revalidate", operation_id="c"*32), check)
+            import httpx
+            self.lose_put = True
+            with self.assertRaises(httpx.ReadError):
+                run("correct", method="pad", operation_id="b"*32)
+            self.assertIsNone(details(self.store, saved, original)["correction"])
+            self.lose_put = False
+            with self.assertRaises(TaskConflict):
+                run("correct", method="stretch", operation_id="a"*32)
             derived = run("correct", method="pad", operation_id="b"*32)
+            self.assertEqual(self.designations, ["0", "0:corrected"])
+            self.assertEqual(len(self.puts), 2)
             self.assertEqual(derived["validation"], "passed")
+            self.assertEqual(derived["source_artifact_id"], original["station_receipt"]["artifact_id"])
+            self.assertNotEqual(derived["station_receipt"]["artifact_id"], derived["source_artifact_id"])
+            self.assertEqual(derived["station_receipt"]["sha256"], derived["sha256"])
             self.assertEqual(run("correct", method="pad", operation_id="b"*32), derived)
+            with self.assertRaises(ValueError):
+                deliver(self.store, self.queue.artifacts, ratings.return_value, saved, "correct",
+                        dict(source_sha256=asset.sha256, output_index=0, operation_id="b"*32, method="pad"),
+                        recheck=lambda: dict(user_id="stranger", organization_id="org"))
             self.assertEqual(len(details(self.store, saved, original)["checks"]), 2)
             self.assertEqual(base64.b64decode(run("read", version="original", index=0)["data_b64"]), raw)
             image = Image.open(io.BytesIO(base64.b64decode(run("read", version="corrected", index=0)["data_b64"])))

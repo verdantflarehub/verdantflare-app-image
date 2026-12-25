@@ -1,6 +1,12 @@
 """Immutable source evidence for channel edits and derived images."""
 import hashlib
 import io
+import os
+import uuid
+import threading
+
+from .providers.comfyui import new_uuid7, is_uuid7
+from .tasks import TaskConflict
 
 from PIL import Image
 
@@ -72,10 +78,7 @@ def prepare_original(task, index, body):
 
 def publish_original(tasks, task, index, data, mime, digest):
     """Preserve the exact provider bytes under the order and output designation."""
-    import os
-    import uuid
     from .channel_authority import create_client
-    from .providers.comfyui import new_uuid7
     url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
     if not task.order_id:
@@ -110,21 +113,95 @@ def publish_original(tasks, task, index, data, mime, digest):
         row = db.execute("SELECT * FROM image_originals WHERE task_id=? AND idx=?", (task.task_id, index)).fetchone()
     if row["sha256"] != digest:
         raise ValueError("original_conflict")
+    ref = _upload_output(tasks, task, actor, index, data, mime, row, url, token)
+    tasks.pin_station_output(task, actor, index, digest, len(data), mime, ref)
+    return ref
+
+
+_correction_locks = [threading.Lock() for _ in range(64)]
+
+
+def verify_correction(db, task, index, actor, receipt):
+    from .channel_authority import create_client
+
+    row = db.execute("SELECT * FROM image_corrections WHERE task_id=? AND idx=?",
+                     (task.task_id, index)).fetchone()
+    fixed = receipt.get("station_receipt") or {}
+    if (not row or row["user_id"] != actor["user_id"] or row["organization_id"] != actor["organization_id"]
+            or row["project_id"] != task.project_id or row["source_id"] != receipt.get("source_artifact_id")
+            or row["sha256"] != fixed.get("sha256") or not fixed.get("artifact_id")):
+        raise ValueError("artifact_receipt_mismatch")
+    url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
+    token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
+    if not url or not token:
+        raise ValueError("artifact_service_unavailable")
+    headers = {"Authorization": "Bearer "+token, "X-Project-Id": task.project_id,
+               "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
+               "X-Request-Id": new_uuid7()}
+    with create_client(45) as client:
+        version = client.post(url+"/v2/artifacts/media/resolve", headers=headers, follow_redirects=False,
+                              json=dict(project_id=task.project_id, artifact_id=fixed["artifact_id"])
+                              ).raise_for_status().json()
+    expected = dict(source=dict(kind="task_output", service_id="image", project_id=task.project_id,
+                                run_id=task.order_id, task_id=row["write_id"]),
+                    sha256=row["sha256"], size=fixed["size"], mime="image/png",
+                    organization_id=actor["organization_id"], created_by=actor["user_id"])
+    if (not isinstance(version, dict) or any(version.get(k) != v for k, v in expected.items())
+            or fixed["artifact_id"] != "vfa1_" + str(version.get("version_id"))):
+        raise ValueError("artifact_receipt_mismatch")
+
+
+def publish_correction(tasks, task, actor, index, op, method, original, data, recheck):
+    with _correction_locks[hash((task.task_id, index)) % len(_correction_locks)]:
+        return _publish_correction(tasks, task, actor, index, op, method, original, data, recheck)
+
+
+def _publish_correction(tasks, task, actor, index, op, method, original, data, recheck):
+    url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
+    token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
+    if not url or not token:
+        raise ValueError("artifact_service_unavailable")
+    source_id = original["station_receipt"]["artifact_id"]
+    identity = (task.task_id, index, op, task.project_id, actor["organization_id"], actor["user_id"],
+                source_id, original["sha256"], method, hashlib.sha256(data).hexdigest())
+    with tasks._get_conn() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT OR IGNORE INTO image_corrections VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL,0)",
+                   (*identity, new_uuid7()))
+        row = db.execute("SELECT * FROM image_corrections WHERE task_id=? AND idx=?", identity[:2]).fetchone()
+        if row is None or tuple(row)[:len(identity)] != identity:
+            raise TaskConflict("operation_conflict")
+    ref = _upload_output(tasks, task, actor, index, data, "image/png", row, url, token, recheck)
+    fixed = "vfa1_" + ref["version_id"]
+    if fixed == source_id:
+        raise ValueError("artifact_receipt_mismatch")
+    return dict(artifact_id=fixed, sha256=row["sha256"], size=len(data))
+
+
+def _upload_output(tasks, task, actor, index, data, mime, row, url, token, recheck=None):
+    from .channel_authority import create_client
+
+    table = "image_corrections" if recheck else "image_originals"
+    digest = row["sha256"]
     source = dict(kind="task_output", service_id="image", project_id=task.project_id,
                   run_id=task.order_id, task_id=row["write_id"])
     headers = {"Authorization": "Bearer "+token, "X-User-Id": actor["user_id"],
                "X-Organization-Id": actor["organization_id"]}
     with create_client(120) as client:
         def request(method, path, **kwargs):
+            if recheck:
+                recheck()
             return client.request(method, url+path, headers={**headers, "X-Request-Id": new_uuid7(),
                                   **kwargs.pop("headers", {})}, follow_redirects=False, **kwargs)
         upload_id = row["upload_id"]
         if not upload_id:
             path, body = prepare_original(task, index, dict(write_id=row["write_id"], source=source,
                                                          sha256=digest, size=len(data), mime=mime))
+            if recheck:
+                body["output_id"] += ":corrected"
             upload_id = str(uuid.UUID(request("POST", path, json=body).raise_for_status().json()["upload_id"]))
             with tasks._get_conn() as db:
-                db.execute("UPDATE image_originals SET upload_id=? WHERE task_id=? AND idx=?",
+                db.execute(f"UPDATE {table} SET upload_id=? WHERE task_id=? AND idx=?",
                            (upload_id, task.task_id, index))
         path = "/v2/artifacts/uploads/" + upload_id
         state = request("GET", path).raise_for_status().json()["state"]
@@ -137,7 +214,7 @@ def publish_original(tasks, task, index, data, mime, digest):
                 committed = reply.raise_for_status()
         if state == "prepared" and committed is None:
             with tasks._get_conn() as db:
-                db.execute("UPDATE image_originals SET put_started=1 WHERE task_id=? AND idx=?", (task.task_id, index))
+                db.execute(f"UPDATE {table} SET put_started=1 WHERE task_id=? AND idx=?", (task.task_id, index))
             request("PUT", path+"/content", content=data, headers={"Content-Type": mime}).raise_for_status()
         version = (committed or request("POST", path+"/commit")).raise_for_status().json()
         expected = dict(source=source, size=len(data), sha256=digest, mime=mime,
@@ -145,7 +222,8 @@ def publish_original(tasks, task, index, data, mime, digest):
         if any(version.get(k) != v for k, v in expected.items()):
             raise ValueError("artifact_receipt_mismatch")
         ref = {k: str(uuid.UUID(version[k])) for k in ("store_id", "artifact_id", "version_id")}
-        tasks.pin_station_output(task, actor, index, digest, len(data), mime, ref)
+        if not all(is_uuid7(value) for value in ref.values()):
+            raise ValueError("artifact_receipt_mismatch")
         return ref
 
 

@@ -150,6 +150,14 @@ CREATE TABLE IF NOT EXISTS image_originals (
     PRIMARY KEY(task_id, idx)
 );
 
+CREATE TABLE IF NOT EXISTS image_corrections (
+    task_id TEXT NOT NULL, idx INTEGER NOT NULL, operation_id TEXT NOT NULL,
+    project_id TEXT NOT NULL, organization_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    source_id TEXT NOT NULL, source_sha256 TEXT NOT NULL, method TEXT NOT NULL,
+    sha256 TEXT NOT NULL, write_id TEXT NOT NULL, upload_id TEXT, put_started INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(task_id, idx), UNIQUE(task_id, operation_id)
+);
+
 CREATE TABLE IF NOT EXISTS image_order_sets (
     project_id TEXT NOT NULL, request_key TEXT NOT NULL, order_id TEXT UNIQUE NOT NULL,
     digest TEXT NOT NULL, session_id TEXT NOT NULL, total INTEGER NOT NULL,

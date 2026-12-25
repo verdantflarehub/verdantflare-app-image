@@ -9,6 +9,7 @@ import re
 
 from PIL import Image
 
+from .order_media import publish_correction, publish_original, verify_correction
 from .order_view import classify, visible_outputs
 from .tasks import TaskConflict, TaskNotFound
 
@@ -40,7 +41,7 @@ def details(tasks, task, item):
                 target_width=None if correction else target_width(task, item))
 
 
-def deliver(tasks, artifacts, ratings, task, kind, body):
+def deliver(tasks, artifacts, ratings, task, kind, body, *, recheck=None):
     index = body.get("output_index")
     if not task.order_id or type(index) is not int or index < 0 or kind not in ("read", "correct", "revalidate"):
         raise ValueError("invalid_output")
@@ -52,7 +53,7 @@ def deliver(tasks, artifacts, ratings, task, kind, body):
     path = artifacts.content_path(asset)
     digest = item["sha256"]
     with tasks._get_conn() as db:
-        if kind != "read":
+        if kind == "revalidate":
             db.execute("BEGIN IMMEDIATE")
         events, correction = history(db, task, index, digest)
         if kind == "read":
@@ -89,8 +90,27 @@ def deliver(tasks, artifacts, ratings, task, kind, body):
             prior = json.loads(previous[0])
             if (prior["kind"], prior["method"], prior["source_sha256"], prior["index"]) != (kind, method, digest, index):
                 raise TaskConflict("operation_conflict")
+            if kind == "correct":
+                if not recheck or ratings.is_nsfw(prior["artifact_id"], allow_task_fallback=False):
+                    raise ValueError("project_access_denied")
+                actor = recheck()
+                verify_correction(db, task, index, actor, prior)
+                if recheck() != actor:
+                    raise ValueError("project_access_denied")
             return prior
-        with Image.open(path) as source:
+        if kind == "correct":
+            if not recheck:
+                raise ValueError("project_authorization_required")
+            actor = recheck()
+            pinned = tasks.station_output(task, actor, index)
+            if (not pinned or pinned["content_ref"] != item.get("content_ref")
+                    or pinned["sha256"] != digest or not item.get("station_receipt")):
+                raise ValueError("original_receipt_required")
+            data = path.read_bytes()
+            publish_original(tasks, task, index, data, asset.media_type, digest)
+            if recheck() != actor:
+                raise ValueError("project_access_denied")
+        with Image.open(io.BytesIO(data) if kind == "correct" else path) as source:
             source.load()
             if source.size != (item["width"], item["height"]):
                 raise ValueError("metadata_mismatch")
@@ -114,10 +134,30 @@ def deliver(tasks, artifacts, ratings, task, kind, body):
                 if classify(task, receipt) != "passed":
                     raise ValueError("corrected_spec_mismatch")
                 key = hashlib.sha256(f"{task.task_id}:{index}:{op}:{digest}".encode()).hexdigest()[:16]
+                derived_id = "art-"+key
+
+                def verify():
+                    if (recheck() != actor or ratings.is_nsfw(derived_id, allow_task_fallback=False)
+                            or ratings.is_nsfw(asset.artifact_id, allow_task_fallback=False)):
+                        raise ValueError("project_access_denied")
+
+                verify()
+                fixed = publish_correction(tasks, task, actor, index, op, method, item, buf.getvalue(), verify)
+                verify()
                 derived = artifacts.create_from_bytes(task.project_id, "corrected.png", buf.getvalue(),
-                    metadata={"source_sha256":digest, "width":width, "height":source.height, "method":method},
-                    artifact_id="art-"+key)
-                receipt.update(artifact_id=derived.artifact_id, sha256=derived.sha256)
+                    metadata={"source_sha256": digest, "width": width, "height": source.height, "method": method,
+                              "station_id": fixed["artifact_id"], "source_id": item["station_receipt"]["artifact_id"]},
+                    artifact_id=derived_id)
+                receipt.update(artifact_id=derived.artifact_id, sha256=derived.sha256, station_receipt=fixed,
+                               source_artifact_id=item["station_receipt"]["artifact_id"])
+                db.execute("BEGIN IMMEDIATE")
+                prior = db.execute("SELECT event FROM image_order_checks WHERE task_id=? AND operation_id=?",
+                                   (task.task_id, op)).fetchone()
+                if prior:
+                    saved = json.loads(prior[0])
+                    if saved.get("station_receipt") != fixed:
+                        raise TaskConflict("operation_conflict")
+                    return saved
             receipt["validation"] = classify(task, receipt)
         db.execute("INSERT INTO image_order_checks VALUES (?,?,?,?,?)",
                    (task.task_id, index, digest, op, json.dumps(receipt)))
