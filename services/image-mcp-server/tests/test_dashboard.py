@@ -80,7 +80,12 @@ class TestDashboard(unittest.TestCase):
             self.assertEqual(stats_image["queued"], stats["queued"])
 
     def test_api_create_task(self):
-        with TestClient(app) as client:
+        from unittest.mock import patch
+        from src.server import queue_manager
+        actor = {"organization_id": "org", "user_id": "user"}
+        with (TestClient(app) as client,
+              patch.object(queue_manager, "google_authorize", return_value=actor),
+              patch.object(queue_manager, "enqueue") as enqueue):
             # 未提供 token -> 401
             resp = client.post("/image/api/tasks", json={"prompt": "test prompt"})
             self.assertEqual(resp.status_code, 401)
@@ -93,6 +98,14 @@ class TestDashboard(unittest.TestCase):
             )
             self.assertEqual(resp_no_prompt.status_code, 400)
 
+            for key in ("budget_limit", "budget_unit", "price_ceiling", "points"):
+                rejected = client.post(
+                    "/image/api/tasks", json={"project_id": "test-proj", "prompt": "test", key: None},
+                    headers={"Authorization": "Bearer dash-secret-token"})
+                self.assertEqual(rejected.status_code, 400)
+                self.assertEqual(rejected.json()["error"], "unsupported_parameter")
+            enqueue.assert_not_called()
+
             # 正常创建 -> 201
             resp_ok = client.post(
                 "/image/api/tasks",
@@ -103,7 +116,9 @@ class TestDashboard(unittest.TestCase):
                 },
                 headers={"Authorization": "Bearer dash-secret-token"},
             )
-            self.assertEqual(resp_ok.status_code, 201)
+            self.assertEqual(resp_ok.status_code, 201, resp_ok.text)
+            enqueue.assert_awaited_once()
+            self.assertNotIn("budget_limit", enqueue.call_args.kwargs["params"])
             created = resp_ok.json()
             self.assertIn("task_id", created)
             self.assertEqual(created["project_id"], "test-proj")

@@ -1360,7 +1360,7 @@ async def api_create_task(request: Request) -> Response:
     except TaskAdmissionClosed as exc:
         return JSONResponse({"error": str(exc)}, status_code=409)
 
-    if task.status == "queued" and queue_mgr:
+    if task.status == "queued" and queue_mgr and not obsolete(task.request_params):
         await queue_mgr.enqueue(
             task_id=task.task_id,
             project_id=project_id,

@@ -23,7 +23,7 @@ def obsolete(args):
     field = next((key for key in LIMITS if key in args), None)
     if field:
         return {"code": "unsupported_parameter", "field": field, "retryable": False,
-                "message": "Update the client and use image.budget before submitting."}
+                "message": "Remove this field. For an estimate, use image.budget."}
 
 
 def invalid(key):

@@ -664,7 +664,16 @@ class TaskStore:
                                (project_id, key)).fetchone()
             if row:
                 if row["digest"] != digest:
-                    raise TaskConflict("idempotency_conflict")
+                    # Old sets stored only a digest. Use the original first turn as evidence.
+                    first = conn.execute(
+                        "SELECT request_params FROM tasks WHERE project_id=? AND order_id=? AND idempotency_key=?",
+                        (project_id, row["order_id"], f"{key}-01")).fetchone()
+                    saved = json.loads(first["request_params"]) if first else {}
+                    prior = dict(intent, budget_limit=saved.get("budget_limit"), budget_unit=saved.get("budget_unit"))
+                    if ("budget_limit" not in saved or row["digest"] != self._intent_digest(prior)
+                            or "budget_limit" in intent or "budget_unit" in intent):
+                        raise TaskConflict("idempotency_conflict")
+                    return dict(row, historical=True)
                 return dict(row)
             if conn.execute("SELECT 1 FROM tasks WHERE project_id=? AND idempotency_key=?", (project_id, key)).fetchone():
                 raise TaskConflict("idempotency_conflict")
@@ -678,6 +687,11 @@ class TaskStore:
             conn.execute("INSERT INTO image_order_sets(project_id,request_key,order_id,digest,session_id,total) "
                          "VALUES(?,?,?,?,?,?)", (project_id, key, order, digest, session, total))
             return dict(order_id=order, session_id=session, total=total, cancel_requested=0)
+
+    def has_order_turn(self, project_id, order_id, key):
+        with self._get_conn() as conn:
+            return bool(conn.execute("SELECT 1 FROM tasks WHERE project_id=? AND order_id=? AND idempotency_key=?",
+                                     (project_id, order_id, key)).fetchone())
 
     def order_members(self, record):
         with self._get_conn() as conn:
@@ -829,6 +843,17 @@ class TaskStore:
         # Runtime metadata and user-edited titles must not change the original intent.
         same = (row["order_digest"] == TaskStore._intent_digest(params) if row["order_digest"]
                 else json.loads(row["request_params"]) == params)
+        if not same and "budget_limit" not in params and "budget_unit" not in params:
+            saved = json.loads(row["request_params"])
+            prior = {k: saved[k] for k in ("budget_limit", "budget_unit") if k in saved}
+            if prior:
+                original = {**params, **prior}
+                if engine == "grok":
+                    original.pop("input_digest", None)
+                    raw = json.dumps(original, sort_keys=True, ensure_ascii=False)
+                    original["input_digest"] = hashlib.sha256(raw.encode()).hexdigest()
+                same = (row["order_digest"] == TaskStore._intent_digest(original) if row["order_digest"]
+                        else saved == original)
         if (engine != row["engine"] or not same
                 or row["model"] != (model or params.get("model"))):
             raise TaskConflict("idempotency_conflict")

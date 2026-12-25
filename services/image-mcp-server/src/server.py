@@ -786,7 +786,7 @@ async def _submit_task(project_id, idempotency_key, engine, model, action, param
         task = await asyncio.to_thread(
             tasks.create, project_id, idempotency_key, engine, params, model, batch_id=batch_id,
         )
-        if task.status == "queued":
+        if task.status == "queued" and not budget.obsolete(task.request_params):
             await queue_manager.enqueue(task.task_id, project_id, engine, action, params)
         return task
 
@@ -1308,6 +1308,9 @@ async def image_create_set(
         if group and await asyncio.to_thread(tasks.set_canceled, group["order_id"]):
             break
         turn_idem = f"{base_idem}-{idx:02d}"
+        if group and group.get("historical") and not await asyncio.to_thread(
+                tasks.has_order_turn, project_id, group["order_id"], turn_idem):
+            break
         turn_refs = list(reference_artifact_ids) if (idx == 1 and reference_artifact_ids) else None
         token = _order_turn.set(dict(order_id=group["order_id"], index=idx, total=len(cleaned_prompts),
                                      actor=actor, endpoint=endpoint) if group else None)

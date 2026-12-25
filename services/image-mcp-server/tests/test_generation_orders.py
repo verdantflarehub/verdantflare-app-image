@@ -249,6 +249,34 @@ class ImageOrderTest(unittest.TestCase):
         self.assertFalse(derivative(evidence, 23, 18)["derivation"]["scale_matches"])
         self.assertTrue(derivative(evidence, 24, 18)["derivation"]["scale_matches"])
 
+    def test_historical_limit_is_read_only_for_retries(self):
+        for engine in ("codex", "grok", "midjourney"):
+            params = dict(prompt="Sky", channel_runtime=engine)
+            old = dict(params, budget_limit="7")
+            if engine == "midjourney":
+                old["budget_unit"] = "gpu_minutes"
+            task = self.store.create("project-test", engine, engine, old)
+            with patch.object(server, "tasks", self.store), patch.object(server, "queue_manager") as manager:
+                prior = asyncio.run(server._submit_task("project-test", engine, engine, None, "generate", params))
+                self.assertEqual(task.task_id, prior.task_id)
+                manager.enqueue.assert_not_called()
+            with self.assertRaises(TaskConflict):
+                self.store.create("project-test", engine, engine, dict(params, prompt="Changed"))
+            self.assertEqual(self.store.get(task.task_id).request_params["budget_limit"], "7")
+
+    def test_historical_set_uses_saved_turn_and_detects_changed_intent(self):
+        intent = dict(prompts=["a", "b"], actor=self.authorize.return_value)
+        group = self.store.open_set("project-test", "legacy", dict(intent, budget_limit="7", budget_unit=None), None)
+        params = dict(channel_runtime="chatgpt", prompt="a", budget_limit="7", session_id=group["session_id"],
+                      order_set=dict(order_id=group["order_id"], index=1, total=2))
+        self.store.create("project-test", "legacy-01", "codex", params)
+        replay = self.store.open_set("project-test", "legacy", intent, None)
+        self.assertTrue(replay["historical"])
+        self.assertTrue(self.store.has_order_turn("project-test", replay["order_id"], "legacy-01"))
+        self.assertFalse(self.store.has_order_turn("project-test", replay["order_id"], "legacy-02"))
+        with self.assertRaises(TaskConflict):
+            self.store.open_set("project-test", "legacy", dict(intent, prompts=["a", "c"]), None)
+
     def test_group_cancel_keeps_completed_and_blocks_future_turns(self):
         actor = self.authorize.return_value
         intent = dict(prompts=["a", "b", "c"], actor=actor)
