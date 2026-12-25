@@ -195,6 +195,8 @@ func (e *ImageSRExecutor) runMoss(ctx context.Context, s *Server, t TaskRecord, 
 	}
 	// Image MCP owns the artifact store. Write only to its dedicated handoff directory.
 	out := *e.Projects
+	// Image owns the stable upload key. Never publish a second version from the handoff.
+	out.ArtifactURL, out.ArtifactToken = "", ""
 	out.ArtifactRoot = filepath.Join(out.ArtifactRoot, ".moss-output")
 	saved, err := out.SaveOutputArtifact(ctx, t.UserID, t.OrganizationID, t.ProjectID, input.RevisionID, t.TaskID, result.Image, meta)
 	if err != nil || saved["local_output_path"] == nil {

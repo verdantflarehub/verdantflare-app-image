@@ -119,7 +119,8 @@ func TestMossExecution(t *testing.T) {
 				}
 			}))
 			defer worker.Close()
-			c := &AppProjectClient{ArtifactRoot: root, ProjectURL: worker.URL, ProjectToken: "test"}
+			c := &AppProjectClient{ArtifactRoot: root, ProjectURL: worker.URL, ProjectToken: "test",
+				ArtifactURL: worker.URL, ArtifactToken: "test"}
 			leases := &HTTPSchedulerLeaseClient{BaseURL: worker.URL, TokenPath: token, HolderAppID: "image-moss", ConsumerKind: "moss-image"}
 			e := NewImageSRExecutorFromEnv(rt, leases, c, nil)
 			e.EngineBaseURL = worker.URL
