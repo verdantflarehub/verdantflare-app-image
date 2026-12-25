@@ -1148,7 +1148,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     const busy = phase(row.status)==='进行中'
     const cancelling = row.cancelPending || ['canceling','cancelling'].includes(row.status)
     message(cancelling && busy ? '正在取消' : states[row.status] || '处理中',
-      busy ? '任务在后台运行，离开后可在「作品」查看。' : '可调整参数后重新生成。',busy)
+      busy ? '任务在后台运行，离开后可在「我的作品」查看。' : '可调整参数后重新生成。',busy)
     bar.replaceChildren(node('span','任务 · '+row.taskId.slice(-8)),btn('查看详情',()=>detail(row.taskId)))
     if (!busy) return
     if (!cancelling) bar.append(btn('取消任务', async () => {
@@ -1269,7 +1269,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       if(resume && !sending && !current) {
         if (restored && !intent) {
           if (returnPreview) return void returnPreview()
-          return message('原作品不在最近列表','请在「作品」中查找原任务。')
+          return message('原作品不在最近列表','请在「我的作品」中查找原任务。')
         }
         const key=intent || page.intents[0]?.intentId
         if(key) void recover(key)
@@ -1307,7 +1307,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         if (page.intents.some(r=>r.intentId===intent)) missing()
         else {
           intent=null
-          message('未取得提交回执','请检查参考图、模型和提示，或前往「作品」核对。')
+          message('未取得提交回执','请检查参考图、模型和提示，或前往「我的作品」核对。')
         }
       } catch { if(serial===seq) missing() }
     } finally {
@@ -1365,9 +1365,9 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       if (!(prompt.value || manual.size || editing || refs.length)) return open()
       const dialog = trigger.ownerDocument.createElement('dialog')
       dialog.className = 'media-draft'
-      dialog.setAttribute('aria-label', '创建图片')
+      dialog.setAttribute('aria-label', '创建/编辑图片')
       dialog.innerHTML = `<form method="dialog">
-        <strong>创建图片</strong><button value="cancel" aria-label="关闭">×</button>
+        <strong>创建/编辑图片</strong><button value="cancel" aria-label="关闭">×</button>
         <p>新建会替换当前草稿，已有作品会保留。</p>
         <footer><button value="new">确认新建</button><button value="resume" autofocus>继续草稿</button></footer>
       </form>`

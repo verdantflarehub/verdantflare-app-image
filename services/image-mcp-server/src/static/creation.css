@@ -144,9 +144,6 @@
 /* Personal creator: the same geometry for the four independently bundled dashboards. */
 #mainArea:has(#view-studio.active) .media-head {padding-bottom:0;margin-bottom:0}
 .media-head .media-brand strong {font-size:19px}
-.media-head .media-tabs.media-tabs {background:none;border:0;border-radius:0;gap:12px;padding:0}
-.media-head .media-tabs.media-tabs .media-tab {font-size:13px;height:42px;padding:0 8px;border-radius:0;border-bottom:3px solid transparent}
-.media-head .media-tabs.media-tabs .media-tab.active {color:inherit;background:transparent;border-bottom-color:var(--accent,var(--green,#70ceaf))}
 .cr-studio.vf-desk {
   --vf-mint:var(--cr-a,var(--accent,#70ceaf));
   --vf-edge:color-mix(in srgb,currentColor 16%,transparent);
@@ -209,7 +206,6 @@
   .cr-studio.vf-desk {grid-template-columns:minmax(0,1fr);height:auto}
   .cr-studio.vf-desk .vf-split {display:none}
   .cr-studio.vf-desk :is(.writing-stack,.cr-right,.song-output,.sc-output,.vf-form footer) {padding-inline:6px}
-  .media-head .media-tabs.media-tabs {gap:2px}
 }
 
 .cr-studio .cr-form .cr-mode:not(:empty) {margin:0}

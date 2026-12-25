@@ -1722,19 +1722,24 @@
     .media-brand strong {font-size:16px;letter-spacing:-.35px;font-weight:650;color:inherit}
     .media-brand small {font-size:12px;color:var(--muted,#95a199)}
     .media-head .media-tabs {display:flex;align-items:center;gap:2px;max-width:100%;padding:3px;border:1px solid var(--line,#2a322f);border-radius:10px;background:color-mix(in srgb,currentColor 5%,transparent);box-sizing:border-box;overflow:auto;margin:0}
-    .media-head .media-tabs .media-tab {display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;margin:0;padding:0 14px;height:30px;min-height:30px;line-height:1;border-radius:7px;box-shadow:none;font-size:12px;font-weight:500;white-space:nowrap;color:var(--muted,#99a59f);background:transparent;text-decoration:none;transition:background .16s,color .16s}
+    .media-head .media-tabs .media-tab {display:inline-flex;box-sizing:border-box;flex-shrink:0;align-items:center;justify-content:center;gap:6px;border:0;margin:0;padding:0 14px;height:30px;min-height:30px;line-height:1;border-radius:7px;box-shadow:none;font-size:12px;font-weight:500;white-space:nowrap;color:var(--muted,#99a59f);background:transparent;text-decoration:none;transition:background .16s,color .16s}
     .media-head .media-tabs .media-tab:hover {background:color-mix(in srgb,currentColor 6%,transparent);color:inherit}
     .media-head .media-tabs .media-tab.active,.media-new {color:#06241a;background:#34d6a2;font-weight:650}
     .media-head .media-tabs .media-tab:focus-visible {outline:2px solid #36cfa4;outline-offset:-2px}
     .media-tab .work-count {border-radius:12px;padding:3px 7px;background:rgb(0 0 0 / 12%);font:600 11px/1 ui-monospace,monospace}
-    .media-new {height:32px;padding:0 12px;border-radius:7px;font-size:12px;border:0;cursor:pointer;white-space:nowrap}
+    .media-new {box-sizing:border-box;flex-shrink:0;height:32px;padding:0 12px;border-radius:7px;font-size:12px;border:0;cursor:pointer;white-space:nowrap}
     .media-new:hover {background:#54dfb3;color:#06241a}
+    .media-new:focus-visible {outline:2px solid #36cfa4;outline-offset:2px}
+    :is(html,body)[data-theme="light"] .media-head .media-tabs .media-tab.active,
+    :is(html,body)[data-theme="light"] .media-new {background:#08775e;color:#fff}
+    :is(html,body)[data-theme="light"] .media-new:hover {background:#06604c}
     .media-head[hidden],.media-head .media-tabs .media-tab[hidden],.media-new[hidden] {display:none!important}
     @media(max-width:700px){.media-brand small{display:none}.media-head .media-tabs .media-tab{padding:0 9px}}
-    @media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1;padding:0 5px;gap:4px}}
+    @media(max-width:500px){.media-head .media-tabs{width:100%}.media-head .media-tabs .media-tab{flex:1 0 auto;padding:0 5px;gap:4px}}
 
     .media-head ~ #view-tasks .market-toolbar {padding-top:0;gap:8px}
     .media-head ~ #view-tasks .toolbar-right {margin-left:auto;gap:7px;flex-wrap:wrap;justify-content:flex-end}
+    .toolbar-right .works-actions {display:flex;align-items:center;gap:7px;margin-left:auto}
     .media-head ~ #view-tasks .toolbar-filters {gap:8px}
     .media-head ~ #view-tasks .toolbar-filter {font-size:0;gap:0}
     .media-head ~ #view-tasks .toolbar-filter select {font-size:12px}
@@ -1880,7 +1885,7 @@
       <div class="media-brand"><strong>Image MCP</strong><small>图片生成与编辑</small></div>
       <div class="tabs-group media-tabs" role="tablist">
         <button class="media-tab tab-item active" data-nav="tasks" role="tab" aria-selected="true">
-          <span class="tab-label">作品</span><span class="work-count" id="workCount" hidden></span>
+          <span class="tab-label">我的作品</span><span class="work-count" id="workCount">&mdash;</span>
         </button>
         <button class="media-tab tab-item" data-nav="models" role="tab" aria-selected="false">
           <span class="tab-label">模型</span>
@@ -1921,8 +1926,10 @@
             <button type="button" data-view="table" aria-pressed="false">表格</button>
           </div>
           <button class="btn" id="btnCleanupZombies" type="button" disabled>清理</button>
-          <button class="btn" id="btnRefreshTasks">刷新</button>
-          <button type="button" class="media-new" id="newImage" hidden>＋ 创建图片</button>
+          <div class="works-actions">
+            <button class="btn" id="btnRefreshTasks">刷新</button>
+            <button type="button" class="media-new" id="newImage" hidden>＋ 创建/编辑图片</button>
+          </div>
         </div>
       </div>
       <div class="filter-chips" role="group" aria-label="任务状态">
@@ -2214,7 +2221,7 @@
       // Simplify tab labels in embedded mode (like Video MCP)
       document.querySelectorAll('.tab-item').forEach(el => {
         const nav = el.dataset.nav;
-        const shortLabels = { tasks: isWujie ? '作品' : '任务', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
+        const shortLabels = { tasks: isWujie ? '我的作品' : '任务', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
         if (shortLabels[nav]) {
           const labelSpan = el.querySelector('.tab-label');
           if (labelSpan) labelSpan.textContent = shortLabels[nav];
@@ -2738,12 +2745,23 @@
       createButton.onclick = () => creator.start(createButton, () => switchView('studio'));
     }
 
+    let worksScrollY = null;
     function switchView(targetNav, notifyStudio = true) {
       pendingDetailId = '';
       ++detailEpoch;
       const valid = creator ? ['tasks', 'studio', 'models', 'mcp'] : ['tasks', 'models', 'mcp'];
       const nav = valid.includes(targetNav) ? targetNav : 'tasks';
-      const labels = { tasks: '作品', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
+      const worksPanel = document.getElementById('view-tasks');
+      if (nav === 'studio' && worksPanel?.classList.contains('active')) {
+          worksScrollY = window.scrollY;
+      } else if (nav === 'tasks' && worksScrollY !== null) {
+          const top = worksScrollY;
+          worksScrollY = null;
+          requestAnimationFrame(() => {
+              if (worksPanel?.classList.contains('active')) window.scrollTo(0, top);
+          });
+      }
+      const labels = { tasks: creator ? '我的作品' : '作品', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
       // Cached navigation is delivered before the SDK leaves hidden state.
       // Defer reads until active; a rejected read must not consume show().
       if (nav === 'studio') {
@@ -2798,6 +2816,7 @@
     let modelChannelFilter = "all";
     let latestRuntimeEngines = [];
     let taskLoadState = 'loading', taskLoadError = '', taskTotal = 0, taskView = 'gallery';
+    let hasWorkTotal = false;
     let syncingTasks = false, disposed = false, lastGalleryMarkup = '', lastTableMarkup = '', lastTaskStructure = '';
     let taskNextOffset = 0, taskPageError = '', taskPageExhausted = false;
     const taskPageSize = 50;
@@ -3302,8 +3321,7 @@
         btnCleanup.classList.toggle('amber-cleanup', candidates.some(isZombieTask));
       }
       const badge = document.getElementById('workCount');
-      badge.textContent = String(Math.max(taskTotal, allTasks.length));
-      badge.hidden = taskLoadState === 'loading' && !allTasks.length;
+      if (taskLoadState === 'ready' && hasWorkTotal) badge.textContent = String(taskTotal);
       document.getElementById('taskSummary').textContent = `显示 ${filtered.length} / 已加载 ${allTasks.length} 项 · 共 ${taskTotal} 项`;
       const empty = filtered.length === 0;
       const state = taskLoadState === 'loading' ? 'loading' : taskLoadState === 'error' ? 'error' : empty ? 'empty' : 'ready';
@@ -3739,6 +3757,8 @@
       taskSearchQuery = query; taskQueryEpoch++; cleanupCandidates = [];
       clearTimeout(taskSearchTimer);
       allTasks = []; taskNextOffset = 0; taskTotal = 0; taskPageExhausted = false; taskPageError = '';
+      hasWorkTotal = false;
+      document.getElementById('workCount').textContent = '\u2014';
       if (typeof resetTaskQueryTransientState === 'function') resetTaskQueryTransientState();
       taskLoadState = 'loading'; renderGallery();
       taskSearchTimer = setTimeout(() => syncBackendTasks(false, true), 300);
@@ -5544,6 +5564,7 @@
             taskLoadError = '';
             const rawTotal = tasksRes.total ?? (filteredPrevious.length + resolvedIncoming.length);
             taskTotal = Math.max(0, rawTotal - hiddenCount);
+            hasWorkTotal = Number.isSafeInteger(tasksRes.total) && tasksRes.total >= 0;
             allTasks = mergeTaskPage(filteredPrevious, resolvedIncoming, true);
             if (hasServerCursor) {
               hasActiveServerCursorMode = true;
@@ -5572,6 +5593,7 @@
             (tasksRes.tasks.length === 0 || typeof tasksRes.tasks[0]?.sort_cursor === 'string');
           cleanupCandidates = (tasksRes.cleanup_candidates || []).map(mapBackendTask);
           let latestTotal = tasksRes.total ?? tasksRes.tasks.length;
+          let receivedTotal = tasksRes.total;
           let latestCaps = tasksRes.capabilities;
           const pageBatches = [{ raw: tasksRes.tasks, seq: page1Seq }];
           let lastHasMore = hasServerCursor ? Boolean(tasksRes.has_more) : false;
@@ -5599,7 +5621,10 @@
               pagesRead++;
               pageBatches.push({ raw: bridgeRes.tasks, seq: bridgeSeq });
               rawWindowMapped = [...rawWindowMapped, ...bridgeRes.tasks.map(mapBackendTask)];
-              if (Number.isFinite(bridgeRes.total)) latestTotal = bridgeRes.total;
+              if (Number.isFinite(bridgeRes.total)) {
+                  latestTotal = bridgeRes.total;
+                  receivedTotal = bridgeRes.total;
+              }
               if (bridgeRes.capabilities) latestCaps = bridgeRes.capabilities;
               lastHasMore = Boolean(bridgeRes.has_more);
               lastNextCursor = String(bridgeRes.next_cursor || '');
@@ -5684,6 +5709,7 @@
               taskLoadState = 'ready';
               taskLoadError = '';
               taskTotal = Math.max(0, latestTotal - hiddenSeenInWindow.size);
+              hasWorkTotal = Number.isSafeInteger(receivedTotal) && receivedTotal >= 0;
               allTasks = nextTasks;
               taskNextCursor = nextCursorVal;
               taskNextOffset = nextTasks.length;
@@ -5742,6 +5768,7 @@
               taskLoadState = 'ready';
               taskLoadError = '';
               taskTotal = adjustedTotal;
+              hasWorkTotal = Number.isSafeInteger(receivedTotal) && receivedTotal >= 0;
               allTasks = nextTasks;
               taskNextOffset = nextOffsetVal;
               taskPageExhausted = nextExhausted;
