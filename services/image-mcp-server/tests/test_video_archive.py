@@ -167,6 +167,21 @@ class ArchiveTest(unittest.TestCase):
             self.assertTrue(server.image_result(**args).is_error)
             self.assertEqual([r.url.path for r in self.requests], ["/v2/artifacts/media/resolve"] * 2)
 
+    def test_moss_recovers_missing_output_index_from_committed_archive(self):
+        fixed = self.archive()["artifact_id"]
+        self.assets.remove_local(self.img.artifact_id, PROJECT)
+        task = self.tasks.get(self.args["task_id"])
+        with self.tasks._get_conn() as db:
+            db.execute("DELETE FROM image_station_outputs WHERE task_id=?", (task.task_id,))
+        reopened = TaskStore(self.tasks.db_path)
+        self.requests.clear()
+        with patch.object(server, "tasks", reopened), patch.object(server, "authorize", return_value=ACTOR):
+            reply = server.image_result(task.task_id)
+            self.assertEqual(reply.structured_content["artifact_id"], fixed)
+            restored = reopened.station_output(task, ACTOR, 0)
+            self.assertEqual("vfa1_" + restored["content_ref"]["version_id"], fixed)
+            self.assertEqual([r.url.path for r in self.requests], ["/v2/artifacts/media/resolve"])
+
     def test_saved_receipt_survives_cache_loss_and_rechecks_station(self):
         original = self.archive()
         self.assets.remove_local(self.img.artifact_id, PROJECT)

@@ -118,6 +118,8 @@ def public_result(payload):
         elif key in _FIELDS or key == "error":
             if value is None or type(value) in (int, float, bool):
                 result[key] = value
+            elif key in {"mime", "media_type"} and value in ("image/png", "image/jpeg", "image/webp"):
+                result[key] = value
             elif (isinstance(value, str) and re.fullmatch("[a-zA-Z0-9_.:-]{1,128}", value)
                   and not value.lower().startswith(("art-", "data:", "file:"))):
                 result[key] = value

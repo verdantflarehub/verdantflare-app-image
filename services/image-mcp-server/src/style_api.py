@@ -147,7 +147,18 @@ class ImageServer(MCPServer):
             reply = await super().call_tool(name, arguments, context)
             if name in {"image.capabilities", "image.import", "image.import_delete", "image.archive_for_video"}:
                 return reply
-            data = public_result(reply.structured_content or {})
+            raw = reply.structured_content or {}
+            data = public_result(raw)
+            if name == "image.result" and data.get("status") == "completed":
+                slots = data.get("outputs") or []
+                missing = (raw.get("artifact_id") and not data.get("artifact_id")
+                           or any(not item.get("artifact_id") for item in slots)
+                           or len(slots) != len(raw.get("outputs") or []))
+                if missing:
+                    data = {k: data[k] for k in ("task_id", "order_id", "project_id") if k in data}
+                    data.update(status="collection_failed", code="original_receipt_required", can_recover=True)
+                    return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                                structured_content=data, is_error=True)
             return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
                                         structured_content=data, is_error=reply.is_error)
         try:

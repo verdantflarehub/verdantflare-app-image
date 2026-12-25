@@ -27,9 +27,10 @@ def publish(client, tasks, artifacts, task, expected_sha256, actor, recheck):
 
 def registered_moss_result(client, tasks, task, actor, recheck):
     pinned = tasks.station_output(task, actor, 0)
-    if not pinned:
+    digest = pinned["sha256"] if pinned else tasks.committed_moss_digest(actor, task)
+    if not digest:
         raise ValueError("original_receipt_required")
-    verified = _publish(client, tasks, None, task, pinned["sha256"], actor, recheck, read_only=True)
+    verified = _publish(client, tasks, None, task, digest, actor, recheck, read_only=True)
     slot = dict(index=0, sha256=verified["sha256"], size_bytes=verified["size"],
                 media_type=verified["media_type"], station_receipt={"artifact_id": verified["artifact_id"]},
                 artifact_id=verified["artifact_id"])
@@ -84,6 +85,9 @@ def _publish(client, tasks, artifacts, task, expected_sha256, actor, recheck, *,
             raise ValueError("image_archive_mismatch")
         recheck()
         filename = (pinned or {}).get("filename") or "moss-" + task.task_id + extensions[version["mime"]]
+        if not pinned:
+            tasks.pin_station_output(task, actor, 0, expected_sha256, version["size"], version["mime"],
+                                     saved, filename)
         return receipt(saved, filename, version["size"], version["mime"])
 
     if read_only:

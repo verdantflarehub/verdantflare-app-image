@@ -141,6 +141,8 @@ def registered_result(task, tasks, ratings, actor, *, original, index):
             hidden += 1
             continue
         ref = verify_original(tasks, task, actor, slot, pinned)
+        if not pinned.get("content_ref"):
+            tasks.pin_station_output(task, actor, slot, pinned["sha256"], pinned["size"], pinned["mime"], ref)
         receipt = dict(artifact_id="vfa1_"+ref["version_id"], sha256=pinned["sha256"], size=pinned["size"])
         available.append(dict(index=slot, station_receipt=receipt, artifact_id=receipt["artifact_id"],
                               sha256=pinned["sha256"], size_bytes=pinned["size"], media_type=pinned["mime"],

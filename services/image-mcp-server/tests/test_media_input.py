@@ -58,3 +58,26 @@ def test_mcp_original_projects_each_slot_without_local_data():
         reply = asyncio.run(server.mcp.call_tool("image.result", dict(task_id="t", original=True)))
     expected = dict(status="completed", outputs=[dict(index=i, artifact_id=f) for i, f in enumerate(fixed)])
     assert reply.structured_content == json.loads(reply.content[0].text) == expected
+
+
+@pytest.mark.parametrize("original", [False, True])
+def test_mcp_result_does_not_deliver_partially_registered_slots(original):
+    fixed = "vfa1_" + new_uuid7()
+    raw = server._result(dict(task_id="original", status="completed", outputs=[
+        dict(index=0, station_receipt={"artifact_id": fixed}),
+        dict(index=1, artifact_id="art-1234567890abcdef", preview="file:///private"),
+    ]))
+    with patch.object(MCPServer, "call_tool", new=AsyncMock(return_value=raw)):
+        reply = asyncio.run(server.mcp.call_tool("image.result", dict(task_id="original", original=original)))
+    assert reply.is_error
+    assert reply.structured_content == json.loads(reply.content[0].text) == dict(
+        task_id="original", status="collection_failed", code="original_receipt_required", can_recover=True)
+
+
+@pytest.mark.parametrize("key", ["mime", "media_type"])
+def test_image_type_survives_projection_without_paths(key):
+    from src.media_input import public_result
+    for mime in ("image/png", "image/jpeg", "image/webp"):
+        assert public_result({key: mime}) == {key: mime}
+    for value in ("file:///tmp/result", "https://example.test/result", "image/private/result"):
+        assert public_result({key: value}) == {}

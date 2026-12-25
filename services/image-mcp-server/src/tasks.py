@@ -989,6 +989,15 @@ class TaskStore:
                 raise ValueError("image_archive_mismatch")
             return row["write_id"]
 
+    def committed_moss_digest(self, actor, task):
+        self.ensure_ready()
+        with self._get_conn() as db:
+            row = db.execute("SELECT sha256 FROM moss_video_archives WHERE organization_id=? AND user_id=? "
+                             "AND project_id=? AND task_id=? AND artifact_id=? AND content_ref IS NOT NULL",
+                             (actor["organization_id"], actor["user_id"], task.project_id,
+                              task.task_id, task.artifact_id)).fetchone()
+        return row["sha256"] if row else None
+
     def archived_moss_ref(self, actor, task, sha256):
         self.ensure_ready()
         with self._get_conn() as conn:
