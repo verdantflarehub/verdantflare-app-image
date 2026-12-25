@@ -190,6 +190,8 @@ class ArtifactStore:
         if not re.fullmatch(r"art-[0-9a-f]{16}", artifact_id):
             raise ArtifactError("invalid artifact identity")
         sha = hashlib.sha256(data).hexdigest()
+        if self._meta_path(project_id, artifact_id).is_symlink():
+            raise ArtifactError("invalid artifact metadata")
         if self._meta_path(project_id, artifact_id).exists():
             existing = self.get(artifact_id, project_id)
             if existing.sha256 != sha or existing.filename != filename:
@@ -200,9 +202,13 @@ class ArtifactStore:
         now = datetime.now(timezone.utc).isoformat()
 
         content_file = self._project_dir(project_id) / f"{artifact_id}-{filename}"
+        if content_file.is_symlink():
+            raise ArtifactError("invalid artifact path")
         if content_file.exists() and hashlib.sha256(content_file.read_bytes()).hexdigest() != sha:
             raise ArtifactError("artifact_identity_conflict")
         temporary = content_file.with_name(content_file.name + ".part")
+        if temporary.is_symlink():
+            raise ArtifactError("invalid artifact path")
         with temporary.open("wb") as stream:
             stream.write(data)
             stream.flush()
@@ -226,6 +232,8 @@ class ArtifactStore:
 
         meta_file = self._meta_path(project_id, artifact_id)
         temporary = meta_file.with_suffix(".tmp")
+        if temporary.is_symlink():
+            raise ArtifactError("invalid artifact metadata")
         with temporary.open("w", encoding="utf-8") as stream:
             json.dump(rec.to_dict(), stream, ensure_ascii=False)
             stream.flush()
@@ -396,6 +404,8 @@ class ArtifactStore:
     def get(self, artifact_id: str, project_id: str | None = None) -> ArtifactRecord:
         if project_id:
             meta_file = self._meta_path(project_id, artifact_id)
+            if meta_file.is_symlink():
+                raise ArtifactError("invalid artifact metadata")
             if meta_file.is_file():
                 with self._index_lock:
                     cached = self._record_cache.get((project_id, artifact_id))

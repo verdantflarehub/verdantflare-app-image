@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from PIL import Image
@@ -72,7 +72,9 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(json.loads(request.content), dict(project_id=PROJECT, artifact_id="vfa1_" + REF["version_id"]))
             return httpx.Response(200, json=self.version)
         if request.method == "GET":
-            self.assertEqual(request.url.path, "/v2/artifacts/" + REF["version_id"] + "/content")
+            self.assertEqual(request.url.path, "/v2/artifacts/media/vfa1_" + REF["version_id"] + "/content")
+            self.assertFalse(request.url.query)
+            self.assertEqual(request.headers["X-Project-Id"], PROJECT)
             return httpx.Response(200, content=self.stored)
         if request.url.path == "/v2/artifacts/uploads":
             self.prepares.append(json.loads(request.content))
@@ -99,12 +101,30 @@ class ArchiveTest(unittest.TestCase):
     def archive(self, **change):
         return server.image_archive_for_video(**{**self.args, **change}).structured_content
 
+    def test_missing_and_corrupt_binding_recovers_by_fixed_id(self):
+        fixed = self.archive()["artifact_id"]
+        imports = ImportStore(self.assets)
+        with patch.object(server, "imports", imports):
+            for damage in ("missing", "corrupt", None):
+                result = server.image_import(project_id=PROJECT, expected_sha256=self.img.sha256,
+                                             artifact_id=fixed, filename="copy.png").structured_content
+                asset = self.assets.get(result["artifact"]["artifact_id"], PROJECT)
+                path = self.assets.content_path(asset)
+                self.assertEqual(path.read_bytes(), self.stored)
+                if damage == "missing":
+                    path.unlink()
+                elif damage == "corrupt":
+                    path.write_bytes(b"x"*len(self.stored))
+        self.assertEqual(len(self.prepares), 1)
+        self.assertEqual(sum(r.method == "GET" for r in self.requests), 3)
+
     def test_reuse_original_and_rebind_once(self):
         result = self.archive()
         self.assertEqual(result["artifact_id"], "vfa1_" + REF["version_id"])
         writes = len(self.requests)
         self.assertEqual(self.archive(), result)
-        self.assertEqual(len(self.requests), writes)
+        self.assertEqual([r.url.path for r in self.requests[writes:]], ["/v2/artifacts/media/resolve"])
+        writes = len(self.requests)
         args = dict(project_id=PROJECT, expected_sha256=self.img.sha256, artifact_id=result["artifact_id"])
         with patch.object(server, "imports", ImportStore(self.assets)):
             first = server.image_import(**args, filename="input.png").structured_content
@@ -118,6 +138,61 @@ class ArchiveTest(unittest.TestCase):
             self.deny = True
             self.assertIn("error", server.image_import(**args, filename="input.png").structured_content)
             self.assertEqual(sum(r.method == "GET" for r in self.requests), 1)
+
+    def test_saved_receipt_survives_cache_loss_and_rechecks_station(self):
+        original = self.archive()
+        self.assets.remove_local(self.img.artifact_id, PROJECT)
+        with patch.object(server, "tasks", TaskStore(self.tasks.db_path)):
+            self.assertEqual(self.archive(), original)
+            self.version["source"]["run_id"] = "other"
+            self.assertEqual(self.archive()["error"]["code"], "image_archive_mismatch")
+        self.assertEqual(len(self.prepares), 1)
+        self.assertEqual(sum(r.method == "PUT" for r in self.requests), 1)
+
+    def test_lost_put_is_committed_without_resending(self):
+        def lose_put(request):
+            response = self.station(request)
+            if request.method == "PUT":
+                raise httpx.ReadTimeout("lost PUT response")
+            return response
+        with httpx.Client(transport=httpx.MockTransport(lose_put)) as client:
+            with patch.object(server, "authority_client", client):
+                self.assertTrue(self.archive()["error"]["retryable"])
+        with patch.object(server, "tasks", TaskStore(self.tasks.db_path)):
+            self.assertEqual(self.archive()["artifact_id"], "vfa1_" + REF["version_id"])
+        self.assertEqual(sum(r.method == "PUT" for r in self.requests), 1)
+        self.assertEqual(len(self.prepares), 2)
+
+    def test_worker_recovers_archive_without_provider_after_restart(self):
+        from src.queue import TaskQueueManager
+        tid = self.img.metadata["task_id"]
+        self.tasks.update_status(tid, "running", phase="archive_pending")
+        provider = Mock()
+        authorize = Mock(return_value=ACTOR)
+        def manager():
+            return TaskQueueManager(TaskStore(self.tasks.db_path), self.assets, Mock(), Mock(),
+                                    moss_provider=provider, google_authorize=authorize)
+        def client(timeout):
+            return httpx.Client(transport=httpx.MockTransport(self.station))
+        with patch("src.channel_authority.create_client", side_effect=client):
+            self.lose_response = True
+            manager()._finish_moss_archive(tid)
+            self.assertEqual(self.tasks.get(tid).status, "running")
+            self.assertEqual(self.tasks.get(tid).phase, "archive_pending")
+            self.assertTrue(self.committed)
+            queue = manager()
+            queue.tasks.recover_hanging_tasks()
+            self.assertEqual(queue.tasks.get_queued_tasks(), [])
+            self.lose_response = False
+            authorize.side_effect = ValueError("project_access_denied")
+            queue._recover_channel_unknown(self.tasks.get(tid))
+            self.assertEqual(self.tasks.get(tid).status, "running")
+            authorize.side_effect = None
+            queue._recover_channel_unknown(self.tasks.get(tid))
+            self.assertEqual(self.tasks.get(tid).status, "completed")
+            self.assertEqual(self.archive()["artifact_id"], "vfa1_" + REF["version_id"])
+            self.assertEqual(sum(r.method == "PUT" for r in self.requests), 1)
+            provider.generate.assert_not_called()
 
     def test_visible_selected_result_only(self):
         self.assertIn("image.archive_for_video", {t["name"] for t in server.IMAGE_TOOLS_SCHEMA})

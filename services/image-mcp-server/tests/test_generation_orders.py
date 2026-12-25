@@ -25,6 +25,35 @@ class ImageOrderTest(unittest.TestCase):
                                       chatgpt_channel=self.channel, google_authorize=self.authorize)
         self.args = dict(project_id="project-test", idempotency_key="original", prompt="Sky", engine="codex")
 
+    def use_station(self):
+        import httpx
+        import json
+        import os
+        from src.providers.comfyui import new_uuid7
+
+        versions = {}
+
+        def station(request):
+            if request.url.path == "/v2/artifacts/generation-originals":
+                upload = json.loads(request.content)["upload"]
+                key = new_uuid7()
+                versions[key] = dict(**upload, store_id=new_uuid7(), artifact_id=new_uuid7(),
+                                     version_id=new_uuid7(), created_by="user", organization_id="org")
+                return httpx.Response(200, json=dict(upload_id=key))
+            if request.url.path == "/v2/artifacts/media/resolve":
+                fixed = json.loads(request.content)["artifact_id"]
+                return httpx.Response(200, json=next(v for v in versions.values() if "vfa1_"+v["version_id"] == fixed))
+            if request.method == "GET":
+                return httpx.Response(200, json=dict(state="prepared"))
+            if request.method == "PUT":
+                return httpx.Response(200)
+            return httpx.Response(200, json=versions[request.url.path.split("/")[-2]])
+
+        self.enterContext(patch.dict(os.environ, IMAGE_ARTIFACT_SERVICE_URL="https://artifact.test",
+                                     IMAGE_ARTIFACT_SERVICE_TOKEN="t"*40))
+        self.enterContext(patch("src.channel_authority.create_client",
+                               side_effect=lambda timeout: httpx.Client(transport=httpx.MockTransport(station))))
+
     def test_capabilities_follow_configured_adapter_and_operation(self):
         engines = self.queue._build_capabilities(probe_remote=False)["engines"]
         by_name = {item["engine"]: item["order_capabilities"] for item in engines}
@@ -89,6 +118,7 @@ class ImageOrderTest(unittest.TestCase):
         self.assertIsNone(local.order_id)
 
     def test_three_turn_order_keeps_session_and_recovers_only_second(self):
+        self.use_station()
         stream = io.BytesIO()
         Image.new("RGB", (16, 9), "red").save(stream, "PNG")
         data = stream.getvalue(), "image/png"
@@ -167,6 +197,7 @@ class ImageOrderTest(unittest.TestCase):
             self.assertEqual(self.channel.result.call_count, 4)
 
     def test_edit_and_inpaint_pin_sources_before_submit(self):
+        self.use_station()
         from src.queue import TaskJob
         from src.order_media import derivative
         def image(name, size, project="project-test"):
@@ -227,6 +258,7 @@ class ImageOrderTest(unittest.TestCase):
             self.assertEqual(server.image_cancel(started.task_id).structured_content["status"], "completed")
 
     def test_original_explicit_and_protected_by_digest(self):
+        self.use_station()
         from src.queue import TaskJob
         stream = io.BytesIO()
         Image.new("RGB", (12, 12), "red").save(stream, "PNG")
@@ -278,7 +310,7 @@ class ImageOrderTest(unittest.TestCase):
         import httpx
         import json
         import os
-        import uuid
+        from src.providers.comfyui import new_uuid7
         from src.queue import TaskJob
         stream = io.BytesIO()
         Image.new("RGB", (16, 9), "green").save(stream, "PNG")
@@ -288,7 +320,7 @@ class ImageOrderTest(unittest.TestCase):
         self.store.claim_task(task.task_id)
         self.channel.submit.return_value = dict(accepted=True, state="completed", call_id="fixed")
         self.channel.result.return_value = (raw, "image/png")
-        version = dict(store_id=str(uuid.uuid4()), artifact_id=str(uuid.uuid4()), version_id=str(uuid.uuid4()),
+        version = dict(store_id=new_uuid7(), artifact_id=new_uuid7(), version_id=new_uuid7(),
                        created_by="user", organization_id="org")
         uploaded = []
         def station(request):
@@ -297,7 +329,7 @@ class ImageOrderTest(unittest.TestCase):
                 self.assertEqual(body["output_id"], "0")
                 self.assertEqual(body["upload"]["source"]["run_id"], task.order_id)
                 version.update(body["upload"])
-                return httpx.Response(200, json=dict(upload_id=str(uuid.uuid4())))
+                return httpx.Response(200, json=dict(upload_id=new_uuid7()))
             if request.method == "PUT":
                 uploaded.append(request.read())
                 raise httpx.ReadError("lost acknowledgement")

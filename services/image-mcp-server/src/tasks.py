@@ -192,6 +192,15 @@ CREATE TABLE IF NOT EXISTS moss_video_archives (
     write_id TEXT NOT NULL UNIQUE, content_ref TEXT,
     PRIMARY KEY(organization_id, user_id, project_id, task_id)
 );
+CREATE TABLE IF NOT EXISTS image_station_outputs (
+    task_id TEXT NOT NULL, idx INTEGER NOT NULL, project_id TEXT NOT NULL,
+    organization_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL, size INTEGER NOT NULL, mime TEXT NOT NULL,
+    content_ref TEXT NOT NULL, filename TEXT NOT NULL, PRIMARY KEY(task_id, idx)
+);
+CREATE TABLE IF NOT EXISTS moss_upload_attempts (
+    write_id TEXT PRIMARY KEY, upload_id TEXT NOT NULL, artifact_id TEXT NOT NULL, version_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS channel_output_receipts (
     task_id TEXT NOT NULL,
     candidate_index INTEGER NOT NULL CHECK(candidate_index BETWEEN 0 AND 3),
@@ -909,6 +918,45 @@ class TaskStore:
             params["account_id"] = account_id
             params["account_locked"] = bool(params.get("account_locked") or locked)
             conn.execute("UPDATE tasks SET request_params=? WHERE task_id=?", (json.dumps(params), task_id))
+
+    def pin_station_output(self, task, actor, index, digest, size, mime, ref, filename=""):
+        from .providers.comfyui import is_uuid7
+        if (set(ref) != {"store_id", "artifact_id", "version_id"}
+                or not all(is_uuid7(value) and value == value.strip() for value in ref.values())):
+            raise ValueError("artifact_receipt_mismatch")
+        encoded = json.dumps(ref, sort_keys=True, separators=(",", ":"))
+        values = (task.task_id, index, task.project_id, actor["organization_id"], actor["user_id"],
+                  digest, size, mime, encoded, filename)
+        with self._get_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO image_station_outputs VALUES(?,?,?,?,?,?,?,?,?,?)", values)
+            row = db.execute("SELECT * FROM image_station_outputs WHERE task_id=? AND idx=?",
+                             values[:2]).fetchone()
+            if not row or tuple(row) != values:
+                raise ValueError("image_archive_mismatch")
+
+    def station_output(self, task, actor, index):
+        self.ensure_ready()
+        with self._get_conn() as db:
+            row = db.execute("SELECT * FROM image_station_outputs WHERE task_id=? AND idx=?",
+                             (task.task_id, index)).fetchone()
+        if not row:
+            return None
+        if (row["project_id"] != task.project_id or row["organization_id"] != actor["organization_id"]
+                or row["user_id"] != actor["user_id"]):
+            raise ValueError("project_access_denied")
+        return dict(sha256=row["sha256"], size=row["size"], mime=row["mime"], filename=row["filename"],
+                    content_ref=json.loads(row["content_ref"]))
+
+    def mark_moss_attempt(self, write_id, upload_id, artifact_id, version_id):
+        values = (write_id, upload_id, artifact_id, version_id)
+        with self._get_conn() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute("INSERT OR IGNORE INTO moss_upload_attempts VALUES(?,?,?,?)", values)
+            row = db.execute("SELECT * FROM moss_upload_attempts WHERE write_id=?", (write_id,)).fetchone()
+            if not row or tuple(row) != values:
+                raise ValueError("image_archive_mismatch")
+            return changed.rowcount == 1
 
     def moss_archive_write_id(self, actor, task, sha256):
         # Station deduplicates writes by tenant, subject and write_id.

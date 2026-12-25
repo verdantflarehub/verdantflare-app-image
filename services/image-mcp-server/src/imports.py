@@ -14,6 +14,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -191,15 +192,33 @@ class ImportStore:
                 or type(version.get("size")) is not int or not 0 < version["size"] <= MAX_IMAGE_BYTES
                 or not all(UUID7.fullmatch(str(version.get(k))) for k in ("store_id", "artifact_id"))):
             raise ValueError("station_reference_mismatch")
-        native = "art-" + hashlib.sha256(f"station\0{project}\0{artifact_id}".encode()).hexdigest()[:16]
+        scope = (actor["organization_id"], actor["user_id"], project, artifact_id)
+        native = "art-" + hashlib.sha256("\0".join(("station", *scope)).encode()).hexdigest()[:16]
+
+        def cached_path(asset):
+            if (asset.sha256 != digest or asset.size_bytes != version["size"] or asset.media_type != mime
+                    or asset.metadata.get("station_id") != artifact_id or asset.project_id != project
+                    or asset.artifact_id != native or asset.metadata.get("origin") != "station"):
+                raise ValueError("station_reference_mismatch")
+            require_filename(asset.filename)
+            path = self.artifacts.content_path(asset)
+            if path.is_symlink():
+                raise ValueError("station_reference_mismatch")
+            return path
+
         recheck()
         try:
             asset = self.artifacts.get(native, project)
-        except ArtifactNotFound:
-            query = {k: version[k] for k in ("store_id", "artifact_id")}
-            url = base + "/v2/artifacts/" + version["version_id"] + "/content"
+            path = cached_path(asset)
+            if path.stat().st_size != asset.size_bytes or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                asset = None
+        except (ArtifactNotFound, FileNotFoundError):
+            asset = None
+        if asset is None:
+            headers = {**headers, "X-Request-Id": new_uuid7()}
+            url = base + "/v2/artifacts/media/" + artifact_id + "/content"
             data = bytearray()
-            with client.stream("GET", url, params=query, headers=headers, follow_redirects=False, timeout=45) as raw:
+            with client.stream("GET", url, headers=headers, follow_redirects=False, timeout=45) as raw:
                 raw.raise_for_status()
                 if raw.headers.get("content-encoding", "identity") != "identity":
                     raise ValueError("station_reference_mismatch")
@@ -218,11 +237,18 @@ class ImportStore:
                     asset = self.artifacts.create_from_bytes(
                         project_id=project, filename=filename, data=bytes(data), media_type=mime, artifact_id=native,
                         metadata={"origin": "station", "station_id": artifact_id, "operation": "image.import", **media})
-        if (asset.sha256 != digest or asset.size_bytes != version["size"] or asset.media_type != mime
-                or asset.metadata.get("station_id") != artifact_id or asset.project_id != project):
-            raise ValueError("station_reference_mismatch")
-        path = self.artifacts.content_path(asset)
-        if path.is_symlink() or path.stat().st_size != asset.size_bytes:
+                else:
+                    path = cached_path(asset)
+                    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+                    temp = Path(stream.name)
+                    try:
+                        with stream:
+                            stream.write(data)
+                        os.replace(temp, path)
+                    finally:
+                        temp.unlink(missing_ok=True)
+        path = cached_path(asset)
+        if path.stat().st_size != asset.size_bytes:
             raise ValueError("station_reference_mismatch")
         content = path.read_bytes()
         if hashlib.sha256(content).hexdigest() != digest:

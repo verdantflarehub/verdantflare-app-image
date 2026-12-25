@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import os
+import sqlite3
 import time
 import hashlib
 import json
@@ -16,7 +17,7 @@ from typing import Any, Callable, Coroutine
 
 import httpx
 
-from .artifacts import ArtifactStore
+from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore
 from .gpu_lease import GpuCoordinator, K8sApi, LeaseBusy, SchedulerError, SchedulerLeaseClient
 from .providers.codex import CodexProvider, DEFAULT_IMAGE_MODEL
 from .providers.gemini import (
@@ -413,7 +414,9 @@ class TaskQueueManager:
                             params.update(width=image.width, height=image.height)
                 normalized = self.moss_provider.normalize(params)
                 normalized["channel_authority"] = authority
-            elif os.getenv("IMAGEMOSS_OPERATOR_MCP_URL", "").strip():
+            elif (os.getenv("IMAGEMOSS_OPERATOR_MCP_URL", "").strip()
+                  or os.getenv("IMAGE_ARTIFACT_SERVICE_URL") or os.getenv("IMAGE_ARTIFACT_SERVICE_TOKEN")
+                  or os.getenv("IMAGE_PROJECT_SERVICE_URL")):
                 if self.google_authorize is None:
                     raise ValueError("project_authorization_not_configured")
                 normalized["channel_authority"] = self.google_authorize(project_id, None)
@@ -1031,7 +1034,16 @@ class TaskQueueManager:
                     elif job.engine == "grok":
                         await loop.run_in_executor(self._exec_pool, self._execute_grok, job)
                     elif job.engine == "moss-image":
+                        actor = job.params.get("channel_authority")
+                        if (not actor or not self.google_authorize or not os.getenv("IMAGE_ARTIFACT_SERVICE_URL")
+                                or not os.getenv("IMAGE_ARTIFACT_SERVICE_TOKEN")
+                                or await loop.run_in_executor(self._exec_pool, self.google_authorize,
+                                                              job.project_id, actor) != actor):
+                            raise ValueError("image_archive_unavailable")
                         await loop.run_in_executor(self._exec_pool, self._execute_moss, job)
+                        # The GPU has settled. Only the original archive may be retried.
+                        await loop.run_in_executor(self._exec_pool, self._finish_moss_archive, job.task_id)
+                        continue
                     elif job.engine == "comfyui":
                         await loop.run_in_executor(self._exec_pool, self._execute_comfyui, job)
                     elif job.engine == "image-sr":
@@ -1421,6 +1433,10 @@ class TaskQueueManager:
         high_freq_targets: list[TaskRecord] = []
         low_freq_targets: list[TaskRecord] = []
         for record in records:
+            if record.engine == "moss-image" and record.phase == "archive_pending":
+                if run_low_freq:
+                    low_freq_targets.append(record)
+                continue
             runtime = record.request_params.get('channel_runtime')
             if runtime not in {'google-channel-v1', 'grok-channel-v1', 'chatgpt-channel-v1', 'apimart-channel-v1', google_flow.RUNTIME, midjourney.RUNTIME}:
                 continue
@@ -1481,6 +1497,9 @@ class TaskQueueManager:
                     print(f"[TaskQueue] _collect_channels 巡检异常: {exc!r}", flush=True)
 
     def _recover_channel_unknown(self, rec: TaskRecord) -> None:
+        if rec.engine == "moss-image" and rec.phase == "archive_pending":
+            self._track_recovery(rec.task_id, lambda: self._finish_moss_archive(rec.task_id))
+            return
         self._track_recovery(rec.task_id, lambda: self._recover_channel_task(rec))
 
     def _track_recovery(self, task_id: str, recover: Callable[[], None]) -> None:
@@ -1761,7 +1780,12 @@ class TaskQueueManager:
                     except Exception:
                         reused = None
 
+                from .order_media import derivative, publish_original
+                record = self.tasks.get(task_id)
                 if reused is not None:
+                    ref = publish_original(self.tasks, record, idx, img_data, img_mime, img_sha)
+                    if ref and reused.metadata.get("content_ref") not in (None, ref):
+                        raise ValueError("original_conflict")
                     art_rec = reused
                 else:
                     art_meta = {
@@ -1770,13 +1794,11 @@ class TaskQueueManager:
                         "task_id": task_id,
                         **channel_meta,
                     }
-                    from .order_media import derivative, publish_original
                     from PIL import Image
                     import io
                     with Image.open(io.BytesIO(img_data)) as image:
                         image.load()
                         art_meta.update(width=image.width, height=image.height)
-                        record = self.tasks.get(task_id)
                         art_meta.update(derivative(record.request_params, image.width, image.height))
                     ref = publish_original(self.tasks, record, idx, img_data, img_mime, img_sha)
                     if ref:
@@ -2350,6 +2372,37 @@ class TaskQueueManager:
             except Exception:
                 pass
 
+    def _finish_moss_archive(self, task_id):
+        from .channel_authority import create_client
+        from .video_archive import publish
+
+        task = self.tasks.get(task_id)
+        if task.status != "running" or task.phase != "archive_pending" or task.engine != "moss-image":
+            return
+        actor = task.request_params.get("channel_authority")
+        if not actor or not self.google_authorize:
+            return
+
+        def recheck():
+            current = self.tasks.get(task_id)
+            if (current.status != "running" or current.phase != "archive_pending"
+                    or current.artifact_id != task.artifact_id or current.project_id != task.project_id
+                    or self.google_authorize(task.project_id, actor) != actor):
+                raise ValueError("project_access_denied")
+
+        try:
+            recheck()
+            pinned = self.tasks.station_output(task, actor, 0)
+            digest = pinned["sha256"] if pinned else self.artifacts.get(task.artifact_id, task.project_id).sha256
+            with create_client(45) as client:
+                publish(client, self.tasks, self.artifacts, task, digest, actor, recheck)
+            recheck()
+        except (ValueError, OSError, sqlite3.Error, httpx.HTTPError, ArtifactError, ArtifactNotFound):
+            # Preserve the native result and write ID. The collector never
+            # calls the provider for this phase, even after a restart.
+            return
+        self.tasks.update_status(task_id, "completed", expected_status="running", error="", phase="completed")
+
     def _execute_moss_operator(self, job: TaskJob, url: str) -> None:
         authority = job.params.get("channel_authority")
         if not isinstance(authority, dict) or self.google_authorize is None:
@@ -2399,9 +2452,9 @@ class TaskQueueManager:
             raise RuntimeError("MOSS_OUTPUT_MISMATCH")
         record = self.artifacts.create_from_bytes(
             project_id=job.project_id, artifact_id=artifact_id, filename=filename,
-            data=image, metadata=data["metadata"],
+            data=image, metadata={**data["metadata"], "engine": "moss-image", "task_id": job.task_id},
         )
-        self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id, phase="completed")
+        self.tasks.update_status(job.task_id, "running", artifact_id=record.artifact_id, phase="archive_pending", expected_status="running")
 
     def _execute_moss(self, job: TaskJob) -> None:
         url = os.getenv("IMAGEMOSS_OPERATOR_MCP_URL", "").strip()
@@ -2562,7 +2615,7 @@ class TaskQueueManager:
                         and reclaim_proof.get("token_sealed") is True
                     )
                 )
-                meta["task_id"] = job.task_id
+                meta.update(task_id=job.task_id, engine="moss-image")
                 if ref_ids and scene_edit:
                     meta.update(
                         {
@@ -2597,7 +2650,8 @@ class TaskQueueManager:
                     job.task_id,
                     "running",
                     artifact_id=record.artifact_id,
-                    phase="completed",
+                    phase="archive_pending",
+                    expected_status="running",
                 )
             finally:
                 if self.moss_gpu.enabled:

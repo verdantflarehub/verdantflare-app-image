@@ -78,16 +78,37 @@ def publish_original(tasks, task, index, data, mime, digest):
     from .providers.comfyui import new_uuid7
     url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN", "")
-    if not task.order_id or not (url or token):
+    if not task.order_id:
         return None
     if not url or not token:
         raise ValueError("artifact_service_unavailable")
     actor = task.request_params["channel_authority"]
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("original_conflict")
+    pinned = tasks.station_output(task, actor, index)
+    if pinned:
+        if (pinned["sha256"], pinned["size"], pinned["mime"]) != (digest, len(data), mime):
+            raise ValueError("original_conflict")
+        ref = pinned["content_ref"]
+        headers = {"Authorization": "Bearer "+token, "X-Project-Id": task.project_id,
+                   "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
+                   "X-Request-Id": new_uuid7()}
+        with create_client(45) as client:
+            version = client.post(url+"/v2/artifacts/media/resolve", headers=headers, follow_redirects=False,
+                                  json=dict(project_id=task.project_id, artifact_id="vfa1_"+ref["version_id"])
+                                  ).raise_for_status().json()
+        expected = dict(**ref, sha256=digest, size=len(data), mime=mime, created_by=actor["user_id"],
+                        organization_id=actor["organization_id"])
+        source = version.get("source") or {}
+        if (any(version.get(k) != v for k, v in expected.items()) or source.get("run_id") != task.order_id
+                or source.get("project_id") != task.project_id or source.get("service_id") != "image"):
+            raise ValueError("artifact_receipt_mismatch")
+        return ref
     with tasks._get_conn() as db:
         db.execute("INSERT OR IGNORE INTO image_originals(task_id,idx,sha256,write_id) VALUES(?,?,?,?)",
                    (task.task_id, index, digest, new_uuid7()))
         row = db.execute("SELECT * FROM image_originals WHERE task_id=? AND idx=?", (task.task_id, index)).fetchone()
-    if row["sha256"] != digest or hashlib.sha256(data).hexdigest() != digest:
+    if row["sha256"] != digest:
         raise ValueError("original_conflict")
     source = dict(kind="task_output", service_id="image", project_id=task.project_id,
                   run_id=task.order_id, task_id=row["write_id"])
@@ -123,7 +144,9 @@ def publish_original(tasks, task, index, data, mime, digest):
                         organization_id=actor["organization_id"], created_by=actor["user_id"])
         if any(version.get(k) != v for k, v in expected.items()):
             raise ValueError("artifact_receipt_mismatch")
-        return {k: str(uuid.UUID(version[k])) for k in ("store_id", "artifact_id", "version_id")}
+        ref = {k: str(uuid.UUID(version[k])) for k in ("store_id", "artifact_id", "version_id")}
+        tasks.pin_station_output(task, actor, index, digest, len(data), mime, ref)
+        return ref
 
 
 def original_path(tasks, task_id, index, digest):
