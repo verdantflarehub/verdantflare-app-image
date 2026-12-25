@@ -83,7 +83,7 @@ from .style_api import ImageServer, StyleAPI
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
 from .providers.google_flow import FlowChannel
-from .providers.midjourney import MidjourneyChannel
+from .providers.midjourney import ImageWeightError, MidjourneyChannel
 from .providers.channel import ImageChannel
 from .channel_discovery_client import ChannelDiscoveryClient
 
@@ -184,7 +184,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "weird": {"type": "integer", "description": "Midjourney --weird [0, 3000] (apimart)"},
                 "style_references": {"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":False,"required":["artifact_id","weight"],"properties":{"artifact_id":{"type":"string","pattern":"^art-[0-9a-f]{16}$"},"weight":{"type":"integer","minimum":1,"maximum":100}}}},
             "sref": {"type": "string", "description": "Midjourney --sref HTTPS URL, numeric style code, or 'random' (apimart)"},
-                "iw": {"type": "number", "minimum": 0, "maximum": 3, "description": "APIMart image weight, Niji 8 maximum 2"},
+                "iw": {"type": "number", "minimum": 0, "maximum": 3, "description": "Image weight for midjourney V9 generation with image prompts (default 1), or APIMart (Niji 8 maximum 2)"},
                 "sw": {"type": "integer", "description": "Midjourney --sw [0, 1000] style weight (apimart)"},
                 "cref": {"type": "string", "description": "Midjourney --cref HTTPS character reference URL (apimart, non-Niji 8)"},
                 "cw": {"type": "integer", "description": "Midjourney --cw [0, 100] character weight (apimart, non-Niji 8)"},
@@ -1065,6 +1065,9 @@ async def image_generate(
     except ValueError as exc:
         if str(exc) in _STOPPED_CHANNEL_CODES:
             return _channel_stopped_result(engine, str(exc))
+        if isinstance(exc, ImageWeightError):
+            return _result({"status": "failed", "channel": "midjourney", "code": "invalid_parameter",
+                            "error": {"field": "iw", "message": str(exc), "retryable": False}}, is_error=True)
         raise
     turn = _order_turn.get()
     if turn:

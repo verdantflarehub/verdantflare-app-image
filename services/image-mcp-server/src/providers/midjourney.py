@@ -100,6 +100,14 @@ def selection_hashes(store, project, p):
     return hashes
 
 
+class ImageWeightError(ValueError):
+    """Safe to return to the caller without exposing request contents."""
+
+
+def image_weight_schema(cap):
+    return (cap.get("parameter_schema") or {}).get("properties", {}).get("iw")
+
+
 def normalize(params):
     p = dict(params)
     if p.get("action") not in ("generate", "edit", "inpaint") or p.get("upscale") is not None:
@@ -110,7 +118,7 @@ def normalize(params):
         raise ValueError("unsupported_parameter")
     allowed = {
         "model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "thinking",
-        "seed", "stylize", "chaos", "weird", "sref", "sw", "negative_prompt",
+        "seed", "iw", "stylize", "chaos", "weird", "sref", "sw", "negative_prompt",
         "personalize", "stealth", "source_artifact_id", "reference_artifact_ids",
         "resolution", "quality", "channel_account_id", "budget_limit", "budget_unit",
         "resubmit_of", "style_references", "edit_add",
@@ -150,6 +158,13 @@ def normalize(params):
     explicit_speed = p.get("speed") is not None
     if not p.get("model"):
         p["model"] = "midjourney-v8.2" if p["action"] in ("edit", "inpaint") else DEFAULT_MIDJOURNEY_MODEL
+    if "iw" in p:
+        if p["model"] != "midjourney-v9" or p["action"] != "generate":
+            raise ImageWeightError("midjourney iw requires V9 generation")
+        if type(p["iw"]) not in (int, float) or not 0 <= p["iw"] <= 3:
+            raise ImageWeightError("midjourney iw must be a number between 0 and 3")
+        if not input_ids:
+            raise ImageWeightError("midjourney iw requires an image prompt (reference_artifact_ids)")
     if select:
         if p["model"] != "midjourney-v8.2" or p.get("style_references"):
             raise ValueError("capability_not_supported")
@@ -233,6 +248,8 @@ class MidjourneyChannel(ImageChannel):
     def check(self, project, actor, params):
         value = self.document(actor)
         cap = next((c for c in value["capabilities"] if c.get("capability_id") == params["capability_id"] and c.get("model_id") == params["model"]), {})
+        if params.get("iw") is not None and not image_weight_schema(cap):
+            raise ImageWeightError("midjourney channel does not advertise iw support for V9 generation")
         if params.get("action") == "inpaint" and cap.get("operation") != "image.inpaint":
             raise ValueError("capability_not_supported")
         if cap.get("execution_state") == "enabled":
@@ -307,7 +324,7 @@ class MidjourneyChannel(ImageChannel):
                 self.check(job.project_id, actor, params)
                 parameters = {
                     k: params[k]
-                    for k in ("prompt", "speed", "stylize", "chaos", "weird", "seed", "hd", "raw", "thinking", "stealth")
+                    for k in ("prompt", "speed", "iw", "stylize", "chaos", "weird", "seed", "hd", "raw", "thinking", "stealth")
                     if params.get(k) is not None
                 }
                 if styles:

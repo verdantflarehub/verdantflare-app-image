@@ -750,6 +750,8 @@ class TaskQueueManager:
                                   and c.get("execution_state") == "adapter_connected_unverified" for c in caps)):
                         entry["reference_selection"] = "validation_only"
                 if checked and len(generate) == 1:
+                    if mid == "midjourney-v9":
+                        entry["iw"] = midjourney.image_weight_schema(generate[0]) or {"supported": False}
                     # Only native MJ, not the similarly named APIMart route.
                     entry.update(modes=["generate"], readiness="ready", native_candidates=4,
                                  budget_unit="gpu_minutes", speeds=["relax"],

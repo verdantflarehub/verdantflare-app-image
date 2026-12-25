@@ -252,6 +252,65 @@ class MidjourneyTests(unittest.TestCase):
             self.create(manager)
         manager.apimart_channel.submit.assert_not_called()
 
+    def test_v9_image_weight_submission(self):
+        import asyncio
+        import base64
+        from src import server
+
+        manager = self.manager()
+        ref = manager.artifacts.create_from_bytes(self.project, "ref.png", self.raw[1], "image/png")
+        schema = dict(type="number", minimum=0, maximum=3, default=1)
+        cap = dict(capability_id="mj.v9.generate", model_id="midjourney-v9", execution_state="enabled",
+                   parameter_schema={"properties": {"iw": schema}})
+        sent = []
+
+        def handle(req):
+            if req.url.path == "/v1/capabilities":
+                return httpx.Response(200, json=dict(schema_version=1, channel_id="midjourney", capabilities=[cap]))
+            self.assertEqual(req.url.path, "/v1/calls")
+            sent.append(json.loads(req.content))
+            return httpx.Response(200, json=dict(schema_version=1, call_id="call_abcdef", account_id="default",
+                                                accepted=True, state="running"))
+
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client), \
+                patch.object(server, "queue_manager", manager), patch.object(server, "tasks", manager.tasks):
+            args = dict(engine="midjourney", project_id=self.project, model="midjourney-v9", prompt="portrait",
+                        reference_artifact_ids=[ref.artifact_id], aspect_ratio="16:9", stylize=50, raw=True,
+                        hd=True, wait_seconds=0, budget_limit="0", budget_unit="gpu_minutes")
+            for iw in (None, 0, 1.25, 3):
+                asyncio.run(server.image_create(**args, iw=iw, idempotency_key=f"weight-{iw}"))
+                job = manager._queue.get_nowait()
+                manager.tasks.claim_task(job.task_id)
+                manager._execute_channel(job)
+                body = sent[-1]
+                self.assertEqual(body["capability_id"], "mj.v9.generate")
+                self.assertEqual(body["inputs"], [dict(role="image_prompt", ordinal=0, mime="image/png",
+                                                        bytes=base64.b64encode(self.raw[1]).decode())])
+                expected = dict(prompt="portrait", ar="16:9", stylize=50, raw=True, hd=True)
+                if iw is not None:
+                    expected["iw"] = iw
+                self.assertEqual(body["parameters"], expected)
+            with patch.object(self.channel, "capabilities"):
+                engines = manager._build_capabilities(probe_remote=True)["engines"]
+                models = next(e["model_catalog"] for e in engines if e["engine"] == "midjourney")
+                self.assertEqual(next(m["iw"] for m in models if m["model_id"] == "midjourney-v9"), schema)
+            cap.pop("parameter_schema")
+            for iw in (-1, 3.01, 3):
+                result = asyncio.run(server.image_create(**args, iw=iw, idempotency_key=f"invalid-{iw}"))
+                wire = result.model_dump(by_alias=True)
+                self.assertTrue(wire["isError"])
+                self.assertEqual(wire["structuredContent"]["error"]["field"], "iw")
+            self.assertTrue(manager._queue.empty())
+            self.assertEqual(len(sent), 4)
+
+    def test_iw_requires_v9_image_prompt(self):
+        for extra in ({}, {"reference_artifact_ids": [" "]}, {"style_references": [{"weight": 50}]},
+                      {"model": "midjourney-v8.2", "reference_artifact_ids": ["ref"]}):
+            with self.assertRaisesRegex(ValueError, "midjourney iw"):
+                normalize(dict(prompt="portrait", action="generate", iw=3, **extra))
+        with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+            normalize(dict(prompt="portrait --iw 3", action="generate", reference_artifact_ids=["ref"]))
+
     def test_public_create_transmits_gpu_minutes_and_account(self):
         import asyncio
         from src import server
