@@ -1,0 +1,80 @@
+import asyncio
+import json
+from unittest.mock import Mock, patch
+
+from src import server
+from src.budget import LIMITS
+from src.providers.channel import ChannelUnavailable
+
+
+def call(tool, **args):
+    reply = asyncio.run(server.mcp.call_tool("image.budget", {"tool": tool, "arguments": args}))
+    return reply.structured_content
+
+
+def test_read_only_midjourney_budget():
+    channel = Mock()
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "midjourney_channel", channel),
+          patch.object(server.tasks, "create") as create,
+          patch.object(server.queue_manager, "enqueue") as enqueue):
+        for speed, amount in [("relax", "0"), ("fast", None), ("turbo", "2.75")]:
+            channel._request.return_value = dict(unit="gpu_minutes", speed=speed, amount=amount)
+            result = call("image.create", engine="midjourney", project_id="p", prompt="secret", speed=speed)
+            assert result["status"] == ("estimated" if amount is not None else "unknown")
+            assert result["points"] is None
+            assert result["items"] == [dict(source="midjourney", unit="gpu_minutes", amount=amount)]
+            assert "secret" not in json.dumps(result)
+            channel._request.assert_called_with("POST", "/v1/budget", "org", {
+                "model_id": "midjourney-v9", "capability_id": "mj.v9.generate", "speed": speed}, timeout=3)
+        channel._request.side_effect = ChannelUnavailable("offline")
+        result = call("image.create", engine="midjourney", project_id="p", prompt="secret")
+        assert result["status"] == "unknown"
+        assert "speed" not in channel._request.call_args.args[3]
+        create.assert_not_called()
+        enqueue.assert_not_called()
+        channel.submit.assert_not_called()
+
+
+def test_proxy_set_and_free():
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "apimart_channel", None)):
+        result = call("image.create", model="midjourney-v9", project_id="p", prompt="secret")
+        assert result["items"] == [dict(source="apimart", unit="USD", amount=None)]
+        result = call("image.create_set", project_id="p", prompts=["abc", "def"])
+        assert result["basis"]["count"] == 2
+        assert result["status"] == "unknown"
+    assert call("image.capabilities")["status"] == "free"
+
+
+def test_proxy_usd_by_speed():
+    channel = Mock()
+    channel._request.return_value = dict(unit="USD", amount="0.112", count=1, speed="turbo")
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "apimart_channel", channel)):
+        result = call("image.create", model="midjourney-v9", project_id="p", prompt="secret", speed="turbo")
+        assert result["items"] == [dict(source="apimart", unit="USD", amount="0.112")]
+        channel._request.assert_called_once_with("POST", "/v1/budget", "org", {
+            "model_id": "midjourney-v9", "count": 1, "speed": "turbo", "action": "generate"}, timeout=3)
+
+
+def test_budget_failures():
+    assert call("video.create")["error"]["code"] == "tool_not_found"
+    assert call("image.budget")["error"]["code"] == "tool_not_found"
+    assert call("image.create")["error"]["field"] == "arguments.prompt"
+    with patch.object(server, "authorize", side_effect=ValueError("private")):
+        result = call("image.create", project_id="p", prompt="private")
+        assert result == {"error": {"code": "project_access_denied"}}
+    for key in LIMITS:
+        assert call("image.create", **{key: None})["error"]["field"] == key
+        reply = asyncio.run(server.mcp.call_tool("image.create", {key: "1"}))
+        assert reply.is_error and reply.structured_content["error"]["field"] == key
+
+
+def test_discovery():
+    for entry in server.IMAGE_TOOLS_SCHEMA:
+        assert not set(LIMITS).intersection(entry["inputSchema"]["properties"])
+    tools = asyncio.run(server.mcp.list_tools())
+    assert "image.budget" in {tool.name for tool in tools}
+    for tool in tools:
+        assert not set(LIMITS).intersection(tool.input_schema["properties"])

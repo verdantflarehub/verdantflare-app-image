@@ -34,7 +34,7 @@ class _DelayedChannel:
         self.recover_calls: list[str] = []
         self.recover_complete: set[str] = set()
 
-    def submit(self, organization, task_id, operation_id, model_id, payload, account_id=None, budget_limit=None):
+    def submit(self, organization, task_id, operation_id, model_id, payload, account_id=None):
         if self.on_start is not None:
             self.on_start(task_id)
         time.sleep(self.delay_seconds)
@@ -70,6 +70,8 @@ class _DelayedChannel:
 
 class TestT31ImagePerfHardening(unittest.TestCase):
     def setUp(self) -> None:
+        from tests.local_archive import install_station
+        install_station(self, {"organization_id": "org-1", "user_id": "user-1"})
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         tasks_mod.reset_ready_cache()

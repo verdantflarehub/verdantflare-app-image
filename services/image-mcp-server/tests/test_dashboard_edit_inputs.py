@@ -20,6 +20,8 @@ from src.tasks import TaskStore
 
 class DashboardEditInputsTests(unittest.TestCase):
     def setUp(self):
+        from tests.local_archive import install_station
+        install_station(self, {"organization_id": "org", "user_id": "user"})
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -47,8 +49,7 @@ class DashboardEditInputsTests(unittest.TestCase):
         self.body = {'project_id': 'project-test', 'idempotency_key': 'operation',
             'prompt': 'Preserve the scene outside the edit region', 'engine': 'codex',
             'action': 'edit', 'source_artifact_id': self.ids[0],
-            'reference_artifact_ids': self.ids[1:3], 'mask_artifact_id': self.ids[3],
-            'budget_limit': '1'}
+            'reference_artifact_ids': self.ids[1:3], 'mask_artifact_id': self.ids[3]}
 
     def post(self, **changes):
         return self.client.post('/api/tasks', json=self.body | changes,
@@ -69,6 +70,12 @@ class DashboardEditInputsTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(payload['mask']['data']), self.raw[3])
         self.assertEqual([base64.b64decode(x['data']) for x in payload['images']], self.raw[:3])
         self.assertEqual(self.tasks.get(record.task_id).status, 'completed')
+
+    def test_old_ceiling_rejected_before_queue(self):
+        response = self.post(price_ceiling="1")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json()["field"], "price_ceiling")
+        self.queue.enqueue.assert_not_called()
 
     def test_unsupported_mask_rejected_before_task_creation(self):
         create = Mock(wraps=self.tasks.create)

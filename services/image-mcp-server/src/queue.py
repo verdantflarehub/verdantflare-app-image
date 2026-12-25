@@ -372,6 +372,9 @@ class TaskQueueManager:
         return normalized
 
     def _prepare_request(self, engine, project_id, params):
+        from .budget import obsolete
+        if obsolete(params):
+            raise ValueError("unsupported_parameter")
         if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow", "image-sr", "midjourney"}:
             raise ValueError("unsupported_engine")
         params = dict(params)
@@ -463,21 +466,11 @@ class TaskQueueManager:
             if self.google_authorize is None:
                 raise ValueError('project_authorization_not_configured')
             import uuid
-            from decimal import Decimal, InvalidOperation
             if params.get('channel_account_id') is not None:
                 params['channel_account_id'] = str(uuid.UUID(params['channel_account_id']))
-            ceiling = params.get('budget_limit')
-            try:
-                if not isinstance(ceiling, str) or len(ceiling) > 32:
-                    raise ValueError('invalid_budget_limit')
-                amount = Decimal(ceiling)
-                if not amount.is_finite() or amount <= 0 or amount > Decimal('1000000'):
-                    raise ValueError('invalid_budget_limit')
-            except InvalidOperation:
-                raise ValueError('invalid_budget_limit') from None
             params['channel_authority'] = self.google_authorize(project_id, None)
             params['channel_runtime'] = {'gemini': 'google-channel-v1', 'grok': 'grok-channel-v1', 'codex': 'chatgpt-channel-v1', 'apimart': 'apimart-channel-v1'}[engine]
-        elif params.get('channel_account_id') is not None or params.get('budget_limit') is not None:
+        elif params.get('channel_account_id') is not None:
             raise ValueError('channel_parameters_not_supported')
         if engine in ("grok", "apimart"):
             return params
@@ -633,8 +626,6 @@ class TaskQueueManager:
                 engine.update(channel=name, adapter_version=name + '-channel-v1',
                     accepts_reference_artifacts=engine['engine'] != 'grok',
                     account_selection='explicit_or_configured_default',
-                    budget_limit_required=True, budget_currency='USD',
-                    budget_limit_kind='reservation_ceiling',
                     project_write_authorization_required=True)
                 if engine['engine'] == 'gemini' and remote_google is not None:
                     try:
@@ -762,7 +753,7 @@ class TaskQueueManager:
                         entry["iw"] = midjourney.image_weight_schema(generate[0]) or {"supported": False}
                     # Only native MJ, not the similarly named APIMart route.
                     entry.update(modes=["generate"], readiness="ready", native_candidates=4,
-                                 budget_unit="gpu_minutes", speeds=["relax"],
+                                 speeds=["relax"],
                                  aspect_ratios=list(APIMART_ASPECT_RATIOS))
                 mj_catalog.append(entry)
         engines.append(dict(engine="midjourney", channel="midjourney", channel_name="Midjourney",
@@ -770,7 +761,7 @@ class TaskQueueManager:
                             model_catalog=mj_catalog, adapter_version=midjourney.RUNTIME,
                             enabled=any(c["execution_state"] == "enabled" for c in mj_catalog),
                             configured=self.midjourney_channel is not None,
-                            budget_unit="gpu_minutes", project_write_authorization_required=True))
+                            project_write_authorization_required=True))
         moss_cap = dict(self.moss_provider.capability())
         sr_cap = dict(self.sr_provider.capability())
         upscale_cap = dict(self.sr_provider.upscale_capability(probe_remote=probe_remote))
@@ -1359,12 +1350,14 @@ class TaskQueueManager:
                             raise ValueError('source_integrity_failed')
                         payload['mask'] = {'mime_type': mask.media_type, 'data': base64.b64encode(data).decode()}
                 self._check_channel_discovery(job.engine, effective_action, channel)
+                if {"budget_limit", "budget_unit", "price_ceiling"} & job.params.keys():
+                    raise ValueError("unsupported_parameter")
                 if not self.tasks.channel_intent(job.task_id):
                     return
                 result = channel.submit(organization, job.task_id, job.task_id,
                     job.params.get('model') or (DEFAULT_IMAGE_MODEL if is_chatgpt else DEFAULT_APIMART_MODEL if runtime == 'apimart-channel-v1' else DEFAULT_GEMINI_MODEL),
                     payload,
-                    job.params.get('channel_account_id'), job.params.get('budget_limit'))
+                    job.params.get('channel_account_id'))
             if result.get("call_id"):
                 self.tasks.record_channel_call_meta(job.task_id, self._extract_channel_meta(result["call_id"], result))
             if is_chatgpt and isinstance(result, dict) and 'concurrent_limit' in result:

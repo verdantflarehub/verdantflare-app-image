@@ -117,7 +117,7 @@ class ImageOrderTest(unittest.TestCase):
             self.assertTrue(self.queue._queue.empty())
 
     def test_identity_and_submission_are_fenced(self):
-        params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate", budget_limit="1"))
+        params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate"))
         task = self.store.create("project-test", "key", "codex", params)
         self.assertTrue(task.order_id.startswith("image_order_"))
         self.assertTrue(self.store.claim_task(task.task_id))
@@ -128,7 +128,7 @@ class ImageOrderTest(unittest.TestCase):
             self.store.record_channel_call_meta(task.task_id, dict(channel_call_id="second"))
         self.assertEqual(self.store.create("project-test", "key", "codex", params).order_id, task.order_id)
         with self.assertRaises(TaskConflict):
-            self.store.create("project-test", "key", "codex", dict(params, budget_limit="2"))
+            self.store.create("project-test", "key", "codex", dict(params, prompt="Changed"))
         local = self.store.create("project-test", "other", "image-sr", dict(action="upscale"))
         self.assertIsNone(local.order_id)
 
@@ -224,7 +224,7 @@ class ImageOrderTest(unittest.TestCase):
         bad = image("bad.png", (11, 9))
         other = image("other.png", (12, 9), "other-project")
         mask = image("mask.png", (12, 9))
-        inputs = dict(prompt="Sky", action="inpaint", budget_limit="1", source_artifact_id=original.artifact_id)
+        inputs = dict(prompt="Sky", action="inpaint", source_artifact_id=original.artifact_id)
         for invalid, reason in [(bad, "mask_size_mismatch"), (other, "source_unavailable")]:
             with self.assertRaisesRegex(ValueError, reason):
                 self.queue.prepare("codex", "project-test", dict(inputs, mask_artifact_id=invalid.artifact_id))
@@ -254,7 +254,7 @@ class ImageOrderTest(unittest.TestCase):
         intent = dict(prompts=["a", "b", "c"], actor=actor)
         group = self.store.open_set("project-test", "group", intent, None)
         def member(index):
-            params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate", budget_limit="1"))
+            params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate"))
             params.update(order_set=dict(order_id=group["order_id"], index=index, total=3), session_id=group["session_id"])
             return self.store.create("project-test", f"group-{index:02d}", "codex", params)
         started = member(1)
@@ -280,7 +280,7 @@ class ImageOrderTest(unittest.TestCase):
         Image.new("RGB", (12, 12), "red").save(stream, "PNG")
         raw = stream.getvalue()
         params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate",
-                                    aspect_ratio="16:9", budget_limit="1"))
+                                    aspect_ratio="16:9"))
         task = self.store.create("project-test", "original", "codex", params)
         self.store.claim_task(task.task_id)
         self.channel.submit.return_value = dict(accepted=True, state="completed", call_id="call")
@@ -360,7 +360,7 @@ class ImageOrderTest(unittest.TestCase):
         stream = io.BytesIO()
         Image.new("RGB", (16, 9), "green").save(stream, "PNG")
         raw = stream.getvalue()
-        params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate", budget_limit="1"))
+        params = self.queue.prepare("codex", "project-test", dict(prompt="Sky", action="generate"))
         task = self.store.create("project-test", "handoff", "codex", params)
         self.store.claim_task(task.task_id)
         self.channel.submit.return_value = dict(accepted=True, state="completed", call_id="fixed")
@@ -398,15 +398,15 @@ class ImageOrderTest(unittest.TestCase):
     def test_cleanup_failed_deletes_pure_order_failures_and_retains_recoverable_orders(self):
         from src.tasks import TaskNotFound
 
-        pure_params = self.queue.prepare("codex", "project-test", dict(prompt="Pure fail", action="generate", budget_limit="1"))
+        pure_params = self.queue.prepare("codex", "project-test", dict(prompt="Pure fail", action="generate"))
         pure_fail = self.store.create("project-test", "pure-fail-key", "codex", pure_params)
         self.store.update_status(pure_fail.task_id, "failed", error="upstream_failed", phase="failed")
 
-        collect_params = self.queue.prepare("codex", "project-test", dict(prompt="Collect fail", action="generate", budget_limit="1"))
+        collect_params = self.queue.prepare("codex", "project-test", dict(prompt="Collect fail", action="generate"))
         collect_fail = self.store.create("project-test", "collect-fail-key", "codex", collect_params)
         self.store.update_status(collect_fail.task_id, "failed", error="download_timeout", phase="collection_failed")
 
-        artifact_params = self.queue.prepare("codex", "project-test", dict(prompt="Has artifact", action="generate", budget_limit="1"))
+        artifact_params = self.queue.prepare("codex", "project-test", dict(prompt="Has artifact", action="generate"))
         artifact_fail = self.store.create("project-test", "artifact-fail-key", "codex", artifact_params)
         self.store.update_status(
             artifact_fail.task_id, "failed", artifact_id="art_retained_1", error="partial_persistence", phase="failed"

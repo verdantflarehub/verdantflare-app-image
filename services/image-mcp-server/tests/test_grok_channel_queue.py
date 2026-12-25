@@ -13,6 +13,8 @@ from src.tasks import TaskStore
 
 class GrokChannelQueueTests(unittest.TestCase):
     def setUp(self):
+        from tests.local_archive import install_station
+        install_station(self, {"organization_id": "org", "user_id": "user"})
         temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         env = patch.dict('os.environ', {'XAI_IMAGE_ENABLED':'true','XAI_API_KEY':'','XAI_IMAGE_MODEL':'grok-imagine-image-2.0'})
@@ -24,7 +26,7 @@ class GrokChannelQueueTests(unittest.TestCase):
         data=io.BytesIO(); Image.new('RGB',(2,2)).save(data,format='PNG'); self.image=data.getvalue()
 
     def job(self, **changes):
-        params=self.queue.prepare('grok','project-test',{'action':'generate','prompt':'test','budget_limit':'1',**changes})
+        params=self.queue.prepare('grok','project-test',{'action':'generate','prompt':'test',**changes})
         record=self.tasks.create('project-test','operation','grok',params)
         self.tasks.claim_task(record.task_id)
         return TaskJob(record.task_id,'project-test','grok',params['action'],params)
@@ -38,7 +40,7 @@ class GrokChannelQueueTests(unittest.TestCase):
         args=self.channel.submit.call_args.args
         self.assertEqual(args[0],'org'); self.assertEqual(args[3],'grok-imagine-image-2.0')
         self.assertEqual(args[4],{'prompt':'test','action':'generate','resolution':'2k','aspect_ratio':'16:9'})
-        self.assertEqual(args[6],'1'); self.assertEqual(self.tasks.get(job.task_id).status,'completed')
+        self.assertEqual(len(args), 6); self.assertEqual(self.tasks.get(job.task_id).status,'completed')
         self.queue.grok_provider.generate.assert_not_called()
         self.assertTrue(self.queue.capabilities()['engines'][2]['configured'])
 

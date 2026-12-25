@@ -16,6 +16,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
 from .providers.google_flow import DEFAULT_FLOW_MODEL
+from .budget import obsolete
 from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore, etag_matches
 from .channel_authority import CALLER, authorize
 from .content_rating import ContentRatingError, include_nsfw_from_headers
@@ -1214,6 +1215,11 @@ async def api_create_task(request: Request) -> Response:
     except Exception:
         return JSONResponse({"error": "invalid_json"}, status_code=400)
 
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if error := obsolete(body):
+        return JSONResponse({"error": error["code"], "field": error["field"],
+                             "message": error["message"]}, status_code=400)
     raw_project = body.get("project_id")
     project_id = str(raw_project if raw_project is not None else "").strip() or "default"
     if project_id == "default" and _is_project_auth_active():
@@ -1326,19 +1332,8 @@ async def api_create_task(request: Request) -> Response:
     queue_mgr = getattr(request.app.state, "queue_manager", None)
 
     try:
-        for key in ("channel_account_id", "budget_limit", "budget_unit"):
-            if body.get(key) is not None:
-                params[key] = body[key]
-        if "budget_limit" not in params and queue_mgr is not None:
-            ch = {"gemini": queue_mgr.google_channel,
-                  "grok": queue_mgr.grok_channel,
-                  "codex": queue_mgr.chatgpt_channel,
-                  "apimart": queue_mgr.apimart_channel}.get(engine)
-            if ch is not None:
-                params["budget_limit"] = os.environ.get("IMAGE_DEFAULT_BUDGET_LIMIT", "1")
-        if engine == "midjourney" and "budget_limit" not in params:
-            params["budget_limit"] = os.environ.get("IMAGE_MIDJOURNEY_DEFAULT_BUDGET_LIMIT", "5")
-            params.setdefault("budget_unit", "gpu_minutes")
+        if body.get("channel_account_id") is not None:
+            params["channel_account_id"] = body["channel_account_id"]
         if engine == "midjourney" and not body.get("resolution"):
             params.pop("resolution", None)
         if engine in ("midjourney", "apimart"):

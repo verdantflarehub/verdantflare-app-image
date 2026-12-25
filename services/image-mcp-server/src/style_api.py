@@ -1,6 +1,7 @@
 """Shared service boundary for the internal web proxy and MCP tools."""
 import asyncio
 import httpx
+from .budget import obsolete
 from .media_input import TOOLS, bind_inputs, public_schema, public_result
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import UnexpectedToolError
@@ -124,6 +125,10 @@ class ImageServer(MCPServer):
                 *self.style_tools.values()]
 
     async def call_tool(self, name, arguments, context=None):
+        if isinstance(arguments, dict) and (error := obsolete(arguments)):
+            data = {"error": error}
+            return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                        structured_content=data, is_error=True)
         if name.startswith("image.") and name not in self.style_tools:
             schema = next((t.input_schema for t in await self.list_tools() if t.name == name), None)
             if schema and (not isinstance(arguments, dict) or arguments.keys() - schema["properties"].keys()):
@@ -160,7 +165,7 @@ class ImageServer(MCPServer):
                 }}
                 return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
                                             structured_content=data, is_error=True)
-            if name in {"image.capabilities", "image.import", "image.import_delete", "image.archive_for_video"}:
+            if name in {"image.budget", "image.capabilities", "image.import", "image.import_delete", "image.archive_for_video"}:
                 return reply
             raw = reply.structured_content or {}
             data = public_result(raw)

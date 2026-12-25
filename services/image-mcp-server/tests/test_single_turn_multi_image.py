@@ -46,7 +46,7 @@ class _FakeMultiChannel:
         self.recover_state = "completed"
         self.recover_accepted: bool | None = True
 
-    def submit(self, organization, task_id, operation_id, model_id, payload, account_id=None, budget_limit=None):
+    def submit(self, organization, task_id, operation_id, model_id, payload, account_id=None):
         self.submit_calls += 1
         return {
             "accepted": True,
@@ -140,7 +140,6 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
             {
                 "action": "generate",
                 "prompt": "灰跑鞋三个视角，每个视角单独出图",
-                "budget_limit": "1",
                 "allow_multi_image": True,
             },
         )
@@ -213,7 +212,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
 
     def test_boundaries_two_of_three_four_outputs_zero_outputs_and_running_no_count(self) -> None:
         # Running task does not expose final received_count
-        params = self.queue.prepare("codex", "proj-a", {"action": "generate", "prompt": "running", "budget_limit": "1"})
+        params = self.queue.prepare("codex", "proj-a", {"action": "generate", "prompt": "running"})
         running = self.tasks.create("proj-a", "idem-run", "codex", params)
         self.tasks.claim_task(running.task_id)
         st = json.loads(server_mod.image_status(running.task_id).content[0].text)
@@ -314,7 +313,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
     def test_partial_persistence_idempotent_recovery_permanent_failure_freeze_and_delete_race(self) -> None:
         # 1. Fail on writing the 3rd artifact (index 2), then recover idempotently without re-submitting
         params = self.queue.prepare(
-            "codex", "proj-a", {"action": "generate", "prompt": "partial", "budget_limit": "1", "allow_multi_image": True}
+            "codex", "proj-a", {"action": "generate", "prompt": "partial", "allow_multi_image": True}
         )
         rec = self.tasks.create("proj-a", "idem-partial", "codex", params)
         self.tasks.claim_task(rec.task_id)
@@ -368,7 +367,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
 
         # 3. Permanent failure after partial persistence keeps committed outputs readable with error.code=partial_persistence
         params2 = self.queue.prepare(
-            "codex", "proj-a", {"action": "generate", "prompt": "perm-partial", "budget_limit": "1", "allow_multi_image": True}
+            "codex", "proj-a", {"action": "generate", "prompt": "perm-partial", "allow_multi_image": True}
         )
         rec2 = self.tasks.create("proj-a", "idem-perm-partial", "codex", params2)
         self.tasks.claim_task(rec2.task_id)
@@ -396,7 +395,7 @@ class SingleTurnMultiImageBackendTests(unittest.TestCase):
         self.channel.recover_state = "completed"
         self.channel.recover_accepted = True
         params3 = self.queue.prepare(
-            "codex", "proj-a", {"action": "generate", "prompt": "del-race", "budget_limit": "1", "allow_multi_image": True}
+            "codex", "proj-a", {"action": "generate", "prompt": "del-race", "allow_multi_image": True}
         )
         rec3 = self.tasks.create("proj-a", "idem-del-race", "codex", params3)
         self.tasks.claim_task(rec3.task_id)

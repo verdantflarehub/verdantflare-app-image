@@ -1,0 +1,139 @@
+"""Read-only Image cost estimates. Never resolve or upload media for pricing."""
+from datetime import datetime, timezone
+import re
+
+from jsonschema import Draft202012Validator
+
+from .media_input import TOOLS, bind_inputs
+from .providers import apimart, midjourney
+from .providers.channel import ChannelUnavailable
+
+
+LIMITS = ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
+          "points", "platform_points")
+SCHEMA = {
+    "name": "image.budget",
+    "description": "Estimate native costs without creating a job or reserving funds.",
+    "inputSchema": {"type": "object", "required": ["tool", "arguments"], "additionalProperties": False,
+                    "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}}},
+}
+
+
+def obsolete(args):
+    field = next((key for key in LIMITS if key in args), None)
+    if field:
+        return {"code": "unsupported_parameter", "field": field, "retryable": False,
+                "message": "Update the client and use image.budget before submitting."}
+
+
+def invalid(key):
+    return {"error": {"code": "invalid_argument", "field": "arguments." + key}}
+
+
+def estimate(tool, args, schema, authorize, infer, default_model, channel_for):
+    if not schema or tool == "image.budget":
+        return {"error": {"code": "tool_not_found"}}
+    error = obsolete(args)
+    if error:
+        return {"error": error}
+    required = [k for k in schema.get("required", []) if k != "idempotency_key"]
+    for field in required:
+        if field not in args:
+            return invalid(field)
+    validator = Draft202012Validator({**schema, "required": required, "additionalProperties": False})
+    problem = next(validator.iter_errors(args), None)
+    if problem:
+        return invalid(str(next(iter(problem.path), "parameters")))
+    project = args.get("project_id")
+    if tool in TOOLS and not (project or "").strip():
+        return invalid("project_id")
+    if project:
+        try:
+            actor = authorize(project)
+        except ValueError:
+            return {"error": {"code": "project_access_denied"}}
+    basis = {"count": 1}
+    result = {"tool": tool, "estimated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+              "basis": basis, "status": "free", "items": [], "reason": None, "points": None}
+    if tool not in TOOLS:
+        return result
+    try:
+        bind_inputs(args, lambda project, ids: {i: i for i in ids})
+    except ValueError:
+        return invalid("media")
+    engine = infer(args.get("engine", "codex"), args.get("model"))
+    if tool == "image.create_set":
+        prompts = args.get("prompts", [])
+        if not 1 <= len(prompts) <= 12 or not all(p.strip() for p in prompts):
+            return invalid("prompts")
+        if engine != "codex":
+            return invalid("engine")
+        basis["count"] = len(prompts)
+    elif tool in {"image.faceswap", "image.upscale"}:
+        engine = "faceswap" if tool == "image.faceswap" else "image-sr"
+    elif not args.get("prompt", "").strip():
+        return invalid("prompt")
+    sources = {"codex": ("chatgpt", "USD"), "gemini": ("google", "USD"),
+               "grok": ("grok", "USD"), "apimart": ("apimart", "USD"),
+               "google-flow": ("google-flow", "credits"), "midjourney": ("midjourney", "gpu_minutes"),
+               "comfyui": ("comfyui", None), "moss-image": ("moss-image", None),
+               "faceswap": ("faceswap", None), "image-sr": ("image-sr", None)}
+    if engine not in sources:
+        return invalid("engine")
+    source, unit = sources[engine]
+    action = {"image.edit": "edit", "image.inpaint": "inpaint", "image.upscale": "upscale",
+              "image.faceswap": "faceswap"}.get(tool, "generate")
+    refs = args.get("reference_artifact_ids") or args.get("reference_images") or []
+    basis.update(engine=engine, action=action, reference_count=len(refs))
+    model = args.get("model") or default_model(engine, action)
+    if model and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", model):
+        basis["model"] = model
+    if action == "generate":
+        basis["aspect_ratio"] = "16:9"
+        if engine not in {"google-flow", "midjourney"}:
+            basis["resolution"] = "2k"
+    if engine in {"codex", "gemini"}:
+        basis["quality"] = "high" if action == "generate" else "auto"
+    for key in ("aspect_ratio", "resolution", "quality", "size", "width", "height", "speed"):
+        value = args.get(key)
+        if type(value) is int or isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", value):
+            basis[key] = value
+    item = {"source": source, "unit": unit, "amount": None}
+    result.update(items=[item], status="unknown", reason="estimate_unavailable")
+    if engine in {"midjourney", "apimart"}:
+        channel = channel_for(engine)
+        params = {k: v for k, v in args.items() if k not in {
+            "project_id", "idempotency_key", "engine", "channel_account_id", "wait_seconds"}}
+        try:
+            normalize = midjourney.normalize if engine == "midjourney" else apimart.normalize_apimart_params
+            spec = normalize(dict(params, model=model, action=action))
+        except ValueError:
+            return invalid("parameters")
+        basis["model"] = spec["model"]
+        payload = {"model_id": spec["model"]}
+        if engine == "midjourney":
+            payload["capability_id"] = spec["capability_id"]
+        else:
+            payload.update(count=basis["count"], action=action)
+        for key in (("speed", "stealth") if engine == "midjourney" else ("speed",)):
+            if key in spec:
+                payload[key] = basis[key] = spec[key]
+        if channel is None:
+            return result
+        try:
+            quote = channel._request("POST", "/v1/budget", actor["organization_id"], payload, timeout=3)
+        except ChannelUnavailable:
+            return result
+        if engine == "apimart" and quote.get("count") != basis["count"]:
+            return result
+        speed = quote.get("speed")
+        if quote.get("unit") != unit or speed not in ("relax", "fast", "turbo"):
+            return result
+        if "speed" in payload and speed != payload["speed"]:
+            return result
+        basis["speed"] = speed
+        amount = quote.get("amount")
+        if isinstance(amount, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount):
+            item["amount"] = amount
+            result.update(status="estimated", reason=None)
+    return result

@@ -68,7 +68,6 @@ class ApimartProviderTests(unittest.TestCase):
                 "action": "generate",
                 "prompt": "heroic sword",
                 "model": "midjourney-v8.2",
-                "budget_limit": "1.00",
                 "stylize": 250,
                 "chaos": 10,
                 "sref": "https://cdn.example.com/style.png",

@@ -111,11 +111,7 @@ _GROUPS = {"outputs", "tasks", "items", "results", "orders", "order", "execution
 def public_result(payload):
     result = {}
     for key, value in payload.items():
-        if payload.get("code") == "quota_exhausted" and (key, value) in (
-            ("field", "budget_limit"), ("reason", "zero_budget")
-        ):
-            result[key] = value
-        elif key in _GROUPS and isinstance(value, dict):
+        if key in _GROUPS and isinstance(value, dict):
             result[key] = public_result(value)
         elif key in _GROUPS and isinstance(value, list):
             result[key] = [public_result(item) for item in value if isinstance(item, dict)]

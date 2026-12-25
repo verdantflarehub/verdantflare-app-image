@@ -1,7 +1,6 @@
 """Midjourney membership channel. Recovery never submits or changes channels."""
 import base64
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal, InvalidOperation
 import hashlib
 import io
 from PIL import Image
@@ -100,10 +99,6 @@ def selection_hashes(store, project, p):
     return hashes
 
 
-class ZeroBudgetError(ValueError):
-    """An explicit zero forbids submission, even when Relax estimates zero."""
-
-
 class ImageWeightError(ValueError):
     """Safe to return to the caller without exposing request contents."""
 
@@ -124,7 +119,7 @@ def normalize(params):
         "model", "prompt", "action", "speed", "aspect_ratio", "hd", "raw", "thinking",
         "seed", "iw", "stylize", "chaos", "weird", "sref", "sw", "negative_prompt",
         "personalize", "stealth", "source_artifact_id", "reference_artifact_ids",
-        "resolution", "quality", "channel_account_id", "budget_limit", "budget_unit",
+        "resolution", "quality", "channel_account_id",
         "resubmit_of", "style_references", "edit_add",
     }
     if any(k not in allowed and v not in (None, "", [], "auto") for k, v in p.items()):
@@ -187,17 +182,6 @@ def normalize(params):
     account = p.get("channel_account_id")
     if account is not None and (not isinstance(account, str) or not re.fullmatch(r"default|acct_[0-9a-f]{8}", account)):
         raise ValueError("invalid_channel_account_id")
-    if p.get("budget_limit") is not None:
-        try:
-            budget = Decimal(p["budget_limit"])
-            if not isinstance(p["budget_limit"], str) or not budget.is_finite() or budget < 0 or p.get("budget_unit") != "gpu_minutes":
-                raise ValueError("invalid_field")
-            if budget.is_zero():
-                raise ZeroBudgetError("quota_exhausted")
-        except (InvalidOperation, TypeError):
-            raise ValueError("invalid_field") from None
-    elif p.get("budget_unit") not in (None, "gpu_minutes"):
-        raise ValueError("invalid_field")
     prefix = CAPABILITY_PREFIX_BY_MODEL.get(p["model"])
     if not prefix:
         raise ValueError("capability_not_supported")
@@ -290,6 +274,8 @@ class MidjourneyChannel(ImageChannel):
             if recovery or rec.phase:
                 response = self.client.get(self.endpoint + "/v1/calls/by-idempotency/" + quote(job.task_id, safe=""), headers=headers)
             else:
+                if {"budget_limit", "budget_unit", "price_ceiling"} & job.params.keys():
+                    raise ValueError("unsupported_parameter")
                 params = dict(job.params)
                 raw_input_ids = [params.get("source_artifact_id"), *(params.get("reference_artifact_ids") or [])]
                 input_ids = list(dict.fromkeys(
@@ -351,7 +337,7 @@ class MidjourneyChannel(ImageChannel):
                                user_id=actor["user_id"], domain_task_id=job.task_id, idempotency_key=job.task_id,
                                capability_id=params["capability_id"], model_id=params["model"], inputs=inputs,
                                parameters=parameters)
-                for key in ("channel_account_id", "budget_limit", "budget_unit", "validation_run", "first_validation_digest", "resubmit_of"):
+                for key in ("channel_account_id", "validation_run", "first_validation_digest", "resubmit_of"):
                     if params.get(key) is not None:
                         payload[key] = params[key]
                 if not tasks.midjourney_intent(job.task_id, params):

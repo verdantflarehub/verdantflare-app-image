@@ -17,6 +17,8 @@ from src.tasks import TaskStore
 
 class ChatGPTChannelQueueTests(unittest.TestCase):
     def setUp(self):
+        from tests.local_archive import install_station
+        install_station(self, {"organization_id": "org", "user_id": "user"})
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -36,7 +38,7 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
 
     def job(self, **changes):
         params = self.queue.prepare('codex', 'project-test', {
-            'action': 'generate', 'prompt': 'Original prompt', 'budget_limit': '1', **changes})
+            'action': 'generate', 'prompt': 'Original prompt', **changes})
         record = self.tasks.create('project-test', 'operation', 'codex', params)
         self.tasks.claim_task(record.task_id)
         return TaskJob(record.task_id, 'project-test', 'codex', params['action'], params)
@@ -58,14 +60,14 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
 
     def test_square_resolution_size_mapping(self):
         params_2k = self.queue.prepare('codex', 'project-test', {
-            'action': 'generate', 'prompt': 'Square 2k', 'budget_limit': '1', 'aspect_ratio': '1:1', 'resolution': '2k'})
+            'action': 'generate', 'prompt': 'Square 2k', 'aspect_ratio': '1:1', 'resolution': '2k'})
         rec_2k = self.tasks.create('project-test', 'op-sq-2k', 'codex', params_2k)
         self.tasks.claim_task(rec_2k.task_id)
         self.queue._execute_channel(TaskJob(rec_2k.task_id, 'project-test', 'codex', 'generate', params_2k))
         self.assertEqual(self.channel.submit.call_args.args[4]['size'], '2048x2048')
 
         params_1k = self.queue.prepare('codex', 'project-test', {
-            'action': 'generate', 'prompt': 'Square 1k', 'budget_limit': '1', 'aspect_ratio': '1:1', 'resolution': '1k'})
+            'action': 'generate', 'prompt': 'Square 1k', 'aspect_ratio': '1:1', 'resolution': '1k'})
         rec_1k = self.tasks.create('project-test', 'op-sq-1k', 'codex', params_1k)
         self.tasks.claim_task(rec_1k.task_id)
         self.queue._execute_channel(TaskJob(rec_1k.task_id, 'project-test', 'codex', 'generate', params_1k))
@@ -185,9 +187,7 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
     def test_capabilities_distinguish_channel_requirements_from_legacy(self):
         engines = {e['engine']: e for e in self.queue.capabilities()['engines']}
         self.assertEqual(engines['codex']['channel'], 'chatgpt')
-        self.assertTrue(engines['codex']['budget_limit_required'])
-        self.assertEqual(engines['codex']['budget_limit_kind'], 'reservation_ceiling')
-        self.assertEqual(engines['codex']['budget_currency'], 'USD')
+        self.assertNotIn('budget_limit_required', engines['codex'])
         self.assertNotIn('budget_limit_required', engines['gemini'])
         self.queue.chatgpt_channel = None
         legacy = self.queue.capabilities()['engines'][0]
@@ -201,7 +201,6 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
             'prompt': 'keep subject identity',
             'source_artifact_id': source.artifact_id,
             'aspect_ratio': '2:3',
-            'budget_limit': '2',
         })
         record = self.tasks.create('project-test', 'gen-with-ref', 'codex', params)
         self.tasks.claim_task(record.task_id)
@@ -219,7 +218,7 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
         entered = []
         lock = threading.Lock()
 
-        def concurrent_submit(org, task_id, op_id, model, payload, account_id, ceiling):
+        def concurrent_submit(org, task_id, op_id, model, payload, account_id):
             with lock:
                 entered.append(task_id)
             barrier.wait()
@@ -231,7 +230,7 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
         jobs = []
         for idx in range(4):
             params = self.queue.prepare('codex', 'project-test', {
-                'action': 'generate', 'prompt': f'Quad prompt {idx}', 'budget_limit': '1'})
+                'action': 'generate', 'prompt': f'Quad prompt {idx}'})
             rec = self.tasks.create('project-test', f'quad-op-{idx}', 'codex', params)
             self.tasks.claim_task(rec.task_id)
             jobs.append(TaskJob(rec.task_id, 'project-test', 'codex', 'generate', params))
@@ -288,7 +287,7 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
 
         # Second turn continues from task 1 without repeating session_id explicitly
         params2 = self.queue.prepare('codex', 'project-test', {
-            'action': 'generate', 'prompt': 'Next frame', 'budget_limit': '1',
+            'action': 'generate', 'prompt': 'Next frame',
             'continue_from_task_id': job1.task_id, 'session_mode': 'ws_native',
         })
         rec2 = self.tasks.create('project-test', 'op-turn-2', 'codex', params2)
@@ -343,7 +342,7 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
 
         # 2) Initially unknown without reason_code stays submission_unknown, then converges once diagnosed
         params2 = self.queue.prepare('codex', 'project-test', {
-            'action': 'generate', 'prompt': 'Diagnosed later', 'budget_limit': '1'})
+            'action': 'generate', 'prompt': 'Diagnosed later'})
         rec2_init = self.tasks.create('project-test', 'op-diag-recover', 'codex', params2)
         self.tasks.claim_task(rec2_init.task_id)
         job2 = TaskJob(rec2_init.task_id, 'project-test', 'codex', 'generate', params2)
@@ -383,7 +382,7 @@ class ChannelWorkerFailureTests(unittest.IsolatedAsyncioTestCase):
                 queue = TaskQueueManager(tasks, ArtifactStore(root / 'artifacts'), Mock(), Mock(),
                     chatgpt_channel=channel, google_authorize=authorize)
                 params = queue.prepare('codex', 'project-test', {
-                    'action': 'generate', 'prompt': 'test', 'budget_limit': '1'})
+                    'action': 'generate', 'prompt': 'test'})
                 record = tasks.create('project-test', 'operation', 'codex', params)
                 if failure == 'prepare':
                     authorize.side_effect = ValueError('project_access_denied')
