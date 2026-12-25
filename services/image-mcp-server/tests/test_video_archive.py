@@ -151,6 +151,22 @@ class ArchiveTest(unittest.TestCase):
             self.assertIn("error", server.image_import(**args).structured_content)
             self.assertEqual(sum(r.method == "GET" for r in self.requests), 1)
 
+    def test_result_is_read_only_and_requires_current_station_receipt(self):
+        import asyncio
+        args = dict(task_id=self.args["task_id"])
+        with patch.object(server, "authorize", return_value=ACTOR):
+            self.assertTrue(server.image_result(**args).is_error)
+            self.assertFalse(self.requests)
+            fixed = self.archive()["artifact_id"]
+            self.assets.remove_local(self.img.artifact_id, PROJECT)
+            self.requests.clear()
+            reply = asyncio.run(server.mcp.call_tool("image.result", args))
+            self.assertEqual(reply.structured_content["artifact_id"], fixed)
+            self.assertEqual(reply.structured_content["outputs"][0]["artifact_id"], fixed)
+            self.version["source"]["run_id"] = "unrelated"
+            self.assertTrue(server.image_result(**args).is_error)
+            self.assertEqual([r.url.path for r in self.requests], ["/v2/artifacts/media/resolve"] * 2)
+
     def test_saved_receipt_survives_cache_loss_and_rechecks_station(self):
         original = self.archive()
         self.assets.remove_local(self.img.artifact_id, PROJECT)

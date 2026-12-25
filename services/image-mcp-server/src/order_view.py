@@ -113,7 +113,8 @@ def registered_result(task, tasks, ratings, actor, *, original, index):
     from .order_media import verify_original
 
     rows = tasks.list_task_outputs(task.task_id)
-    expected = (task.request_params.get("channel_result_meta") or {}).get("expected_output_count") or 1
+    expected = 4 if task.engine == "midjourney" else (
+        (task.request_params.get("channel_result_meta") or {}).get("expected_output_count") or 1)
     owner = task.request_params.get("channel_authority") or {}
     if any(not actor.get(k) or actor[k] != owner.get(k) for k in ("organization_id", "user_id")):
         raise TaskNotFound("output_not_found")

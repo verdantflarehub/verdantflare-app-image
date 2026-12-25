@@ -25,7 +25,19 @@ def publish(client, tasks, artifacts, task, expected_sha256, actor, recheck):
         return _publish(client, tasks, artifacts, task, expected_sha256, actor, recheck)
 
 
-def _publish(client, tasks, artifacts, task, expected_sha256, actor, recheck):
+def registered_moss_result(client, tasks, task, actor, recheck):
+    pinned = tasks.station_output(task, actor, 0)
+    if not pinned:
+        raise ValueError("original_receipt_required")
+    verified = _publish(client, tasks, None, task, pinned["sha256"], actor, recheck, read_only=True)
+    slot = dict(index=0, sha256=verified["sha256"], size_bytes=verified["size"],
+                media_type=verified["media_type"], station_receipt={"artifact_id": verified["artifact_id"]},
+                artifact_id=verified["artifact_id"])
+    return dict(task_id=task.task_id, project_id=task.project_id, status="completed",
+                outputs=[slot], received_count=1, available_count=1, **slot)
+
+
+def _publish(client, tasks, artifacts, task, expected_sha256, actor, recheck, *, read_only=False):
     pending = task.status == "running" and task.phase == "archive_pending"
     if (task.engine != "moss-image" or (task.status != "completed" and not pending)
             or not re.fullmatch(r"imgtask-[0-9a-f]{16}", task.task_id)
@@ -74,6 +86,8 @@ def _publish(client, tasks, artifacts, task, expected_sha256, actor, recheck):
         filename = (pinned or {}).get("filename") or "moss-" + task.task_id + extensions[version["mime"]]
         return receipt(saved, filename, version["size"], version["mime"])
 
+    if read_only:
+        raise ValueError("original_receipt_required")
     asset = artifacts.get(task.artifact_id, task.project_id)
     if (asset.artifact_id != task.artifact_id or asset.project_id != task.project_id
             or asset.metadata.get("task_id") != task.task_id

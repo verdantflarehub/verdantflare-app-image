@@ -433,6 +433,11 @@ class MidjourneyChannel(ImageChannel):
                                   candidate_index=index, channel_index=index + 1, sha256=output["sha256"],
                                   primary_task_id=job.task_id, width=width, height=height,
                                   **derivative(job.params, width, height)))
+                tasks.pin_station_output(rec, actor, index, output["sha256"], len(data), output["mime"], ref)
+                if not tasks.record_task_output(task_id=job.task_id, project_id=job.project_id, output_index=index,
+                        artifact_id=aid, channel_call_id=value["call_id"], sha256=output["sha256"],
+                        media_type=output["mime"], width=width, height=height, size_bytes=len(data)):
+                    return
                 tasks.channel_output_commit(job.task_id, index, aid, ref)
             tasks.channel_outputs_complete(job.task_id, 4)
 
@@ -463,13 +468,10 @@ class MidjourneyChannel(ImageChannel):
             prepared = request("POST", path, json=body).raise_for_status().json()
             upload = str(UUID(prepared["upload_id"]))
             tasks.channel_output_uploaded(job.task_id, receipt["candidate_index"], upload)
-        path = "/v2/artifacts/uploads/" + upload
-        state = request("GET", path).raise_for_status().json()["state"]
-        if state == "prepared":
-            request("PUT", path + "/content", content=data, headers={"Content-Type": receipt["mime"]}).raise_for_status()
-        elif state != "committed":
-            raise ValueError("invalid_upload_state")
-        version = request("POST", path + "/commit").raise_for_status().json()
+        from ..order_media import commit_channel_output
+        version = commit_channel_output(self.client, tasks, job.task_id, receipt["candidate_index"],
+                                        receipt["write_id"], upload, receipt["sha256"], data,
+                                        receipt["mime"], url, headers)
         expected = dict(source=source, sha256=receipt["sha256"], size=len(data), mime=receipt["mime"],
                         organization_id=actor["organization_id"], created_by=actor["user_id"])
         if any(version.get(k) != v for k, v in expected.items()):

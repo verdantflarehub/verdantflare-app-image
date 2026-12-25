@@ -1875,15 +1875,26 @@ def _is_partial_persistence_task(task) -> bool:
 
 
 def _has_registered_outputs(task):
-    return (task.status == "completed" and task.engine not in {"google-flow", "midjourney", "moss-image"}
-            and (getattr(task, "order_id", None) or task.request_params.get("channel_authority")))
+    return (task.status == "completed" and (getattr(task, "order_id", None) or task.request_params.get("channel_authority")))
 
 
 def _registered_result(task, original=False, index=None):
     from .order_view import registered_result
     actor = authorize(authority_client, task.project_id, require_write=False)
     try:
-        result = registered_result(task, tasks, _active_ratings(), actor, original=original, index=index)
+        if task.engine == "moss-image":
+            from .video_archive import registered_moss_result
+
+            def recheck():
+                if (authorize(authority_client, task.project_id, require_write=False) != actor
+                        or _is_task_nsfw(task.task_id, task.artifact_id, task=task)):
+                    raise TaskNotFound("output_not_found")
+
+            if index not in (None, 0):
+                raise TaskNotFound("output_not_found")
+            result = registered_moss_result(authority_client, tasks, task, actor, recheck)
+        else:
+            result = registered_result(task, tasks, _active_ratings(), actor, original=original, index=index)
     except (ValueError, httpx.HTTPError, OSError):
         return dict(task_id=task.task_id, order_id=task.order_id, status="collection_failed",
                     received_count=0, error="original_receipt_unavailable", can_recover=True)

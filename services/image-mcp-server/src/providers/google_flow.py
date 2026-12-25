@@ -185,7 +185,12 @@ class FlowChannel(ImageChannel):
                 artifact_id="art-"+hashlib.sha256(job.task_id.encode()).hexdigest()[:16],
                 filename=job.task_id+"."+mime.split("/")[1],data=data,media_type=mime,
                 metadata=meta)
-            tasks.update_status(job.task_id,"completed",artifact_id=artifact.artifact_id,phase="completed",error="")
+            tasks.pin_station_output(rec, actor, 0, digest, len(data), mime, ref)
+            if tasks.record_task_output(task_id=job.task_id, project_id=job.project_id, output_index=0,
+                    artifact_id=artifact.artifact_id, channel_call_id=cid, sha256=digest, media_type=mime,
+                    width=width, height=height, size_bytes=len(data)):
+                tasks.update_status(job.task_id, "completed", artifact_id=artifact.artifact_id,
+                                    phase="completed", error="", expected_status="running")
 
     def publish(self,tasks,job,cid,actor,data,mime,digest):
         url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL","").rstrip("/")
@@ -207,22 +212,18 @@ class FlowChannel(ImageChannel):
             receipt = request("POST", path, json=body).json()
             upload_id = str(UUID(receipt["upload_id"]))
             tasks.flow_upload(job.task_id,cid,digest,upload_id)
-        path = "/v2/artifacts/uploads/"+upload_id
-        state = request("GET",path).json()["state"]
-        if state == "prepared":
-            request("PUT",path+"/content",content=data,headers={"Content-Type":mime})
-        elif state != "committed":
-            raise ValueError("invalid_upload_state")
-        version = request("POST",path+"/commit").json()
+        from ..order_media import commit_channel_output
+        version = commit_channel_output(self.client, tasks, job.task_id, 0, source["task_id"], upload_id,
+                                        digest, data, mime, url, headers)
         expected = dict(source=source,sha256=digest,size=len(data),mime=mime,
                         organization_id=actor["organization_id"],created_by=actor["user_id"])
         if any(version.get(k)!=v for k,v in expected.items()):
             raise ValueError("artifact_receipt_mismatch")
         ref = {k:str(UUID(version[k])) for k in ("artifact_id","store_id","version_id")}
         if os.environ.get("IMAGE_ARTIFACT_VERIFY_READBACK", "").strip() == "1":
-            path = url + "/v2/artifacts/" + ref["version_id"] + "/content"
-            with self.client.stream("GET", path, params={"store_id": ref["store_id"], "artifact_id": ref["artifact_id"]},
-                                    headers=headers | {"X-Request-Id": new_uuid7()}, follow_redirects=False) as response:
+            path = url + "/v2/artifacts/media/vfa1_" + ref["version_id"] + "/content"
+            with self.client.stream("GET", path, headers=headers | {
+                    "X-Project-Id": job.project_id, "X-Request-Id": new_uuid7()}, follow_redirects=False) as response:
                 response.raise_for_status()
                 offset = 0
                 for chunk in response.iter_bytes(chunk_size=65536):

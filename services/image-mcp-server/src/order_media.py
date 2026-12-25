@@ -76,6 +76,35 @@ def prepare_original(task, index, body):
     return "/v2/artifacts/generation-originals", {"upload": body, "output_id": output_id}
 
 
+def commit_channel_output(client, tasks, task_id, slot, source_task, upload, digest, data, mime, url, headers):
+    """Keep the original channel's upload and probe an uncertain PUT before resending."""
+    with tasks._get_conn() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT OR IGNORE INTO image_originals(task_id,idx,sha256,write_id,upload_id) VALUES(?,?,?,?,?)",
+                   (task_id, slot, digest, source_task, upload))
+        row = db.execute("SELECT * FROM image_originals WHERE task_id=? AND idx=?", (task_id, slot)).fetchone()
+        if (row["sha256"], row["write_id"], row["upload_id"]) != (digest, source_task, upload):
+            raise ValueError("upload_identity_mismatch")
+    path = url + "/v2/artifacts/uploads/" + upload
+
+    def request(method, suffix="", **kwargs):
+        return client.request(method, path+suffix, headers=headers | {"X-Request-Id": new_uuid7()} |
+                              kwargs.pop("headers", {}), follow_redirects=False, **kwargs)
+
+    state = request("GET").raise_for_status().json()["state"]
+    if state == "prepared":
+        if row["put_started"]:
+            reply = request("POST", "/commit")
+            if reply.status_code != 409 or reply.json().get("code") != "CONTENT_NOT_READY":
+                return reply.raise_for_status().json()
+        with tasks._get_conn() as db:
+            db.execute("UPDATE image_originals SET put_started=1 WHERE task_id=? AND idx=?", (task_id, slot))
+        request("PUT", "/content", content=data, headers={"Content-Type": mime}).raise_for_status()
+    elif state != "committed":
+        raise ValueError("invalid_upload_state")
+    return request("POST", "/commit").raise_for_status().json()
+
+
 def verify_original(tasks, task, actor, index, pinned):
     from .channel_authority import create_client
     url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")

@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
+from src.providers.comfyui import new_uuid7
 
 import httpx
 from PIL import Image
@@ -88,16 +89,18 @@ class FlowTests(unittest.TestCase):
             if req.method == "PUT":
                 step, value = "put", {}
                 self.assertEqual(req.content, self.raw)
+                self.assertFalse(getattr(self, "stored", None))
                 self.stored = req.content
             else:
                 step = "commit"
                 self.assertEqual(self.stored, self.raw)
-                value = self.versions.setdefault(upload, dict(artifact_id=str(uuid4()),store_id=str(uuid4()),
-                    version_id=str(uuid4()),source=self.source,sha256=self.digest,size=len(self.raw),mime="image/png",
+                value = self.versions.setdefault(upload, dict(artifact_id=new_uuid7(),store_id=new_uuid7(),
+                    version_id=new_uuid7(),source=self.source,sha256=self.digest,size=len(self.raw),mime="image/png",
                     created_by=self.actor["user_id"],organization_id=self.actor["organization_id"]))
         elif path.endswith("/content") and req.method == "GET":
             version, = self.versions.values()
-            self.assertEqual(path.split("/")[3], version["version_id"])
+            self.assertEqual(path, "/v2/artifacts/media/vfa1_"+version["version_id"]+"/content")
+            self.assertEqual(req.headers["X-Project-Id"], self.project)
             return httpx.Response(200, content=self.stored)
         else:
             self.fail(path)
@@ -126,6 +129,8 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(result["call_id"], self.call)
         self.assertEqual(result["outputs"][0]["sha256"], self.digest)
         self.assertEqual((self.submissions,len(self.uploads),len(self.versions)), (1,1,1))
+        pinned = manager.tasks.station_output(task, self.actor, 0)
+        self.assertEqual(pinned["content_ref"]["version_id"], next(iter(self.versions.values()))["version_id"])
 
     def test_discovery_uses_underscore_url(self):
         from src.channel_discovery_client import ChannelDiscoveryClient

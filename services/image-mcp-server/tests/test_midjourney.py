@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
+from src.providers.comfyui import new_uuid7
 
 import httpx
 from PIL import Image
@@ -75,7 +76,7 @@ class MidjourneyTests(unittest.TestCase):
             self.fail_after = None
             raise httpx.ReadError("crash")
         self.commits.append(receipt["candidate_index"])
-        return dict(artifact_id=str(uuid4()), store_id=str(uuid4()), version_id=str(uuid4()))
+        return dict(artifact_id=new_uuid7(), store_id=new_uuid7(), version_id=new_uuid7())
 
     def manager(self):
         return TaskQueueManager(TaskStore(self.root / "tasks.db"), ArtifactStore(self.root / "artifacts"), Mock(), Mock(),
@@ -170,6 +171,10 @@ class MidjourneyTests(unittest.TestCase):
                 rows = manager.tasks.channel_outputs(job.task_id)
                 self.assertEqual(task.status, "completed")
                 self.assertEqual(self.commits, [0, 1, 2, 3])
+                for idx, row in enumerate(rows):
+                    pinned = manager.tasks.station_output(task, self.actor, idx)
+                    self.assertEqual(pinned["content_ref"], json.loads(row["content_ref"]))
+                    self.assertEqual(pinned["sha256"], self.outputs[idx]["sha256"])
                 self.assertEqual(self.posts - before, 1)
                 self.assertEqual(task.artifact_id, rows[0]["artifact_id"])
                 self.assertEqual(task.request_params["metadata"]["extra_artifact_ids"], [r["artifact_id"] for r in rows[1:]])
