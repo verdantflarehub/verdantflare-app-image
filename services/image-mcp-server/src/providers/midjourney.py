@@ -100,6 +100,10 @@ def selection_hashes(store, project, p):
     return hashes
 
 
+class ZeroBudgetError(ValueError):
+    """An explicit zero forbids submission, even when Relax estimates zero."""
+
+
 class ImageWeightError(ValueError):
     """Safe to return to the caller without exposing request contents."""
 
@@ -188,6 +192,8 @@ def normalize(params):
             budget = Decimal(p["budget_limit"])
             if not isinstance(p["budget_limit"], str) or not budget.is_finite() or budget < 0 or p.get("budget_unit") != "gpu_minutes":
                 raise ValueError("invalid_field")
+            if budget.is_zero():
+                raise ZeroBudgetError("quota_exhausted")
         except (InvalidOperation, TypeError):
             raise ValueError("invalid_field") from None
     elif p.get("budget_unit") not in (None, "gpu_minutes"):

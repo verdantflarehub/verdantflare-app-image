@@ -84,7 +84,7 @@ from .style_api import ImageServer, StyleAPI
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
 from .providers.google_flow import FlowChannel
-from .providers.midjourney import ImageWeightError, MidjourneyChannel
+from .providers.midjourney import ImageWeightError, MidjourneyChannel, ZeroBudgetError
 from .providers.channel import ImageChannel
 from .channel_discovery_client import ChannelDiscoveryClient
 
@@ -382,7 +382,7 @@ for tool in IMAGE_TOOLS_SCHEMA:
     if tool['name'] in {'image.create', 'image.generate', 'image.edit', 'image.inpaint'}:
         tool['inputSchema']['properties'].update({
             'channel_account_id': {'type': 'string', 'description': 'Channel account for the selected engine; omitted uses explicit default'},
-            'budget_limit': {'type': 'string', 'description': 'Midjourney gpu_minutes; Google Flow credits; other hosted channels USD.'},
+            'budget_limit': {'type': 'string', 'description': 'Midjourney requires a positive gpu_minutes limit if supplied. Zero blocks submission even in Relax. Google Flow credits; other hosted channels USD.'},
             'budget_unit': {'type': 'string', 'description': 'Required gpu_minutes with a Midjourney budget.'},
             'wait_seconds': {'type': 'number', 'description': 'Optional seconds (0-120) to wait for task completion before returning; 0 returns immediately.'},
         })
@@ -762,6 +762,11 @@ def _maintenance_response(tool):
             return await tool(*args, **kwargs)
         except TaskAdmissionClosed as exc:
             return _result({"error": {"code": str(exc), "retryable": True}}, is_error=True)
+        except ZeroBudgetError:
+            return _result({"status": "failed", "error": {
+                "code": "quota_exhausted", "field": "budget_limit",
+                "reason": "zero_budget", "retryable": False,
+            }}, is_error=True)
 
     return call
 
