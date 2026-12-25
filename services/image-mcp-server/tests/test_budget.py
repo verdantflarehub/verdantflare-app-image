@@ -38,6 +38,7 @@ def test_read_only_midjourney_budget():
 
 def test_proxy_set_and_free():
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "chatgpt_channel", None),
           patch.object(server.queue_manager, "apimart_channel", None)):
         result = call("image.create", model="midjourney-v9", project_id="p", prompt="secret")
         assert result["items"] == [dict(source="apimart", unit="USD", amount=None)]
@@ -45,6 +46,19 @@ def test_proxy_set_and_free():
         assert result["basis"]["count"] == 2
         assert result["status"] == "unknown"
     assert call("image.capabilities")["status"] == "free"
+
+
+def test_member_group_uses_number_of_calls_without_assuming_dollars():
+    channel = Mock()
+    channel._request.return_value = dict(count=2, unit=None, amount=None, reason="membership_rate_unknown")
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "chatgpt_channel", channel)):
+        result = call("image.create_set", project_id="p", prompts=["abc", "def"])
+        assert result["items"] == [dict(source="chatgpt", unit=None, amount=None)]
+        assert result["reason"] == "membership_rate_unknown"
+        channel._request.assert_called_once_with("POST", "/v1/budget", "org", {
+            "model_id": server.DEFAULT_IMAGE_MODEL, "count": 2, "action": "generate"}, timeout=3)
+        channel.submit.assert_not_called()
 
 
 def test_proxy_usd_by_speed():

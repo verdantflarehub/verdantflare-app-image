@@ -73,7 +73,7 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for):
         engine = "faceswap" if tool == "image.faceswap" else "image-sr"
     elif not args.get("prompt", "").strip():
         return invalid("prompt")
-    sources = {"codex": ("chatgpt", "USD"), "gemini": ("google", "USD"),
+    sources = {"codex": ("chatgpt", None), "gemini": ("google", "USD"),
                "grok": ("grok", "USD"), "apimart": ("apimart", "USD"),
                "google-flow": ("google-flow", "credits"), "midjourney": ("midjourney", "gpu_minutes"),
                "comfyui": ("comfyui", None), "moss-image": ("moss-image", None),
@@ -100,6 +100,24 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for):
             basis[key] = value
     item = {"source": source, "unit": unit, "amount": None}
     result.update(items=[item], status="unknown", reason="estimate_unavailable")
+    if engine == "codex":
+        channel = channel_for(engine)
+        if channel is None:
+            return result
+        try:
+            quote = channel._request("POST", "/v1/budget", actor["organization_id"],
+                                     {"model_id": model, "action": action, "count": basis["count"]}, timeout=3)
+        except ChannelUnavailable:
+            return result
+        if quote.get("count") != basis["count"]:
+            return result
+        if quote.get("reason") == "membership_rate_unknown":
+            result["reason"] = "membership_rate_unknown"
+        amount = quote.get("amount")
+        if (quote.get("unit") in ("requests", "credits", "USD") and isinstance(amount, str)
+                and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount)):
+            item.update(unit=quote["unit"], amount=amount)
+            result.update(status="estimated", reason=None)
     if engine in {"midjourney", "apimart"}:
         channel = channel_for(engine)
         params = {k: v for k, v in args.items() if k not in {
