@@ -2756,12 +2756,14 @@
       const nav = valid.includes(targetNav) ? targetNav : 'tasks';
       const worksPanel = document.getElementById('view-tasks');
       if (nav === 'studio' && worksPanel?.classList.contains('active')) {
-          worksScrollY = window.scrollY;
+          worksScrollY = wujieHost?.getScroll?.() ?? window.scrollY;
       } else if (nav === 'tasks' && worksScrollY !== null) {
           const top = worksScrollY;
           worksScrollY = null;
           requestAnimationFrame(() => {
-              if (worksPanel?.classList.contains('active')) window.scrollTo(0, top);
+              if (!worksPanel?.classList.contains('active')) return;
+              if (wujieHost?.restoreScroll) wujieHost.restoreScroll(top);
+              else window.scrollTo(0, top);
           });
       }
       const labels = { tasks: creator ? '我的作品' : '作品', studio: '创建与编辑', models: '模型', mcp: 'MCP' };
