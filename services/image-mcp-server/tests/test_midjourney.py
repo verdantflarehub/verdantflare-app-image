@@ -88,6 +88,49 @@ class MidjourneyTests(unittest.TestCase):
         manager.tasks.claim_task(task.task_id)
         return TaskJob(task.task_id, self.project, "midjourney", "generate", params)
 
+    def test_submit_reason_survives_status_and_result(self):
+        from src import server
+
+        manager = self.manager()
+        with (patch.object(server, "tasks", manager.tasks),
+              patch.object(server, "artifacts", manager.artifacts),
+              patch.object(server, "authorize", return_value=self.actor)):
+            for reason in ("local_validation_rejected", "provider_submit_rejected", "prompt_moderation_rejected"):
+                with self.subTest(reason=reason):
+                    job = self.create(manager, reason)
+                    receipt = dict(schema_version=1, call_id="call_abcdef", account_id="default",
+                                   accepted=False, state="failed", reason_code=reason, body="private-marker")
+                    with patch.object(self.client, "post", return_value=httpx.Response(
+                            200, json=receipt, request=httpx.Request("POST", self.channel.endpoint))):
+                        manager._execute_channel(job)
+                    for read in (server.image_status, server.image_result):
+                        value = read(task_id=job.task_id).structured_content
+                        self.assertEqual(value["status"], "failed")
+                        self.assertEqual(value["error"], reason)
+                        self.assertNotIn("private-marker", str(value))
+
+    def test_uncertain_submit_recovers_by_key_only(self):
+        manager = self.manager()
+        job = self.create(manager)
+        methods = []
+
+        def handle(req):
+            if req.url.path == "/v1/capabilities":
+                return self.handle(req)
+            methods.append(req.method)
+            if req.method == "GET":
+                self.assertEqual(req.url.path, "/v1/calls/by-idempotency/" + job.task_id)
+            return httpx.Response(200, json=dict(schema_version=1, call_id="call_abcdef", account_id="default",
+                                                 accepted=None, state="acceptance_unknown"))
+
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client):
+            manager._execute_channel(job)
+            task = manager.tasks.get(job.task_id)
+            self.assertEqual(task.phase, "submission_unknown")
+            manager._recover_channel_unknown(task)
+            self.assertEqual(manager.tasks.get(job.task_id).phase, "submission_unknown")
+            self.assertEqual(methods, ["POST", "GET"])
+
     def test_reference_selection_discovery(self):
         manager = self.manager()
         cap = dict(capability_id="mj.v8_2.inpaint", model_id="midjourney-v8.2",
