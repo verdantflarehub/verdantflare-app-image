@@ -383,6 +383,30 @@ class ImportStore:
             path.unlink(missing_ok=True)
             return self._public(self._read(db, project_id, import_id))
 
+    def delete_tryon(self, project_id, import_id=None, idempotency_key=None, sha256=None, source_version_id=None):
+        project = require_project(project_id)
+        with self._transaction(write=False) as db:
+            if import_id is not None:
+                if any(v is not None for v in (idempotency_key, sha256, source_version_id)):
+                    raise ValueError("invalid_import_id")
+                row = self._read(db, project, import_id)
+            else:
+                if (not idempotency_key or not SHA256.fullmatch(sha256 or "")
+                        or not UUID7.fullmatch(source_version_id or "")):
+                    raise ValueError("invalid_import_id")
+                row = db.execute("SELECT * FROM imports WHERE project=? AND idem=?",
+                                 (project, idempotency_key)).fetchone()
+                if not row:
+                    raise ValueError("import_not_found")
+                meta = json.loads(row["metadata"])
+                if (meta.get("sha256") != sha256
+                        or (meta.get("source_content_ref") or {}).get("version_id") != source_version_id):
+                    raise ValueError("import_not_found")
+            if json.loads(row["metadata"]).get("purpose") != "tryon-reference":
+                raise ValueError("import_not_found")
+        # Delete only the immutable, project-scoped import row. Never delete its Station source.
+        return self.delete(project_id=project, import_id=row["id"])
+
     def delete(self, *, project_id, import_id) -> dict:
         # Commit the tombstone before touching files. The original key is retained.
         with self._transaction() as db:

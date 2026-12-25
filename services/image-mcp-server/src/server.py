@@ -481,6 +481,16 @@ IMAGE_TOOLS_SCHEMA.append({
                     "required": ["project_id", "artifact_id", "purpose"]},
 })
 
+IMAGE_TOOLS_SCHEMA.append({
+    "name": "image.import_delete", "description": "Revoke a legacy TryOn import in the authorized project.",
+    "inputSchema": {"type": "object", "additionalProperties": False,
+                    "properties": {k: {"type": "string"} for k in
+                                   ("project_id", "import_id", "idempotency_key", "sha256", "source_version_id")},
+                    "required": ["project_id"],
+                    "oneOf": [{"required": ["import_id"]},
+                              {"required": ["idempotency_key", "sha256", "source_version_id"]}]},
+})
+
 _SERVICE_SEMVER_RE = re.compile(
     r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$"
 )
@@ -847,6 +857,14 @@ def _import_call(project_id: str, operation) -> types.CallToolResult:
         result = _result({"error": {"code": code, "retryable": retryable}})
         result.is_error = True
         return result
+
+
+@mcp.tool(name="image.import_delete")
+def image_import_delete(project_id: str, import_id: str | None = None, idempotency_key: str | None = None,
+                        sha256: str | None = None, source_version_id: str | None = None) -> types.CallToolResult:
+    """Revoke only an existing TryOn import by ID or exact original journal evidence."""
+    return _import_call(project_id, lambda: imports.delete_tryon(
+        project_id, import_id, idempotency_key, sha256, source_version_id))
 
 
 @mcp.tool(name="image.import")

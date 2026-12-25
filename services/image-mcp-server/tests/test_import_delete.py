@@ -42,6 +42,34 @@ class ImportDeleteTests(unittest.TestCase):
         self.chunk()
         return self.store.commit(project_id=PROJECT, import_id=self.import_id)
 
+    def test_mcp_cleanup_only_matches_original_tryon_import(self):
+        import asyncio
+        from src import server
+        from src.providers.comfyui import new_uuid7
+        ref = {k: new_uuid7() for k in ("store_id", "artifact_id", "version_id")}
+        args = dict(self.args, idempotency_key="lost", source_content_ref=ref)
+        target = self.store.prepare(**args)
+        other = self.store.prepare(**dict(args, purpose="reference", idempotency_key="other"))
+        evidence = dict(project_id=PROJECT, idempotency_key="lost", sha256=self.digest,
+                        source_version_id=ref["version_id"])
+
+        def call(**fields):
+            return asyncio.run(server.mcp.call_tool("image.import_delete", fields))
+
+        with patch.object(server, "imports", self.store), patch.object(server, "authorize") as auth:
+            auth.side_effect = ValueError("project_access_denied")
+            self.assertTrue(call(**evidence).is_error)
+            auth.side_effect = None
+            for key, value in (("sha256", "0"*64), ("project_id", OTHER), ("source_version_id", new_uuid7()),
+                               ("idempotency_key", "unknown"), ("content_base64", "eA=="), ("import_id", self.import_id)):
+                self.assertTrue(call(**dict(evidence, **{key: value})).is_error)
+            self.assertTrue(call(project_id=PROJECT, import_id=other["import_id"]).is_error)
+            with self.store._transaction(write=False) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM imports WHERE status='uploading'").fetchone()[0], 3)
+            expected = dict(project_id=PROJECT, import_id=target["import_id"], status="deleted")
+            self.assertEqual(call(**evidence).structured_content, expected)
+            self.assertEqual(call(project_id=PROJECT, import_id=target["import_id"]).structured_content, expected)
+
     def test_committed_import_deletes_bytes_metadata_previews_and_caches(self):
         result = self.commit()
         native = result["artifact"]["artifact_id"]

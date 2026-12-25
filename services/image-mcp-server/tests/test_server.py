@@ -103,11 +103,12 @@ class TestServer(unittest.TestCase):
         with mock.patch.object(server, "authorize", side_effect=ValueError("project_access_denied")):
             self.assertTrue(server.image_import(**args).is_error)
         closed = {"artifact.import", "image.import_prepare", "image.import_chunk", "image.import_status",
-                  "image.import_commit", "image.import_delete"}
+                  "image.import_commit"}
         for tools in (server.IMAGE_TOOLS_SCHEMA, [dict(name=t.name, inputSchema=t.input_schema)
                                                 for t in asyncio.run(server.mcp.list_tools())]):
             schemas = {tool["name"]: tool["inputSchema"] for tool in tools}
             self.assertFalse(closed.intersection(schemas))
+            self.assertIn("image.import_delete", schemas)
             self.assertEqual(set(schemas["image.import"]["properties"]), set(args))
         with mock.patch.object(server.imports, "bind_station") as bind:
             for name in closed:

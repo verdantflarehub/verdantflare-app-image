@@ -136,7 +136,7 @@ class ImageServer(MCPServer):
                 data = {"error": {"code": "invalid_or_unavailable_media", "retryable": False}}
                 return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
                                             structured_content=data, is_error=True)
-        if name == "artifact.import" or name.startswith("image.import_") or (
+        if name == "artifact.import" or (name.startswith("image.import_") and name != "image.import_delete") or (
                 name == "image.import" and (not isinstance(arguments, dict)
                 or set(arguments) != {"project_id", "artifact_id", "purpose"}
                 or not all(isinstance(value, str) for value in arguments.values()))):
@@ -145,7 +145,7 @@ class ImageServer(MCPServer):
                                         structured_content=data, is_error=True)
         if name not in self.style_tools:
             reply = await super().call_tool(name, arguments, context)
-            if name in {"image.capabilities", "image.import", "image.archive_for_video"}:
+            if name in {"image.capabilities", "image.import", "image.import_delete", "image.archive_for_video"}:
                 return reply
             data = public_result(reply.structured_content or {})
             return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
