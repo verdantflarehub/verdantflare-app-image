@@ -258,14 +258,13 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   const closeModels = bindModels(trigger, $('.vf-menu'), query, drawRows)
   $('.vf-count button').onclick = () => { prompt.value = ''; prompt.oninput(); prompt.focus() }
   $('.cr-search').onclick = () => { expand = !expand; drawMenu() }
-  function icon(p, route) {
+  function icon(brand) {
     const mark = node('i')
-    const brand = route === 'apimart' ? route : p
     if (['Google','Grok','apimart'].includes(brand) && typeof channelLogo === 'function') {
       mark.innerHTML = channelLogo(brand)
       return mark
     }
-    mark.innerHTML = path(Object.hasOwn(cards,p) ? cards[p][2] : 'M4 4h16v16H4z M8 8h8v8H8z')
+    mark.innerHTML = path(Object.hasOwn(cards,brand) ? cards[brand][2] : 'M4 4h16v16H4z M8 8h8v8H8z')
     return mark
   }
   function modelTitle(m) {
@@ -286,7 +285,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       }, m === model)
       const desc = node('div',modelTitle(m))
       desc.append(node('small',status(m)))
-      row.append(icon(p,m.path), desc, node('code',via(m)))
+      row.append(desc, node('code',via(m)))
       row.title = [m.model,m.endpoint,...m.personalBlockers].filter(Boolean).join(' · ')
       models.append(row)
     }
@@ -312,7 +311,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       providers.append(card)
     }
     trigger.disabled = false
-    trigger.replaceChildren(icon(selected,model.path),node('b',modelTitle(model)),node('code',via(model)))
+    trigger.replaceChildren(node('b',modelTitle(model)),node('code',via(model)))
     trigger.title = [modelTitle(model),via(model),status(model)].join(' · ')
     if ($('.vf-menu').matches(':popover-open')) drawRows()
   }
