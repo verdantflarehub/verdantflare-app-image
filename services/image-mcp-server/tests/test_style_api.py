@@ -97,22 +97,31 @@ def test_cover_lifecycle(api, tmp_path, monkeypatch):
     store = ArtifactStore(tmp_path / "assets")
     service.artifacts = store
     monkeypatch.setattr(server.style_api, "artifacts", store)
-    record = store.create_from_bytes("project", "cover.png", b"fixture")
+    from src.providers.comfyui import new_uuid7
+    fixed = "vfa1_" + new_uuid7()
+
     def check(client, project, caller, require_write):
         assert project == "project" and caller["user_id"] == "alice" and not require_write
+        return caller
+
+    def bind(imports, client, caller, recheck, project, filename, sha256, artifact):
+        assert project == "project" and artifact == fixed
+        recheck()
+
+    monkeypatch.setattr("src.imports.ImportStore.bind_station", bind)
     monkeypatch.setattr("src.style_api.authorize", check)
     item = dict(kind="profile", name="cloud", code="729ga9i", starred=True)
     key = invoke(mcp, "create", operation_id="add", item=item).structured_content["id"]
-    patch = dict(cover_artifact_id=record.artifact_id, cover_source_project_id="project")
+    patch = dict(cover_artifact_id=fixed, cover_source_project_id="project")
     body = dict(id=key, operation_id="cover", expected_version=1, patch=patch)
     assert web.post("/internal/styles/update", json=body).json()["version"] == 2
     detail = invoke(mcp, "get", id=key).structured_content
-    assert detail["cover_artifact_id"] == record.artifact_id and detail["starred"]
+    assert detail["cover_artifact_id"] == fixed and detail["starred"]
     def deny(*args, **kwargs):
         raise ValueError("project_access_denied")
     monkeypatch.setattr("src.style_api.authorize", deny)
     hidden = invoke(mcp, "get", id=key).structured_content
-    assert hidden["cover_unavailable"] and record.artifact_id not in str(hidden)
+    assert hidden["cover_unavailable"] and fixed not in str(hidden)
     body.update(operation_id="again", expected_version=2)
     assert web.post("/internal/styles/update", json=body).status_code == 422
 

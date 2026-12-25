@@ -50,12 +50,14 @@ class TaskTimingTests(unittest.TestCase):
                 queue = TaskQueueManager(self.store, ArtifactStore(self.root / 'artifacts'), Mock(), Mock(),
                     google_authorize=Mock(return_value={'organization_id': 'org'}),
                     **{name + '_channel': channel})
-                with self.at(50):
+                receipt = {"store_id": "test", "artifact_id": "original-" + name, "version_id": "version-" + name}
+                with self.at(50), patch("src.order_media.publish_original", return_value=receipt) as archive:
                     queue._execute_channel(TaskJob(task.task_id, task.project_id, engine, 'generate', params))
                 record = self.store.get(task.task_id)
-                self.assertEqual(record.status, 'completed')
+                self.assertEqual(record.status, 'completed', record.error)
                 self.assertEqual(record.duration_seconds, 40)
                 self.assertEqual(queue.artifacts.get(record.artifact_id, task.project_id).metadata['task_id'], task.task_id)
+                archive.assert_called_once()
                 channel.submit.assert_called_once()
 
     def test_restart_keeps_original_start_and_recovery_only_reads(self):

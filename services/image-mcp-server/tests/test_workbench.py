@@ -23,8 +23,11 @@ def test_workbench(channel, intent, version):
     if channel == "midjourney":
         code = {"midjourney-v8.2":"v8_2","midjourney-v9":"v9","midjourney-niji-8":"niji_8"}[executed]
         assert result["capability_id"] == f"mj.{code}.{action}"
-        with pytest.raises(ValueError, match="unsupported_parameter"):
-            validate(dict(params, iw=0))
+        if executed == "midjourney-v9" and intent == "reference":
+            assert validate(dict(params, iw=0))["iw"] == 0
+        else:
+            with pytest.raises(ValueError, match="midjourney iw requires"):
+                validate(dict(params, iw=0))
     if executed != "midjourney-v9":
         with pytest.raises(ValueError):
             validate(dict(params, thinking=True))

@@ -212,6 +212,7 @@ class ImageSchedulerP1bTest(unittest.TestCase):
                 codex_provider=MagicMock(),
                 gemini_provider=MagicMock(),
                 moss_provider=moss_provider,
+                google_authorize=MagicMock(return_value={"organization_id": "org", "user_id": "user"}),
                 moss_gpu=moss_gpu,
                 scheduler=sched,
             )
@@ -690,6 +691,7 @@ class ImageSchedulerP1bTest(unittest.TestCase):
                 codex_provider=MagicMock(),
                 gemini_provider=MagicMock(),
                 moss_provider=moss_provider,
+                google_authorize=MagicMock(return_value={"organization_id": "org", "user_id": "user"}),
                 moss_gpu=moss_gpu,
                 scheduler=sched,
             )
