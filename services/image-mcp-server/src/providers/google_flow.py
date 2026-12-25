@@ -11,7 +11,8 @@ from PIL import Image
 from .channel import ImageChannel, ChannelUnavailable
 from .comfyui import new_uuid7
 
-MODELS = ("nano2", "nano21", "nano-pro", "nano3")
+DEFAULT_FLOW_MODEL = "nano3"
+MODELS = (DEFAULT_FLOW_MODEL,)
 UPSCALES = ("2k", "4k")
 RUNTIME = "google-flow-channel-v1"
 MAX_BYTES = 48 << 20

@@ -215,7 +215,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     if (/^minimax[\/_-]h3/.test(id)) return /h3[-_/]max/.test(id) ? 'MiniMax H3 Max' : 'MiniMax H3'
     if (/^seedance|^bytedance\/seedance/.test(id)) return id.replace(/.*seedance[-_]/,'Seedance ').replace(/(\d)_(\d)/,'$1.$2').replace(/-reference-to-video$/,'').replaceAll('_',' ')
     return ({'moss-image':'MOSS Image'})[m.path] ||
-      ({nano2:'Nano Banana 2',nano21:'Nano Banana 2.1','nano-pro':'Nano Banana Pro',nano3:'Nano Banana 3'})[id] ||
+      ({'gemini-nano-banana-3':'Nano Banana 3',nano2:'Nano Banana 2',nano21:'Nano Banana 2.1','nano-pro':'Nano Banana Pro',nano3:'Nano Banana 3'})[id] ||
       m.label.split(' · ')[0].replaceAll('_',' ')
   }
   function provider(m) {
@@ -258,8 +258,13 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   const closeModels = bindModels(trigger, $('.vf-menu'), query, drawRows)
   $('.vf-count button').onclick = () => { prompt.value = ''; prompt.oninput(); prompt.focus() }
   $('.cr-search').onclick = () => { expand = !expand; drawMenu() }
-  function icon(p) {
+  function icon(p, route) {
     const mark = node('i')
+    const brand = route === 'apimart' ? route : p
+    if (['Google','Grok','apimart'].includes(brand) && typeof channelLogo === 'function') {
+      mark.innerHTML = channelLogo(brand)
+      return mark
+    }
     mark.innerHTML = path(Object.hasOwn(cards,p) ? cards[p][2] : 'M4 4h16v16H4z M8 8h8v8H8z')
     return mark
   }
@@ -281,7 +286,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       }, m === model)
       const desc = node('div',modelTitle(m))
       desc.append(node('small',status(m)))
-      row.append(icon(p), desc, node('code',via(m)))
+      row.append(icon(p,m.path), desc, node('code',via(m)))
       row.title = [m.model,m.endpoint,...m.personalBlockers].filter(Boolean).join(' · ')
       models.append(row)
     }
@@ -307,7 +312,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       providers.append(card)
     }
     trigger.disabled = false
-    trigger.replaceChildren(icon(selected),node('b',modelTitle(model)),node('code',via(model)))
+    trigger.replaceChildren(icon(selected,model.path),node('b',modelTitle(model)),node('code',via(model)))
     trigger.title = [modelTitle(model),via(model),status(model)].join(' · ')
     if ($('.vf-menu').matches(':popover-open')) drawRows()
   }
@@ -1327,19 +1332,26 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       if(!items.length) throw Error('NO_OPTIONS')
       const unique = new Map()
       for (const row of items) {
+        if (!video && ((row.path === 'google-flow' && row.model !== 'nano3') ||
+          (['gemini','google'].includes(row.path) && row.model !== 'gemini-nano-banana-3'))) continue
         const modes = row.personalBlockers.length && row.operations?.length && (video || !row.operations.includes('generate')) ? row.operations : [row.mode]
         for (const operation of modes) {
           const m = {...row, operation}
           unique.set(identity(m),m)
         }
       }
+      if (!unique.size) throw Error("NO_OPTIONS")
       menu = [...unique.values()].sort((a,b) => Number(!!a.personalBlockers.length)-Number(!!b.personalBlockers.length))
       loading = false
       const next = model && menu.find(m => identity(m) === identity(model))
       if (model && !next) {
         model.personalBlockers = ['此渠道已下线，请手动选择其他渠道']
         model.acceptsUpload = false
-        menu.push(model)
+        if (['google-flow','google','gemini'].includes(model.path)) {
+          model.personalBlockers = ['原模型不可用，请手动选择 Nano Banana 3']
+        } else {
+          menu.push(model)
+        }
       }
       choose(next || model || menu.find(m=>!m.personalBlockers.length && !m.budgetUnit) || menu[0])
     } catch (error) {

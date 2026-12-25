@@ -82,7 +82,7 @@ from .upgrade_admission import internal_upgrade_drain
 from .style_api import ImageServer, StyleAPI
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
-from .providers.google_flow import FlowChannel
+from .providers.google_flow import DEFAULT_FLOW_MODEL, FlowChannel
 from .providers.midjourney import ImageWeightError, MidjourneyChannel
 from .providers.channel import ImageChannel
 from .channel_discovery_client import ChannelDiscoveryClient
@@ -143,7 +143,7 @@ IMAGE_TOOLS_SCHEMA = [
                 "engine": {"type": "string", "enum": ["codex", "gemini", "google-flow", "grok", "apimart", "midjourney", "moss-image", "comfyui"], "default": "codex"},
                 "model": {
                     "type": "string",
-                    "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-3, gemini-nano-banana-2.1, gemini-3-pro-image, gemini-3.1-flash-image, gemini-3.1-flash-lite-image, midjourney-v9, midjourney-v8.2, midjourney-niji-8",
+                    "description": "Model identifier, e.g. gpt-image-2.6-sunburst, gpt-image-2.6-flare, gemini-nano-banana-3, nano3 (google-flow), midjourney-v9, midjourney-v8.2, midjourney-niji-8",
                 },
                 "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1", "4:3", "3:4", "2:3", "3:2"], "default": "16:9"},
                 "resolution": {"type": "string", "enum": ["1k", "2k", "4k"], "description": "Omit for Google Flow"},
@@ -573,7 +573,9 @@ def _infer_engine_from_model(engine: str, model: str | None) -> str:
         return "moss-image"
     if ml.startswith("grok"):
         return "grok"
-    if ml.startswith("gemini") or ml in ("nano2", "nano2.1", "nano3"):
+    if ml == DEFAULT_FLOW_MODEL:
+        return "google-flow"
+    if ml.startswith("gemini") or ml in ("nano2", "nano2.1", "nano21", "nano-pro"):
         return "gemini"
     return raw_engine
 
@@ -952,7 +954,7 @@ async def image_generate(
     - engine: 默认 "codex" (OpenAI Responses API 驱动)，亦可选 "gemini", "grok", "moss-image"
     - model:
         codex 引擎推荐: "gpt-image-2.6-sunburst" 或 "gpt-image-2.6-flare"；细节密度按目标景别与材质描述
-        gemini 引擎 (Google 渠道 Nano Banana 系列): 默认 "gemini-nano-banana-3" (Nano Banana 3，支持自动分层/可编辑 SVG/对象级无漂移精修)，可选 "gemini-nano-banana-2.1" (Nano Banana 2.1)、"gemini-3-pro-image" (Nano Banana Pro，旗舰光学摄影感，兼容 "-preview")、"gemini-3.1-flash-image" (Nano Banana 2，极速现实锚定，兼容 "-preview")、"gemini-3.1-flash-lite-image" (Nano Banana 2 Lite，轻量高性价比) 或 "gemini-2.5-flash-image" (Nano Banana，经典兼容底座)
+        gemini 引擎 (Google 渠道 Nano Banana 系列): 默认 "gemini-nano-banana-3" (Nano Banana 3，支持自动分层/可编辑 SVG/对象级无漂移精修)；google-flow 仅支持 "nano3" (Nano Banana 3)
         moss-image 引擎: "moss-image-sft-int8-convrot" (自托管 INT8-ConvRot 文字排版与版式生成)
     - aspect_ratio: "16:9", "9:16", "1:1", "4:3", "3:4"
     - resolution: "2k" (默认), "4k" (对齐 3840x2160 / 2160x3840 官方尺寸约束)
@@ -962,7 +964,7 @@ async def image_generate(
     """
     engine = _infer_engine_from_model(engine, model)
     resolved_model = model or (
-        {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
+        {"google-flow": DEFAULT_FLOW_MODEL, "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
          "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v9", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params: dict[str, Any] = {
@@ -1408,7 +1410,7 @@ async def image_edit(
     - reference_artifact_ids: 可选附加参考图 ID 列表 (如单品服装图、环境参考图)
     - mask_artifact_id: 可选局部修改遮罩 ID
     - prompt: 编辑指令，建议使用 "Change only X, preserve exact facial features, skin tone, and body pose"
-    - model: codex 默认 "gpt-image-2.6-sunburst" (或 "gpt-image-2.6-flare")；gemini 默认 "gemini-nano-banana-3" (Nano Banana 3)，可选 "gemini-nano-banana-2.1" (Nano Banana 2.1)、"gemini-3-pro-image" (Nano Banana Pro)、"gemini-3.1-flash-image" (Nano Banana 2)、"gemini-3.1-flash-lite-image" (Nano Banana 2 Lite)、"gemini-2.5-flash-image" (Nano Banana)
+    - model: codex 默认 "gpt-image-2.6-sunburst" (或 "gpt-image-2.6-flare")；gemini 默认 "gemini-nano-banana-3" (Nano Banana 3)；google-flow 仅支持 "nano3" (Nano Banana 3)
     - background: "auto", "transparent" (扣除背景生成透明底), "opaque"
     - quality: "auto", "low", "medium", "high", "xhigh", "max"
     """
@@ -1416,7 +1418,7 @@ async def image_edit(
     if moss_mode is not None and engine.lower() != "moss-image":
         raise ValueError("INVALID_ARGUMENT: moss_mode requires moss-image")
     resolved_model = model or (
-        {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
+        {"google-flow": DEFAULT_FLOW_MODEL, "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
          "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v8.2", "midjourney": "midjourney-v8.2", "moss-image": DEFAULT_MOSS_MODEL}.get(engine.lower(), "")
     )
     params = {
@@ -1520,7 +1522,7 @@ async def image_inpaint(
     """
     engine = _infer_engine_from_model(engine, model)
     resolved_model = model or (
-        {"google-flow": "nano2", "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
+        {"google-flow": DEFAULT_FLOW_MODEL, "codex": DEFAULT_IMAGE_MODEL, "gemini": DEFAULT_GEMINI_MODEL,
          "grok": queue_manager.grok_provider.model, "apimart": "midjourney-v9", "midjourney": "midjourney-v8.2"}.get(engine.lower(), "")
     )
     params = {
