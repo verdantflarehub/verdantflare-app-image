@@ -6,6 +6,7 @@ import json
 import os
 import re
 import uuid
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -109,6 +110,7 @@ async def handle_faceswap(
     http_client: httpx.AsyncClient | None = None,
     request_id: str | None = None,
     store=None,
+    actor=None,
 ) -> dict[str, Any]:
     """执行阶段二骨相置换与面容超分融合，内部向 image-face-fusion 发起零网络拷贝 RPC。"""
     # 1. 字段校验与范围规约
@@ -207,6 +209,8 @@ async def handle_faceswap(
             return {"status": "failed", "error": "facefusion_recovery_unavailable"}
         context["receipt_store_id"] = store_id
         request_headers["X-VF-Face-Receipt-Store"] = store_id
+        if actor:
+            context["actor"] = actor
         store.record_face_request(request_id, resolved_project_id, context)
 
     # 6. 发起内部 HTTP RPC（仅在 CUDA 运行态下向 :5056 申请 face-fusion 共享切片并注入 6 元组）
@@ -423,11 +427,12 @@ def publish_face_result(artifacts: ArtifactStore, context: dict, fuse_data: dict
         except FileExistsError:
             if json.loads(meta.read_text(encoding="utf-8")) != record.to_dict():
                 raise ValueError("facefusion_artifact_conflict") from None
-        directory = os.open(meta.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        if hasattr(os, "O_DIRECTORY"):
+            directory = os.open(meta.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
     return {"status": "completed", "project_id": project_id, "artifact": record.to_dict(),
@@ -448,6 +453,61 @@ def apply_face_receipt(artifacts, context, request_id, receipt):
     if not isinstance(digest, str) or len(digest) != 64 or not all(c in "0123456789abcdef" for c in digest):
         return None
     return publish_face_result(artifacts, context, proof["fusion"], expected_sha256=digest)
+
+
+_archive_locks = [threading.Lock() for _ in range(32)]
+
+
+def archive_face_result(store, artifacts, saved, actor, recheck):
+    with _archive_locks[hash(saved["request_id"]) % len(_archive_locks)]:
+        return _archive_face_result(store, artifacts, saved, actor, recheck)
+
+
+def _archive_face_result(store, artifacts, saved, actor, recheck):
+    from .order_media import publish_original, verify_original
+    from .tasks import TaskRecord
+
+    request_id = saved["request_id"]
+    project = saved["project_id"]
+    context = saved["request_data"]
+    result = saved["result"]
+    asset = result["artifact"]
+    if (not actor or context.get("actor") != actor or result.get("request_id") != request_id
+            or result.get("status") != "completed" or result.get("project_id") != project
+            or asset.get("artifact_id") != context["artifact_id"] or asset.get("project_id") != project
+            or asset.get("media_type") != "image/png" or not re.fullmatch(r"[0-9a-f]{32}", request_id)):
+        raise ValueError("face_receipt_mismatch")
+    key = "face-" + request_id
+    task = TaskRecord(task_id=key, project_id=project, idempotency_key=request_id, order_id=key,
+                      engine="facefusion", status="completed", created_at=asset["created_at"],
+                      updated_at=asset["created_at"], request_params={"channel_authority": actor})
+    expected = dict(sha256=asset["sha256"], size=asset["size_bytes"], mime="image/png")
+    recheck()
+    pinned = store.station_output(task, actor, 0)
+    if pinned:
+        if any(pinned[k] != v for k, v in expected.items()):
+            raise ValueError("face_receipt_mismatch")
+        ref = verify_original(store, task, actor, 0, pinned)
+    else:
+        # A lost commit response can outlive the local output.
+        try:
+            ref = verify_original(store, task, actor, 0, expected)
+        except ValueError as exc:
+            if str(exc) != "original_receipt_required":
+                raise
+            record = artifacts.get(context["artifact_id"], project)
+            path = artifacts.content_path(record)
+            if (record.to_dict() != asset or path.is_symlink() or not path.is_file()
+                    or path.stat().st_size != expected["size"] or expected["size"] <= 0):
+                raise ValueError("face_receipt_mismatch")
+            ref = publish_original(store, task, 0, path.read_bytes(), expected["mime"], expected["sha256"],
+                                   recheck=recheck)
+        else:
+            recheck()
+            store.pin_station_output(task, actor, 0, expected["sha256"], expected["size"], expected["mime"], ref)
+    recheck()
+    return dict(request_id=request_id, status="completed", project_id=project,
+                station_receipt={"artifact_id": "vfa1_" + ref["version_id"]}, **expected)
 
 
 async def recover_face_request(store, artifacts: ArtifactStore, request_id: str, client=None) -> dict:

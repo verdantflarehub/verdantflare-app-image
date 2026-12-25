@@ -565,9 +565,17 @@ class TaskStore:
                 "SELECT request_id FROM face_request_recovery WHERE result IS NULL AND recoverable=1 ORDER BY rowid",
             )]
 
-    def settle_face_request(self, request_id: str, result: dict) -> dict:
+    def settle_face_request(self, request_id: str, result: dict, *, local_actor=None) -> dict:
         with self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if local_actor:
+                context = {"artifact_id": result["artifact"]["artifact_id"], "actor": local_actor}
+                change = conn.execute(
+                    "UPDATE face_request_recovery SET project_id=?,request_data=? "
+                    "WHERE request_id=? AND request_data='{}' AND owner=? AND result IS NULL",
+                    (result["project_id"], json.dumps(context), request_id, _ACTIVITY_OWNER))
+                if change.rowcount != 1:
+                    raise ValueError("facefusion_request_state_changed")
             conn.execute("UPDATE face_request_recovery SET result=? WHERE request_id=? AND result IS NULL",
                          (json.dumps(result), request_id))
             row = conn.execute("SELECT result FROM face_request_recovery WHERE request_id=?", (request_id,)).fetchone()

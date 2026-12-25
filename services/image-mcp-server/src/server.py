@@ -63,7 +63,7 @@ from .sr_dashboard import (
     sr_page,
     sr_static_asset,
 )
-from .faceswap import handle_faceswap, recover_face_request
+from .faceswap import archive_face_result, handle_faceswap, recover_face_request
 from .media_input import public_schema
 from .imports import LIMITS as IMPORT_LIMITS, ImportStore, UUID7
 from .outputs import (
@@ -586,23 +586,24 @@ def _channel_stopped_result(engine: str, reason_code: str) -> types.CallToolResu
     )
 
 
-def _verify_sr_result(result, project, request_id, actor):
+def _verify_operator_result(result, project, request_id, actor, tool):
     from .imports import SHA256, UUID7
     from .providers.comfyui import new_uuid7
 
+    app_id = {"imagesr.upscale": "image-sr", "facefusion.swap": "image-face-fusion"}[tool]
     receipt = result.get("station_receipt")
     fixed = result.get("artifact_id")
     digest = result.get("sha256")
     size = result.get("size_bytes")
     if (not project or result.get("project_id") != project or result.get("request_id") != request_id
-            or result.get("tool") != "imagesr.upscale" or result.get("operator_app_id") != "image-sr"
-            or not isinstance(result.get("task_id"), str) or not result["task_id"].startswith("image-sr-")
-            or result.get("status") != "succeeded" or not isinstance(receipt, dict)
+            or result.get("tool") != tool or result.get("operator_app_id") != app_id
+            or not isinstance(result.get("task_id"), str) or not result["task_id"].startswith(app_id + "-")
+            or result.get("status") not in {"succeeded", "completed"} or not isinstance(receipt, dict)
             or not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:])
             or not isinstance(digest, str) or not SHA256.fullmatch(digest)
             or type(size) is not int or size <= 0 or result.get("media_type") != "image/png"
             or receipt != {"artifact_id": fixed, "sha256": digest, "size": size}):
-        raise ValueError("invalid_sr_receipt")
+        raise ValueError("invalid_operator_receipt")
     base = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
     token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN")
     if not base or not token or not actor:
@@ -622,7 +623,7 @@ def _verify_sr_result(result, project, request_id, actor):
             or version.get("size") != size or version.get("mime") != "image/png"
             or version.get("created_by") != user["user_id"] or version.get("organization_id") != user["organization_id"]
             or not all(UUID7.fullmatch(str(version.get(k))) for k in ("store_id", "artifact_id"))):
-        raise ValueError("invalid_sr_receipt")
+        raise ValueError("invalid_operator_receipt")
 
 
 async def _forward_to_operator_mcp(
@@ -724,11 +725,18 @@ async def _forward_to_operator_mcp(
             },
             is_error=True,
         )
-    if canonical_tool == "imagesr.upscale":
+    if canonical_tool == "facefusion.swap" and structured.get("status") in {"queued", "running", "pending"}:
+        if (body.get("id") != effective_request_id or structured.get("request_id") != effective_request_id
+                or structured.get("project_id", project_id) != project_id):
+            return _result({"status": "failed", "code": "ARCHIVE_UNAVAILABLE",
+                            "request_id": effective_request_id}, is_error=True)
+        structured = {k: structured[k] for k in ("status", "request_id", "task_id") if k in structured}
+    else:
         try:
             if body.get("id") != effective_request_id or body.get("jsonrpc") != "2.0":
-                raise ValueError("invalid_sr_response")
-            await asyncio.to_thread(_verify_sr_result, structured, project_id, effective_request_id, caller)
+                raise ValueError("invalid_operator_response")
+            await asyncio.to_thread(_verify_operator_result, structured, project_id,
+                                    effective_request_id, caller, canonical_tool)
         except (ValueError, httpx.HTTPError):
             return _result({"status": "failed", "code": "ARCHIVE_UNAVAILABLE", "retryable": True,
                             "request_id": effective_request_id}, is_error=True)
@@ -1559,6 +1567,27 @@ async def image_inpaint(
     )
 
 
+async def _face_delivery(store, request_id, project, actor):
+    saved = store.get_face_request(request_id)
+    if (not saved or saved["project_id"] != project or not actor
+            or saved["request_data"].get("actor") != actor):
+        return _result({"error": {"code": "not_found", "retryable": False}}, is_error=True)
+    result = await recover_face_request(store, artifacts, request_id)
+    if result.get("status") != "completed":
+        return _result(result)
+
+    def recheck():
+        if authorize(authority_client, project, actor, require_write=True) != actor:
+            raise ValueError("project_access_denied")
+
+    try:
+        saved["result"] = result
+        return _result(await asyncio.to_thread(archive_face_result, store, artifacts, saved, actor, recheck))
+    except (ValueError, KeyError, OSError, ArtifactNotFound, httpx.HTTPError, sqlite3.Error):
+        return _result({"status": "archive_pending", "request_id": request_id,
+                        "code": "ARCHIVE_UNAVAILABLE", "retryable": True}, is_error=True)
+
+
 @mcp.tool(name="image.faceswap")
 @_maintenance_response
 async def image_faceswap(
@@ -1613,16 +1642,17 @@ async def image_faceswap(
         )
 
     store = tasks
+    if not project_id:
+        project_id = artifacts.get(target_artifact_id).project_id
+    actor = await asyncio.to_thread(authorize, authority_client, project_id)
     tracked = bool(os.environ.get("FACEFUSION_REQUEST_TOKEN"))
     if request_id is not None:
         if not tracked:
             return _result({"error": {"code": "facefusion_recovery_unavailable", "retryable": False}}, is_error=True)
         if not project_id or not re.fullmatch(r"[0-9a-f]{32}", request_id):
             raise ValueError("invalid_face_request_identity")
-        if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
-            await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=True)
         binding = hashlib.sha256(json.dumps([
-            target_artifact_id, source_identity_artifact_id, identity_strength, restore_face,
+            actor["organization_id"], actor["user_id"], target_artifact_id, source_identity_artifact_id, identity_strength, restore_face,
             restoration_fidelity, target_face_index,
         ], separators=(",", ":")).encode()).hexdigest()
         try:
@@ -1630,13 +1660,13 @@ async def image_faceswap(
         except TaskConflict:
             return _result({"error": {"code": "facefusion_request_conflict", "retryable": False}}, is_error=True)
         if not accepted:
-            return _result(await recover_face_request(store, artifacts, request_id))
+            return await _face_delivery(store, request_id, project_id, actor)
         activity = request_id
     else:
-        activity = store.begin_activity("faceswap", track_face_request=tracked)
+        activity = store.begin_activity("faceswap", track_face_request=True)
 
     async def execute() -> types.CallToolResult:
-        options = {"request_id": activity, "store": store} if tracked else {}
+        options = {"request_id": activity, "store": store, "actor": actor} if tracked else {}
         try:
             res = await handle_faceswap(
                 artifacts=artifacts,
@@ -1658,7 +1688,7 @@ async def image_faceswap(
                     return _result(store.settle_face_request(activity, {
                         "request_id": activity, "status": "failed", "error": "request_not_accepted",
                     }))
-                store.discard_unsubmitted_face(activity)
+            store.discard_unsubmitted_face(activity)
             raise
         unconfirmed = res.pop("_execution_unconfirmed", False)
         if tracked:
@@ -1670,7 +1700,12 @@ async def image_faceswap(
             else:
                 store.discard_unsubmitted_face(activity)
         elif not unconfirmed:
-            await asyncio.to_thread(store.finish_activity, activity)
+            if res.get("status") == "completed":
+                res = store.settle_face_request(activity, {"request_id": activity, **res}, local_actor=actor)
+            else:
+                store.discard_unsubmitted_face(activity)
+        if res.get("status") == "completed":
+            return await _face_delivery(store, activity, project_id, actor)
         return _result(res)
 
     # A disconnected client must not interrupt a submitted provider operation.
@@ -1680,12 +1715,10 @@ async def image_faceswap(
 @mcp.tool(name="image.faceswap_status")
 async def image_faceswap_status(project_id: str, request_id: str) -> types.CallToolResult:
     """Read the original FaceFusion request and recover its artifact without resubmitting."""
-    if os.environ.get("IMAGE_PROJECT_SERVICE_URL", "").strip():
-        await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=False)
-    saved = tasks.get_face_request(request_id) if re.fullmatch(r"[0-9a-f]{32}", request_id) else None
-    if saved is None or saved["project_id"] != project_id:
+    actor = await asyncio.to_thread(authorize, authority_client, project_id, None, require_write=False)
+    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
         return _result({"error": {"code": "not_found", "retryable": False}}, is_error=True)
-    return _result(await recover_face_request(tasks, artifacts, request_id))
+    return await _face_delivery(tasks, request_id, project_id, actor)
 
 
 @mcp.tool(name="image.upscale")

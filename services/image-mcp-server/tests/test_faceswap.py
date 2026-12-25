@@ -86,9 +86,11 @@ class TestFaceSwap(unittest.TestCase):
             async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
                 original = await handle_faceswap(self.store, self.target_artifact.artifact_id,
                                                   self.source_artifact.artifact_id, project_id=self.project_id,
-                                                  request_id=activity, store=tasks, http_client=client)
+                                                  request_id=activity, store=tasks, http_client=client,
+                                                  actor={"user_id":"user", "organization_id":"org"})
                 self.assertTrue(original["_execution_unconfirmed"])
                 reopened = TaskStore(tasks.db_path)
+                self.assertEqual(reopened.get_face_request(activity)["request_data"]["actor"]["user_id"], "user")
                 reopened.enable_face_recovery(activity)
                 operation = "fixture-upgrade"
                 for _ in range(2):
@@ -252,28 +254,66 @@ class TestFaceSwap(unittest.TestCase):
 
     @patch("src.server.handle_faceswap")
     def test_mcp_image_faceswap_tool(self, mock_handle):
-        mock_handle.return_value = {
-            "status": "completed",
-            "project_id": "test-proj",
-            "artifact": {"artifact_id": "art-fused-999"},
-        }
+        from src.server import image_faceswap_status
+        from src.providers.comfyui import new_uuid7
+        from src.media_input import public_result
+        actor = {"user_id": "user", "organization_id": "org"}
+        tasks = TaskStore(Path(self.tmp_dir) / "tasks.db")
+        output = self.store.create_from_bytes(project_id=self.project_id, filename="output.png", data=self.png_data)
+        mock_handle.return_value = dict(status="completed", project_id=self.project_id,
+                                       artifact=output.to_dict(), download_path="/private")
+        upload_id = new_uuid7()
+        ref = dict(store_id=new_uuid7(), artifact_id=new_uuid7(), version_id=new_uuid7())
+        version = dict(**ref, created_by="user", organization_id="org")
+        calls = []
 
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            tool_res = loop.run_until_complete(
-                image_faceswap(
-                    target_artifact_id="art-target-1",
-                    source_identity_artifact_id="art-source-1",
-                )
-            )
-            self.assertIsNotNone(tool_res)
-            self.assertEqual(len(tool_res.content), 1)
-            parsed = json.loads(tool_res.content[0].text)
-            self.assertEqual(parsed["status"], "completed")
-            self.assertEqual(parsed["artifact"]["artifact_id"], "art-fused-999")
-        finally:
-            loop.close()
+        def station(request):
+            method, path = request.method, request.url.path
+            calls.append(method)
+            if path.endswith("generation-originals"):
+                upload = json.loads(request.content)["upload"]
+                version.update({k: upload[k] for k in ("source", "size", "sha256", "mime")})
+                return httpx.Response(200, json=dict(upload_id=upload_id))
+            if method == "GET":
+                return httpx.Response(200, json=dict(upload_id=upload_id, **ref,
+                                      state="committed" if "PUT" in calls else "prepared"))
+            if method == "PUT":
+                self.assertEqual(request.content, self.png_data)
+                return httpx.Response(200)
+            if path.endswith("/commit"):
+                raise httpx.ReadTimeout("lost response")
+            self.assertTrue(path.endswith("/media/resolve"))
+            return httpx.Response(200, json=version)
+
+        with (patch.dict(os.environ, FACEFUSION_OPERATOR_MCP_URL="", FACEFUSION_REQUEST_TOKEN="",
+                         IMAGE_ARTIFACT_SERVICE_URL="http://station", IMAGE_ARTIFACT_SERVICE_TOKEN="test"),
+              patch("src.server.authorize", return_value=actor) as auth,
+              patch("src.server.tasks", tasks), patch("src.server.artifacts", self.store),
+              patch("src.channel_authority.create_client",
+                    side_effect=lambda _: httpx.Client(transport=httpx.MockTransport(station)))):
+            reply = asyncio.run(image_faceswap(target_artifact_id=self.target_artifact.artifact_id,
+                                source_identity_artifact_id=self.source_artifact.artifact_id, project_id=self.project_id))
+            self.assertEqual(reply.structured_content["status"], "archive_pending")
+            rid = reply.structured_content["request_id"]
+            self.store.content_path(output).unlink()
+            def status():
+                return asyncio.run(image_faceswap_status(self.project_id, rid))
+            before = len(calls)
+            auth.return_value = dict(actor, user_id="other")
+            self.assertTrue(status().is_error)
+            self.assertEqual(len(calls), before)
+            auth.return_value = actor
+            for _ in range(2):
+                restored = status()
+                self.assertFalse(restored.is_error)
+                self.assertEqual(public_result(restored.structured_content)["artifact_id"], "vfa1_" + ref["version_id"])
+                self.assertNotIn("/private", restored.content[0].text)
+            version["created_by"] = "other"
+            self.assertTrue(status().is_error)
+            auth.side_effect = [actor, ValueError("project_access_denied")]
+            self.assertTrue(status().is_error)
+            self.assertEqual(calls.count("PUT"), 1)
+            mock_handle.assert_called_once()
 
 
 if __name__ == "__main__":
