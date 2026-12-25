@@ -220,6 +220,10 @@ class TestImageOperatorForwardingT312(unittest.TestCase):
                         }).encode("utf-8"))
                         return
                     sc = {"task_id": "image-sr-20261209-0001", "status": "succeeded", "artifact_id": "art-1111222233334444", "width": 2048, "height": 2048}
+                    if receipt := getattr(type(self), "receipt", None):
+                        sc.update(artifact_id=receipt["artifact_id"], station_receipt=receipt, request_id=payload["id"],
+                                  media_type="image/png", sha256="a"*64, size_bytes=42, project_id="prj-1",
+                                  tool="imagesr.upscale", operator_app_id="image-sr")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
@@ -236,12 +240,41 @@ class TestImageOperatorForwardingT312(unittest.TestCase):
             try:
                 with patch.dict(os.environ, {"IMAGESR_OPERATOR_MCP_URL": sr_url, "IMAGE_PROJECT_SERVICE_URL": ""}):
                     ok_res = asyncio.run(image_upscale(project_id="prj-1", source_artifact_id="art-0000000000000001", scale=2))
-                    self.assertFalse(ok_res.is_error)
-                    self.assertEqual(ok_res.structured_content["task_id"], "image-sr-20261209-0001")
-                    self.assertEqual(ok_res.structured_content["artifact_id"], "art-1111222233334444")
-                    self.assertTrue(ok_res.structured_content["deprecated_alias"])
+                    self.assertTrue(ok_res.is_error)
+                    self.assertEqual(ok_res.structured_content["code"], "ARCHIVE_UNAVAILABLE")
+                    self.assertNotIn("artifact_id", ok_res.structured_content)
                     self.assertNotIn("structuredContent", ok_res.structured_content)
 
+                    from src.providers.comfyui import new_uuid7
+                    from unittest.mock import Mock
+                    version = new_uuid7()
+                    fixed = "vfa1_" + version
+                    receipt = {"artifact_id": fixed, "sha256": "a"*64, "size": 42}
+                    document = dict(version_id=version, store_id=new_uuid7(), artifact_id=new_uuid7(),
+                                    sha256="a"*64, size=42, mime="image/png", created_by="u-sr-1",
+                                    organization_id="org-sr-1", source=dict(kind="task_output", project_id="prj-1",
+                                    service_id="image", run_id="image-sr-20261209-0001", task_id=new_uuid7()))
+                    client = Mock()
+                    client.post.return_value.raise_for_status.return_value.json.return_value = document
+                    _CallToolEnvelopeHandler.receipt = receipt
+                    with patch.dict(os.environ, IMAGE_ARTIFACT_SERVICE_URL="http://station",
+                                    IMAGE_ARTIFACT_SERVICE_TOKEN="test"), patch("src.server.authority_client", client), \
+                            patch("src.server.authorize", return_value=CALLER.get()):
+                        def run():
+                            return asyncio.run(image_upscale(project_id="prj-1", source_artifact_id="art-0000000000000001", scale=2))
+
+                        ok = run()
+                        self.assertFalse(ok.is_error)
+                        self.assertEqual(ok.structured_content["artifact_id"], fixed)
+                        self.assertTrue(ok.structured_content["deprecated_alias"])
+                        self.assertEqual(client.post.call_args.kwargs["json"]["artifact_id"], fixed)
+                        for field in ("created_by", "organization_id", "version_id", "sha256", "size"):
+                            with patch.dict(document, {field: "wrong"}):
+                                self.assertTrue(run().is_error)
+                        with patch.dict(document["source"], run_id="different"):
+                            self.assertTrue(run().is_error)
+                        with patch.dict(receipt, size=5):
+                            self.assertTrue(run().is_error)
                     _CallToolEnvelopeHandler.stopped = True
                     stop_res = asyncio.run(image_upscale(project_id="prj-1", source_artifact_id="art-0000000000000001", scale=2))
                     self.assertTrue(stop_res.is_error)

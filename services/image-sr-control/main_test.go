@@ -286,7 +286,7 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 		BaseURL: runtimeSrv.URL, HolderAppID: "image-sr", ConsumerKind: "image-sr",
 		TokenPath: tokPath, TTLSeconds: 90, PollInterval: 20 * time.Millisecond, IsStopped: gate.IsStopped,
 	}
-	projects := &operatorcontrol.AppProjectClient{
+	projects := &operatorcontrol.AppProjectClient{ArtifactURL: testStation(t, new(atomic.Int64)), ArtifactToken: "art-tok",
 		ProjectURL: projectSrv.URL, ProjectToken: "proj-secret-token", ArtifactRoot: artRoot,
 	}
 	srExec := &operatorcontrol.ImageSRExecutor{
@@ -518,18 +518,6 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 			_, _ = w.Write([]byte(`{"project_id":"prj-s7","revision_id":"rev-10","manifest":{"files":[]}}`))
 		case r.URL.Path == "/internal/v1/project/commit":
 			_, _ = w.Write([]byte(`{"revision_id":"rev-11"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads":
-			_, _ = w.Write([]byte(`{"upload_id":"up-s7-1"}`))
-		case r.Method == http.MethodPut && r.URL.Path == "/v2/artifacts/uploads/up-s7-1/content":
-			b, _ := io.ReadAll(r.Body)
-			if r.ContentLength != int64(len(b)) || len(b) == 0 {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			v2UploadedBytes.Store(int64(len(b)))
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && r.URL.Path == "/v2/artifacts/uploads/up-s7-1/commit":
-			_, _ = w.Write([]byte(`{"store_id":"st-1","artifact_id":"v2-art-1","version_id":"v2-ver-1"}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -575,7 +563,7 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 	}
 	projects := &operatorcontrol.AppProjectClient{
 		ProjectURL: projectSrv.URL, ProjectToken: "proj-tok",
-		ArtifactURL: projectSrv.URL, ArtifactToken: "art-tok",
+		ArtifactURL: testStation(t, &v2UploadedBytes), ArtifactToken: "art-tok",
 		ArtifactRoot: artRoot,
 	}
 	srExec := &operatorcontrol.ImageSRExecutor{
@@ -686,6 +674,9 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 	if !guardEvicted.Load() || reclaimCalls.Load() < 1 || workerWarm.Load() || settledReleases.Load() < 1 {
 		t.Fatalf("D-S7-6 regression: expected guard eviction, Runtime reclaim to 0, and settled release; got guardEvicted=%v reclaimCalls=%d workerWarm=%v settledReleases=%d",
 			guardEvicted.Load(), reclaimCalls.Load(), workerWarm.Load(), settledReleases.Load())
+	}
+	if body := wInflight.Body.String(); !strings.Contains(body, `"artifact_id":"vfa1_`) || strings.Contains(body, "local_output_path") || strings.Contains(body, "artifact_v2") || strings.Contains(body, "output_artifact_id") {
+		t.Fatal("unexpected public SR result")
 	}
 	if v2UploadedBytes.Load() <= 0 || !strings.Contains(wInflight.Body.String(), `"new_revision_id":"rev-11"`) {
 		t.Fatalf("D-S7-5 streaming Artifact v2 upload failed: bytes=%d body=%s", v2UploadedBytes.Load(), wInflight.Body.String())
@@ -804,7 +795,9 @@ func TestImageSRRunningNonStoppedTaskConvergesReclaimingLeaseToReleased(t *testi
 				BaseURL: runtimeSrv.URL, HolderAppID: "image-sr", ConsumerKind: "image-sr",
 				TokenPath: tokPath, TTLSeconds: 90, PollInterval: 15 * time.Millisecond, IsStopped: gate.IsStopped,
 			}
-			projects := &operatorcontrol.AppProjectClient{ArtifactRoot: artRoot}
+			projectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{}`)) }))
+			defer projectSrv.Close()
+			projects := &operatorcontrol.AppProjectClient{ProjectURL: projectSrv.URL, ProjectToken: "test", ArtifactURL: testStation(t, new(atomic.Int64)), ArtifactToken: "art-tok", ArtifactRoot: artRoot}
 			srExec := &operatorcontrol.ImageSRExecutor{
 				EngineBaseURL: engineSrv.URL, RuntimeToken: "rt-tok",
 				StartupWait: 5 * time.Second, HeartbeatTick: 40 * time.Millisecond, PollTick: 15 * time.Millisecond,
@@ -846,4 +839,55 @@ func TestImageSRRunningNonStoppedTaskConvergesReclaimingLeaseToReleased(t *testi
 func jsonNumber(n int64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+func testStation(t *testing.T, uploaded *atomic.Int64) string {
+	const id = "01900000-0000-7000-8000-000000000001"
+	const path = "/v2/artifacts/uploads/" + id
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	var doc map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		rid := r.Header.Get("X-Request-Id")
+		if rid == "" || seen[rid] || r.Header.Get("Authorization") != "Bearer art-tok" {
+			t.Error("invalid authorization or repeated request")
+		}
+		seen[rid] = true
+		switch r.Method + " " + r.URL.Path {
+		case "POST /v2/artifacts/generation-originals":
+			var req struct {
+				Upload map[string]any
+				Output string `json:"output_id"`
+			}
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Output != "0" || req.Upload["source"].(map[string]any)["kind"] != "task_output" {
+				t.Error("invalid original")
+			}
+			doc = req.Upload
+			doc["artifact_id"] = id
+			doc["version_id"] = id
+			doc["store_id"] = id
+			doc["organization_id"] = r.Header.Get("X-Organization-Id")
+			doc["created_by"] = r.Header.Get("X-User-Id")
+			json.NewEncoder(w).Encode(map[string]string{"artifact_id": id, "version_id": id, "upload_id": id, "state": "prepared"})
+		case "PUT " + path + "/content":
+			b, _ := io.ReadAll(r.Body)
+			sum := sha256.Sum256(b)
+			if len(b) == 0 || int64(len(b)) != r.ContentLength || hex.EncodeToString(sum[:]) != doc["sha256"] {
+				t.Error("invalid media")
+			}
+			uploaded.Store(int64(len(b)))
+		case "POST " + path + "/commit":
+			if b, _ := io.ReadAll(r.Body); len(b) != 0 || uploaded.Load() == 0 {
+				t.Error("invalid commit")
+			}
+			json.NewEncoder(w).Encode(doc)
+		default:
+			t.Errorf("unexpected Station path %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }

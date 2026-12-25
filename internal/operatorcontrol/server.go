@@ -87,6 +87,7 @@ type TaskRefPreview struct {
 }
 
 type TaskRecord struct {
+	Archive           *srArchive       `json:"srArchive,omitempty"`
 	GalleryHidden     bool             `json:"galleryHidden,omitempty"`
 	CleanupKind       string           `json:"cleanupKind,omitempty"`
 	TaskID            string           `json:"taskId"`
@@ -142,6 +143,7 @@ type Server struct {
 	SRExecutor     *ImageSRExecutor
 	Projects       *AppProjectClient
 
+	archiveMu  [32]sync.Mutex
 	mu         sync.Mutex
 	seq        int
 	tasks      []TaskRecord
@@ -472,6 +474,9 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			}
 			items = visible
 		}
+		for i := range items {
+			items[i] = dashboardTask(items[i])
+		}
 		s.populateTaskListThumbnails(items)
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
@@ -532,7 +537,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		if replayed {
 			code = http.StatusOK
 		}
-		writeJSON(w, code, rec)
+		writeJSON(w, code, dashboardTask(rec))
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/tasks/") && r.Method == http.MethodGet {
@@ -546,6 +551,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
+		rec = dashboardTask(rec)
 		s.populateTaskPreviews(&rec)
 		writeJSON(w, http.StatusOK, rec)
 		return
@@ -658,8 +664,23 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			"project_id":      rec.ProjectID,
 			"created_at":      rec.CreatedAt,
 		}
-		for k, v := range rec.Result {
-			res[k] = v
+		if rec.AppID == "image-sr" && rec.Status == "succeeded" {
+			for _, k := range []string{"width", "height", "media_type", "size_bytes", "sha256", "new_revision_id", "station_receipt"} {
+				if v, ok := rec.Result[k]; ok {
+					res[k] = v
+				}
+			}
+			receipt, _ := rec.Result["station_receipt"].(map[string]any)
+			fixed, _ := receipt["artifact_id"].(string)
+			if rec.Archive == nil || !strings.HasPrefix(fixed, "vfa1_") || !stationID.MatchString(fixed[5:]) {
+				writeMCPToolError(w, 503, rpc.ID, errSRArchive.Code, errSRArchive.Message)
+				return
+			}
+			res["artifact_id"] = fixed
+		} else if rec.Status != "archive_pending" {
+			for k, v := range rec.Result {
+				res[k] = v
+			}
 		}
 		isErr := rec.Status == "failed"
 		if isErr && rec.ErrorCode != "" {
@@ -730,6 +751,12 @@ func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgI
 		}
 	}
 
+	if s.Spec.AppID == "image-sr" && s.SRExecutor != nil && s.SRExecutor.Configured() {
+		c := s.SRExecutor.Projects
+		if c == nil || c.ProjectURL == "" || c.ProjectToken == "" || c.ArtifactRoot == "" || c.ArtifactURL == "" || c.ArtifactToken == "" || s.Authorize == nil {
+			return TaskRecord{}, false, &ControlError{Status: 503, Code: "ARCHIVE_UNAVAILABLE", Message: "image archive unavailable"}
+		}
+	}
 	digest := computeDigest(params)
 	buildRecord := func(seq int64) TaskRecord {
 		now := nowRFC3339()
@@ -760,8 +787,11 @@ func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgI
 	if s.Store != nil {
 		var err error
 		rec, replayed, err = s.Store.CreateOrReplay(ctx, buildRecord, orgID, projectID, idemKey, digest)
-		if err != nil || replayed {
+		if err != nil {
 			return rec, replayed, err
+		}
+		if replayed {
+			return s.replaySR(ctx, rec, userID, resolved)
 		}
 	} else {
 		s.mu.Lock()
@@ -773,7 +803,7 @@ func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgI
 						return TaskRecord{}, false, ErrIdempotencyConflict
 					}
 					s.mu.Unlock()
-					return t, true, nil
+					return s.replaySR(ctx, t, userID, resolved)
 				}
 			}
 		}
@@ -794,6 +824,9 @@ func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgI
 		doneRec, execErr := s.SRExecutor.RunTask(ctx, s, rec, resolved)
 		if execErr != nil && errors.Is(execErr, ErrAppStopped) {
 			return doneRec, false, ErrAppStopped
+		}
+		if execErr != nil && doneRec.Status == "archive_pending" {
+			return doneRec, false, errSRArchive
 		}
 		return doneRec, false, nil
 	}
@@ -877,7 +910,7 @@ func (s *Server) isStoppedFresh(ctx context.Context) bool {
 	return false
 }
 
-func (s *Server) saveTask(ctx context.Context, rec TaskRecord) {
+func (s *Server) saveTask(ctx context.Context, rec TaskRecord) error {
 	if rec.Result != nil {
 		if aid, ok := rec.Result["output_artifact_id"].(string); ok && aid != "" {
 			rec.OutputArtifactID = aid
@@ -886,17 +919,17 @@ func (s *Server) saveTask(ctx context.Context, rec TaskRecord) {
 		}
 	}
 	if s.Store != nil {
-		_ = s.Store.Update(ctx, rec)
-		return
+		return s.Store.Update(ctx, rec)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.tasks {
 		if s.tasks[i].TaskID == rec.TaskID {
 			s.tasks[i] = rec
-			return
+			return nil
 		}
 	}
+	return errors.New("task missing")
 }
 
 func (s *Server) markTaskFailed(ctx context.Context, rec TaskRecord, code, message string) TaskRecord {

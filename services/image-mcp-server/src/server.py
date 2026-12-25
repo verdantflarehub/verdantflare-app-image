@@ -586,6 +586,45 @@ def _channel_stopped_result(engine: str, reason_code: str) -> types.CallToolResu
     )
 
 
+def _verify_sr_result(result, project, request_id, actor):
+    from .imports import SHA256, UUID7
+    from .providers.comfyui import new_uuid7
+
+    receipt = result.get("station_receipt")
+    fixed = result.get("artifact_id")
+    digest = result.get("sha256")
+    size = result.get("size_bytes")
+    if (not project or result.get("project_id") != project or result.get("request_id") != request_id
+            or result.get("tool") != "imagesr.upscale" or result.get("operator_app_id") != "image-sr"
+            or not isinstance(result.get("task_id"), str) or not result["task_id"].startswith("image-sr-")
+            or result.get("status") != "succeeded" or not isinstance(receipt, dict)
+            or not isinstance(fixed, str) or not fixed.startswith("vfa1_") or not UUID7.fullmatch(fixed[5:])
+            or not isinstance(digest, str) or not SHA256.fullmatch(digest)
+            or type(size) is not int or size <= 0 or result.get("media_type") != "image/png"
+            or receipt != {"artifact_id": fixed, "sha256": digest, "size": size}):
+        raise ValueError("invalid_sr_receipt")
+    base = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
+    token = os.environ.get("IMAGE_ARTIFACT_SERVICE_TOKEN")
+    if not base or not token or not actor:
+        raise ValueError("station_unavailable")
+    user = authorize(authority_client, project, actor)
+    response = authority_client.post(
+        base + "/v2/artifacts/media/resolve", follow_redirects=False, timeout=45,
+        headers={"Authorization": "Bearer " + token, "X-User-Id": user["user_id"],
+                 "X-Organization-Id": user["organization_id"], "X-Project-Id": project,
+                 "X-Request-Id": new_uuid7()}, json={"project_id": project, "artifact_id": fixed})
+    version = response.raise_for_status().json()
+    source = version.get("source") if isinstance(version, dict) else None
+    if (not isinstance(source, dict) or source.get("project_id") != project
+            or source.get("kind") != "task_output" or source.get("service_id") != "image"
+            or source.get("run_id") != result["task_id"] or not UUID7.fullmatch(str(source.get("task_id")))
+            or version.get("version_id") != fixed[5:] or version.get("sha256") != digest
+            or version.get("size") != size or version.get("mime") != "image/png"
+            or version.get("created_by") != user["user_id"] or version.get("organization_id") != user["organization_id"]
+            or not all(UUID7.fullmatch(str(version.get(k))) for k in ("store_id", "artifact_id"))):
+        raise ValueError("invalid_sr_receipt")
+
+
 async def _forward_to_operator_mcp(
     operator_mcp_url: str,
     canonical_tool: str,
@@ -685,6 +724,14 @@ async def _forward_to_operator_mcp(
             },
             is_error=True,
         )
+    if canonical_tool == "imagesr.upscale":
+        try:
+            if body.get("id") != effective_request_id or body.get("jsonrpc") != "2.0":
+                raise ValueError("invalid_sr_response")
+            await asyncio.to_thread(_verify_sr_result, structured, project_id, effective_request_id, caller)
+        except (ValueError, httpx.HTTPError):
+            return _result({"status": "failed", "code": "ARCHIVE_UNAVAILABLE", "retryable": True,
+                            "request_id": effective_request_id}, is_error=True)
     structured["deprecated_alias"] = True
     structured["canonical_tool"] = canonical_tool
     return _result(structured)

@@ -465,7 +465,7 @@ func (c *AppProjectClient) AuthorizeAndResolveInput(ctx context.Context, userID,
 }
 
 // SaveOutputArtifactFromFile streams a generated PNG from disk into the shared image-projects
-// ArtifactStore and (when configured) Station Artifact v2 without loading full ~35 MB buffers into RAM.
+// ArtifactStore. The caller journals the upload identity before transferring any media.
 func (c *AppProjectClient) SaveOutputArtifactFromFile(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID, srcPNGPath string, meta map[string]any) (map[string]any, error) {
 	artSum := sha256.Sum256([]byte("sr:" + taskID))
 	artifactID := "art-" + hex.EncodeToString(artSum[:])[:16]
@@ -516,15 +516,9 @@ func (c *AppProjectClient) SaveOutputArtifactFromFile(ctx context.Context, userI
 			}
 		}
 	}
-	if shaHex == "" {
-		sHex, sz, _, _, hErr := inspectFileSHA256AndDims(srcPNGPath)
-		if hErr != nil {
-			return nil, hErr
-		}
-		shaHex = sHex
-		sizeBytes = sz
+	if localContentPath == "" {
+		return nil, errors.New("output cache unavailable")
 	}
-
 	res := map[string]any{
 		"artifact_id":        artifactID,
 		"output_artifact_id": artifactID,
@@ -536,22 +530,7 @@ func (c *AppProjectClient) SaveOutputArtifactFromFile(ctx context.Context, userI
 		"width":              w,
 		"height":             h,
 	}
-	if localContentPath != "" {
-		res["local_output_path"] = localContentPath
-	}
-
-	uploadPath := localContentPath
-	if uploadPath == "" {
-		uploadPath = srcPNGPath
-	}
-	if c != nil && c.ArtifactURL != "" && c.ArtifactToken != "" && userID != "" && orgID != "" {
-		if v2Ref, revID, err := c.uploadAndCommitV2FromFile(ctx, userID, orgID, projectID, expectedRevID, taskID, filename, shaHex, sizeBytes, uploadPath); err == nil && v2Ref != nil {
-			res["artifact_v2"] = v2Ref
-			if revID != "" {
-				res["new_revision_id"] = revID
-			}
-		}
-	}
+	res["local_output_path"] = localContentPath
 	return res, nil
 }
 
@@ -579,102 +558,13 @@ func (c *AppProjectClient) SaveOutputArtifact(ctx context.Context, userID, orgID
 	return c.SaveOutputArtifactFromFile(ctx, userID, orgID, projectID, expectedRevID, taskID, tmpPath, meta)
 }
 
-func (c *AppProjectClient) uploadAndCommitV2FromFile(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID, filename, shaHex string, sizeBytes int64, filePath string) (map[string]string, string, error) {
-	reqID := newUUIDv7()
-	prepBody, _ := json.Marshal(map[string]any{
-		"write_id": newUUIDv7(),
-		"source":   map[string]any{"kind": "operator_output", "project_id": projectID},
-		"sha256":   shaHex,
-		"size":     sizeBytes,
-		"mime":     "image/png",
-	})
-	prepReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ArtifactURL+"/v2/artifacts/uploads", bytes.NewReader(prepBody))
-	if err != nil {
-		return nil, "", err
-	}
-	prepReq.Header.Set("Authorization", "Bearer "+c.ArtifactToken)
-	prepReq.Header.Set("Content-Type", "application/json")
-	prepReq.Header.Set("X-User-Id", userID)
-	prepReq.Header.Set("X-Organization-Id", orgID)
-	prepReq.Header.Set("X-Request-Id", reqID)
-	prepResp, err := c.httpClient().Do(prepReq)
-	if err != nil {
-		return nil, "", err
-	}
-	defer prepResp.Body.Close()
-	if prepResp.StatusCode < 200 || prepResp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("artifact v2 prepare %d", prepResp.StatusCode)
-	}
-	var prepDoc struct {
-		UploadID string `json:"upload_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(prepResp.Body, 64<<10)).Decode(&prepDoc); err != nil || prepDoc.UploadID == "" {
-		return nil, "", errors.New("missing upload_id")
-	}
-
-	bodyFile, err := os.Open(filePath)
-	if err != nil {
-		return nil, "", err
-	}
-	defer bodyFile.Close()
-	putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, c.ArtifactURL+"/v2/artifacts/uploads/"+url.PathEscape(prepDoc.UploadID)+"/content", bodyFile)
-	if err != nil {
-		return nil, "", err
-	}
-	putReq.ContentLength = sizeBytes
-	putReq.GetBody = func() (io.ReadCloser, error) {
-		return os.Open(filePath)
-	}
-	putReq.Header.Set("Authorization", "Bearer "+c.ArtifactToken)
-	putReq.Header.Set("Content-Type", "application/octet-stream")
-	putReq.Header.Set("X-User-Id", userID)
-	putReq.Header.Set("X-Organization-Id", orgID)
-	putReq.Header.Set("X-Request-Id", reqID)
-	putResp, err := c.httpClient().Do(putReq)
-	if err != nil {
-		return nil, "", err
-	}
-	putResp.Body.Close()
-	if putResp.StatusCode < 200 || putResp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("artifact v2 put %d", putResp.StatusCode)
-	}
-
-	comReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ArtifactURL+"/v2/artifacts/uploads/"+url.PathEscape(prepDoc.UploadID)+"/commit", bytes.NewReader([]byte(`{}`)))
-	if err != nil {
-		return nil, "", err
-	}
-	comReq.Header.Set("Authorization", "Bearer "+c.ArtifactToken)
-	comReq.Header.Set("Content-Type", "application/json")
-	comReq.Header.Set("X-User-Id", userID)
-	comReq.Header.Set("X-Organization-Id", orgID)
-	comReq.Header.Set("X-Request-Id", reqID)
-	comResp, err := c.httpClient().Do(comReq)
-	if err != nil {
-		return nil, "", err
-	}
-	defer comResp.Body.Close()
-	if comResp.StatusCode < 200 || comResp.StatusCode >= 300 {
-		return nil, "", fmt.Errorf("artifact v2 commit %d", comResp.StatusCode)
-	}
-	var verDoc struct {
-		StoreID    string `json:"store_id"`
-		ArtifactID string `json:"artifact_id"`
-		VersionID  string `json:"version_id"`
-	}
-	if err := json.NewDecoder(io.LimitReader(comResp.Body, 64<<10)).Decode(&verDoc); err != nil {
-		return nil, "", err
-	}
-	cref := map[string]string{
-		"store_id":    verDoc.StoreID,
-		"artifact_id": verDoc.ArtifactID,
-		"version_id":  verDoc.VersionID,
-	}
+func (c *AppProjectClient) associateSR(ctx context.Context, userID, orgID, projectID, expectedRevID, taskID, filename, commitID string, cref map[string]string) string {
 	var newRevID string
 	if c.ProjectURL != "" && c.ProjectToken != "" && expectedRevID != "" {
 		pBody, _ := json.Marshal(map[string]any{
 			"project_id":           projectID,
 			"expected_revision_id": expectedRevID,
-			"commit_id":            newUUIDv7(),
+			"commit_id":            commitID,
 			"changes": map[string]any{
 				"upsert_files": []map[string]any{{
 					"path":        "image-sr/" + taskID + "/" + filename,
@@ -689,18 +579,20 @@ func (c *AppProjectClient) uploadAndCommitV2FromFile(ctx context.Context, userID
 			pReq.Header.Set("Content-Type", "application/json")
 			pReq.Header.Set("X-User-Id", userID)
 			pReq.Header.Set("X-Organization-Id", orgID)
-			pReq.Header.Set("X-Request-Id", reqID)
+			pReq.Header.Set("X-Request-Id", newUUIDv7())
 			if pResp, dErr := c.httpClient().Do(pReq); dErr == nil {
 				var cDoc struct {
 					RevisionID string `json:"revision_id"`
 				}
 				_ = json.NewDecoder(io.LimitReader(pResp.Body, 64<<10)).Decode(&cDoc)
 				pResp.Body.Close()
-				newRevID = cDoc.RevisionID
+				if pResp.StatusCode/100 == 2 {
+					newRevID = cDoc.RevisionID
+				}
 			}
 		}
 	}
-	return cref, newRevID, nil
+	return newRevID
 }
 
 func (c *AppProjectClient) LoadArtifactRawBytes(projectID, artifactID string) []byte {
@@ -2074,11 +1966,15 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 	}
 	settled = true
 
-	task.Status = "succeeded"
+	task.Status = "archive_pending"
 	task.Result = saved
-	task.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	srv.saveTask(execCtx, task)
-	return task, nil
+	task.Archive = &srArchive{WriteID: newUUIDv7(), CommitID: newUUIDv7(), Revision: resolved.RevisionID,
+		SHA: saved["sha256"].(string), Size: int64(saved["size_bytes"].(int)), SourceSHA: resolved.SHA256}
+	task.UpdatedAt = nowRFC3339()
+	if err := srv.saveTask(execCtx, task); err != nil {
+		return task, err
+	}
+	return srv.finishSRArchive(execCtx, task, false)
 }
 
 func (e *ImageSRExecutor) httpClient() *http.Client {
