@@ -104,6 +104,16 @@ export async function runOutputMetadataTests() {
   assert.equal(context.taskStructureKey([task]), context.taskStructureKey([loaded]), 'media completion and subsequent polls preserve the list structure');
   assert.notEqual(context.taskStructureKey([loaded]), context.taskStructureKey([{ ...loaded, status: 'failed' }]));
   assert.notEqual(context.taskStructureKey([loaded]), context.taskStructureKey([]));
+  const failed = { ...task, status: 'failed', modeCode: 'R2I', ...labels() };
+  const tags = html.match(/<div class="tags">\s*<span title="模式码">[\s\S]*?<\/div>/)[0];
+  const renderTags = vm.runInContext('t => `' + tags + '`', context);
+  assert.doesNotMatch(renderTags(failed), /未测得/);
+  assert.match(renderTags(failed), />R2I</);
+  assert.match(html, /\.task-card \.card-foot \.tags span:empty\s*\{\s*display: none/);
+  context.updateTaskOutput(failed);
+  assert.deepEqual(spans.map(span => span.textContent), ['R2I', '', '', '', '']);
+  context.updateTaskOutput({ ...task, ...labels({ format: 'PNG', sizeBytes: 100 }) });
+  assert.deepEqual(spans.map(span => span.textContent), ['I2I', 'PNG', '', '', '100B']);
   context.updateTaskOutput(loaded);
   assert.equal(thumbnailUpdates, 1);
   assert.deepEqual(spans.map(span => span.textContent), ['I2I', 'PNG', '≈16:9', '1672×941 px', '2.08MB']);

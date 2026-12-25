@@ -956,6 +956,10 @@
       gap: 5px;
     }
 
+    .task-card .card-foot .tags span:empty {
+      display: none;
+    }
+
     .tags span,
     .card-chip {
       max-width: 100%;
@@ -3076,13 +3080,18 @@
       return JSON.stringify(tasks.map(({ img, resShort, resolution, aspectRatio, pixels, formatLabel, sizeLabel, duration, ...task }) => task));
     }
 
+    function cardTagValue(value) {
+      return value && !value.endsWith('未测得') ? value : '';
+    }
+
     function updateTaskOutput(task) {
       if (task.img) updateCardThumb(task.id, task.img, task.title);
       const key = CSS.escape(task.id);
       const labels = [task.modeCode, task.formatLabel, task.aspectRatio, task.resShort, task.sizeLabel];
       const spans = galleryContainer.querySelectorAll(`.task-card[data-task-id="${key}"] .card-foot .tags span`);
       spans.forEach((span, index) => {
-        if (span.textContent !== labels[index]) span.textContent = labels[index];
+        const value = cardTagValue(labels[index]);
+        if (span.textContent !== value) span.textContent = value;
       });
       const cell = taskTableContainer.querySelector(`[data-output-task="${key}"]`);
       const text = labels.join(' · ');
@@ -3391,10 +3400,10 @@
             <div class="card-foot">
               <div class="tags">
                 <span title="模式码">${t.modeCode}</span>
-                <span title="输出格式">${t.formatLabel}</span>
-                <span title="实际画幅比">${t.aspectRatio}</span>
-                <span title="实际像素尺寸">${t.resShort}</span>
-                <span title="原图文件大小">${t.sizeLabel}</span>
+                <span title="输出格式">${cardTagValue(t.formatLabel)}</span>
+                <span title="实际画幅比">${cardTagValue(t.aspectRatio)}</span>
+                <span title="实际像素尺寸">${cardTagValue(t.resShort)}</span>
+                <span title="原图文件大小">${cardTagValue(t.sizeLabel)}</span>
               </div>
               ${renderMoreMenu(t.id, Boolean(t.isNsfw))}
             </div>
