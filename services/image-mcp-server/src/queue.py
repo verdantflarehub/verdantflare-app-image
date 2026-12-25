@@ -716,8 +716,7 @@ class TaskQueueManager:
                     engine['enabled'] = self.channel_directory.resolve(name, 'image.generate') == channel.endpoint
         engines.append(dict(engine="google-flow", channel="google-flow", channel_name="Google Flow",
                             model=google_flow.DEFAULT_FLOW_MODEL, supported_models=list(google_flow.MODELS),
-                            model_catalog=[dict(model_id=google_flow.DEFAULT_FLOW_MODEL, display_name="Nano Banana 3",
-                                                mark="NB3", model_logo="nano-banana.png", model_logo_mime="image/png")],
+                            model_catalog=[dict(model_id=google_flow.DEFAULT_FLOW_MODEL, display_name="Nano Banana 3")],
                             modes=["generate"], aspect_ratios=["16:9", "9:16", "1:1"],
                             max_reference_images=1, accepts_reference_artifacts=True, adapter_version=google_flow.RUNTIME,
                             enabled=bool(self.flow_channel and (self.channel_directory is None or
