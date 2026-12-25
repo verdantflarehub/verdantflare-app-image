@@ -1,7 +1,10 @@
+import io
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from PIL import Image
 
 from src.artifacts import ArtifactStore
 from src.providers.google_channel import ChannelUnavailable
@@ -46,11 +49,20 @@ class GoogleQueueTests(unittest.TestCase):
         self.channel.submit.assert_not_called()
 
     def test_completed_collection_reuses_artifact_after_crash(self):
+        # Exercise the local collection/recovery path with an isolated archive transport.
+        archive = self.enterContext(patch('src.order_media.publish_original', return_value={
+            'store_id': 'store-test', 'artifact_id': 'original-test', 'version_id': 'version-test',
+        }))
         self.channel.submit.return_value = {'accepted': True, 'state': 'completed', 'call_id': 'call'}
         self.channel.recover.return_value = self.channel.submit.return_value
-        self.channel.result.return_value = (b'validated-by-transport', 'image/png')
+        png = io.BytesIO()
+        Image.new('RGB', (512, 512), 'green').save(png, format='PNG')
+        self.channel.result.return_value = (png.getvalue(), 'image/png')
         self.queue._execute_google(self.job)
         first = self.store.get(self.record.task_id)
+        self.assertEqual(first.status, 'completed', first.error)
+        self.assertTrue(first.artifact_id)
+        self.assertEqual(archive.call_args.args[3], png.getvalue())
         self.store.update_status(first.task_id, 'running', phase='collecting')
         self.queue._execute_google(self.job, recovery=True)
         self.assertEqual(self.store.get(first.task_id).artifact_id, first.artifact_id)
@@ -126,13 +138,6 @@ class GoogleQueueTests(unittest.TestCase):
     def test_supported_gemini_models_allowed_and_unsupported_rejected(self):
         valid_models = {
             'gemini-nano-banana-3': 'gemini-nano-banana-3',
-            'gemini-nano-banana-2.1': 'gemini-nano-banana-2.1',
-            'gemini-3.1-flash-lite-image': 'gemini-3.1-flash-lite-image',
-            'gemini-3.1-flash-image': 'gemini-3.1-flash-image',
-            'gemini-3-pro-image': 'gemini-3-pro-image',
-            'gemini-2.5-flash-image': 'gemini-2.5-flash-image',
-            'gemini-3-pro-image-preview': 'gemini-3-pro-image',
-            'gemini-3.1-flash-image-preview': 'gemini-3.1-flash-image',
         }
         for m, expected in valid_models.items():
             with self.subTest(model=m):
@@ -140,7 +145,10 @@ class GoogleQueueTests(unittest.TestCase):
                 prepared = self.queue.prepare('gemini', 'project-test', params)
                 self.assertEqual(prepared['model'], expected)
 
-        invalid_models = ['imagen-4-ultra', 'imagen-4.0-ultra-generate-001', 'gemini-unknown-model', 'gpt-4o']
+        invalid_models = [
+            'gemini-nano-banana-2.1', 'gemini-3.1-flash-lite-image', 'gemini-3.1-flash-image',
+            'gemini-3-pro-image', 'gemini-2.5-flash-image', 'gemini-3-pro-image-preview',
+            'gemini-3.1-flash-image-preview', 'imagen-4-ultra', 'imagen-4.0-ultra-generate-001', 'gemini-unknown-model', 'gpt-4o']
         for m in invalid_models:
             with self.subTest(invalid_model=m), self.assertRaises(ValueError):
                 self.queue.prepare('gemini', 'project-test', {'action': 'generate', 'prompt': 'test', 'budget_limit': '1', 'model': m})
@@ -153,15 +161,11 @@ class GoogleQueueTests(unittest.TestCase):
             gemini_cap.get('supported_models'),
             [
                 'gemini-nano-banana-3',
-                'gemini-nano-banana-2.1',
-                'gemini-3-pro-image',
-                'gemini-3.1-flash-image',
-                'gemini-3.1-flash-lite-image',
             ],
         )
         self.assertEqual(
             [item['display_name'] for item in gemini_cap.get('model_catalog', [])],
-            ['Nano Banana 3', 'Nano Banana 2.1', 'Nano Banana Pro', 'Nano Banana 2', 'Nano Banana 2 Lite'],
+            ['Nano Banana 3'],
         )
         self.channel.capabilities.return_value = {
             'schema_version': 1,
@@ -169,10 +173,10 @@ class GoogleQueueTests(unittest.TestCase):
             'default_model_id': 'gemini-nano-banana-2.1',
             'capabilities': [
                 {
-                    'capability_id': 'image.generate.nano_banana_2_1',
+                    'capability_id': 'image.generate.nano_banana_3',
                     'type': 'image',
-                    'model_id': 'gemini-nano-banana-2.1',
-                    'display_name': 'Nano Banana 2.1',
+                    'model_id': 'gemini-nano-banana-3',
+                    'display_name': 'legacy upstream label',
                     'operation': 'image.generate',
                     'execution_state': 'enabled',
                     'output_summary': 'PNG 图像 · $0.0336/张',
@@ -190,7 +194,8 @@ class GoogleQueueTests(unittest.TestCase):
         }
         live_caps = self.queue.capabilities()
         live_gemini = next(e for e in live_caps['engines'] if e.get('engine') == 'gemini')
-        self.assertEqual(live_gemini['supported_models'], ['gemini-nano-banana-2.1', 'gemini-3-pro-image'])
+        self.assertEqual(live_gemini['supported_models'], ['gemini-nano-banana-3'])
+        self.assertEqual(live_gemini['model_catalog'][0]['display_name'], 'Nano Banana 3')
         self.assertEqual(live_gemini['model_catalog'][0]['output_summary'], 'PNG 图像 · $0.0336/张')
 
     def test_gemini_rejects_mask_and_inpaint(self):

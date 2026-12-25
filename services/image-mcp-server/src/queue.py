@@ -24,10 +24,8 @@ from .providers.codex import CodexProvider, DEFAULT_IMAGE_MODEL
 from .providers.gemini import (
     ADVERTISED_GEMINI_MODELS,
     DEFAULT_GEMINI_MODEL,
-    GEMINI_MODEL_ALIASES,
     GEMINI_MODEL_CATALOG,
     GeminiProvider,
-    SUPPORTED_GEMINI_MODELS,
 )
 from .providers.moss import DEFAULT_MOSS_MODEL, MossProvider
 from .providers.comfyui import ComfyUICancelResult, ComfyUIProviderError, ComfyUIWorkflowProvider
@@ -447,10 +445,9 @@ class TaskQueueManager:
         if engine == 'gemini':
             if params.get('action') == 'inpaint' or params.get('mask_artifact_id') is not None or params.get('mask') is not None:
                 raise ValueError('unsupported_parameter')
-            if params.get('model') not in (None, '', *SUPPORTED_GEMINI_MODELS):
+            if params.get('model') not in (None, '', *ADVERTISED_GEMINI_MODELS):
                 raise ValueError('capability_not_supported')
-            if params.get('model') in GEMINI_MODEL_ALIASES:
-                params['model'] = GEMINI_MODEL_ALIASES[params['model']]
+            params['model'] = DEFAULT_GEMINI_MODEL
         channel = {'gemini': self.google_channel, 'grok': self.grok_channel, 'codex': self.chatgpt_channel, 'apimart': self.apimart_channel}.get(engine)
         if self.channel_directory is not None and channel is None:
             raise ValueError('channel_not_configured')
@@ -653,25 +650,18 @@ class TaskQueueManager:
                                 if not isinstance(cap, dict) or cap.get('type') != 'image':
                                     continue
                                 mid = cap.get('model_id')
-                                if mid not in SUPPORTED_GEMINI_MODELS:
+                                if mid not in ADVERTISED_GEMINI_MODELS:
                                     continue
                                 if mid not in merged_by_model:
                                     seen_models.append(mid)
-                                    base_entry = dict(base_map.get(mid, {
-                                        'model_id': mid,
-                                        'display_name': cap.get('display_name') or cap.get('card_title') or mid,
-                                        'mark': str(mid)[:3].upper(),
-                                        'biz': '图像生成',
-                                    }))
+                                    base_entry = dict(base_map[mid])
                                     base_entry['operations'] = []
                                     merged_by_model[mid] = base_entry
                                 entry = merged_by_model[mid]
                                 op = cap.get('operation')
                                 if isinstance(op, str) and op and op not in entry['operations']:
                                     entry['operations'].append(op)
-                                if isinstance(cap.get('display_name'), str) and cap['display_name'].strip():
-                                    entry['display_name'] = cap['display_name'].strip()
-                                for opt_key in ('card_group', 'card_title', 'official_title', 'model_logo', 'model_logo_mime', 'pricing_line', 'release_meta', 'output_summary', 'execution_state'):
+                                for opt_key in ('card_group', 'official_title', 'model_logo', 'model_logo_mime', 'pricing_line', 'release_meta', 'output_summary', 'execution_state'):
                                     if cap.get(opt_key) is not None:
                                         entry[opt_key] = cap[opt_key]
                                 cap_input = cap.get('input_summary')
@@ -725,7 +715,9 @@ class TaskQueueManager:
                 if self.channel_directory is not None:
                     engine['enabled'] = self.channel_directory.resolve(name, 'image.generate') == channel.endpoint
         engines.append(dict(engine="google-flow", channel="google-flow", channel_name="Google Flow",
-                            model=google_flow.MODELS[0], supported_models=list(google_flow.MODELS),
+                            model=google_flow.DEFAULT_FLOW_MODEL, supported_models=list(google_flow.MODELS),
+                            model_catalog=[dict(model_id=google_flow.DEFAULT_FLOW_MODEL, display_name="Nano Banana 3",
+                                                mark="NB3", model_logo="nano-banana.png", model_logo_mime="image/png")],
                             modes=["generate"], aspect_ratios=["16:9", "9:16", "1:1"],
                             max_reference_images=1, accepts_reference_artifacts=True, adapter_version=google_flow.RUNTIME,
                             enabled=bool(self.flow_channel and (self.channel_directory is None or

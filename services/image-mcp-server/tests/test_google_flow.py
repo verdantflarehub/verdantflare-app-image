@@ -57,7 +57,7 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(req.headers["x-organization-id"], self.actor["organization_id"])
         self.assertEqual(req.headers["x-user-id"], self.actor["user_id"])
         if path == "/v1/models":
-            return httpx.Response(200, json={"models": {"image": ["nano2"]}})
+            return httpx.Response(200, json={"models": {"image": ["nano3"]}})
         if path == "/v1/calls":
             body = json.loads(req.content)
             self.assertEqual(body["parameters"], {"prompt": "square", "aspect": "1:1"})
@@ -153,7 +153,7 @@ class FlowTests(unittest.TestCase):
                                           idempotency_key="normal-entry", prompt="square", aspect_ratio="1:1")
                 return await manager._queue.get()
             job = asyncio.run(create())
-        self.assertEqual(job.params["model"], "nano2")
+        self.assertEqual(job.params["model"], "nano3")
         self.assertNotIn("budget_limit", job.params)
         self.assertTrue(manager.tasks.claim_task(job.task_id))
         manager._execute_channel(job)
@@ -161,6 +161,12 @@ class FlowTests(unittest.TestCase):
         caps = next(e for e in manager.capabilities()["engines"] if e["engine"] == "google-flow")
         self.assertTrue(caps["enabled"])
         self.assertEqual(caps["budget_currency"], "credits")
+        self.assertEqual(caps["supported_models"], ["nano3"])
+        self.assertEqual(caps["model_catalog"][0]["display_name"], "Nano Banana 3")
+        self.assertEqual(server._infer_engine_from_model("codex", "nano3"), "google-flow")
+        for old in ("nano2", "nano21", "nano-pro"):
+            with self.subTest(model=old), self.assertRaisesRegex(ValueError, "capability_not_supported"):
+                normalize({"model": old, "prompt": "portrait"})
 
     def test_discovery_checks_flow_instance_and_lease(self):
         from datetime import datetime, timezone
@@ -208,7 +214,7 @@ class FlowTests(unittest.TestCase):
                 return httpx.Response(200, json={"schema_version": 1, "channel_id": "google-flow",
                     "capabilities": [{"capability_id": "image", "execution_state": "enabled"}]})
             if path == "/v1/models":
-                return httpx.Response(200, json={"models": {"image": ["nano2"]}})
+                return httpx.Response(200, json={"models": {"image": ["nano3"]}})
             if path.startswith("/v1/calls/by-idempotency/"):
                 key = path.rsplit("/", 1)[-1]
                 st = state_by_key[key]

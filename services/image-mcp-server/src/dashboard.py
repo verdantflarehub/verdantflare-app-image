@@ -15,6 +15,7 @@ from typing import Any
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
+from .providers.google_flow import DEFAULT_FLOW_MODEL
 from .artifacts import ArtifactError, ArtifactNotFound, ArtifactStore, etag_matches
 from .channel_authority import CALLER, authorize
 from .content_rating import ContentRatingError, include_nsfw_from_headers
@@ -1245,7 +1246,7 @@ async def api_create_task(request: Request) -> Response:
     )
 
     if engine == "google-flow":
-        resolved_model = model or "nano2"
+        resolved_model = model or DEFAULT_FLOW_MODEL
         quality = body.get("quality")
         resolution = body.get("resolution")
     if engine == "grok":
