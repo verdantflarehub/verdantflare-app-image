@@ -92,3 +92,18 @@ def test_discovery():
     assert "image.budget" in {tool.name for tool in tools}
     for tool in tools:
         assert not set(LIMITS).intersection(tool.input_schema["properties"])
+
+
+def test_image_rates_do_not_forward_media_or_prompt():
+    for engine, name in [("gemini", "google_channel"), ("grok", "grok_channel")]:
+        channel = Mock()
+        channel._request.return_value = dict(amount=None, unit="USD", reason="rate_unknown", count=1)
+        with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+              patch.object(server.queue_manager, name, channel)):
+            result = call("image.create", engine=engine, project_id="p", prompt="secret")
+            assert result["reason"] == "rate_unknown" and result["status"] == "unknown"
+            payload = dict(model_id=result["basis"]["model"], capability="image")
+            if engine == "gemini":
+                payload.update(count=1, resolution="2k", reference_count=0)
+            channel._request.assert_called_once_with("POST", "/v1/budget", "org", payload, timeout=3)
+            channel.submit.assert_not_called()

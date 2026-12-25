@@ -100,21 +100,28 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for):
             basis[key] = value
     item = {"source": source, "unit": unit, "amount": None}
     result.update(items=[item], status="unknown", reason="estimate_unavailable")
-    if engine == "codex":
+    if engine in {"codex", "gemini", "grok"}:
+        payload = {"model_id": model, "capability": "image"}
+        if engine == "codex":
+            payload = {"model_id": model, "action": action, "count": basis["count"]}
+        elif engine == "gemini":
+            payload.update(count=basis["count"], reference_count=len(refs))
+            if "resolution" in basis:
+                payload["resolution"] = basis["resolution"]
         channel = channel_for(engine)
         if channel is None:
             return result
         try:
-            quote = channel._request("POST", "/v1/budget", actor["organization_id"],
-                                     {"model_id": model, "action": action, "count": basis["count"]}, timeout=3)
+            quote = channel._request("POST", "/v1/budget", actor["organization_id"], payload, timeout=3)
         except ChannelUnavailable:
             return result
-        if quote.get("count") != basis["count"]:
+        if engine != "grok" and quote.get("count") != basis["count"]:
             return result
-        if quote.get("reason") == "membership_rate_unknown":
-            result["reason"] = "membership_rate_unknown"
+        if quote.get("reason") in ("membership_rate_unknown", "rate_unknown"):
+            result["reason"] = quote["reason"]
         amount = quote.get("amount")
-        if (quote.get("unit") in ("requests", "credits", "USD") and isinstance(amount, str)
+        allowed_units = ("requests", "credits", "USD") if engine == "codex" else ("USD",)
+        if (quote.get("unit") in allowed_units and isinstance(amount, str)
                 and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount)):
             item.update(unit=quote["unit"], amount=amount)
             result.update(status="estimated", reason=None)
