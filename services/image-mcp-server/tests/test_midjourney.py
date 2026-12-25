@@ -201,7 +201,8 @@ class MidjourneyTests(unittest.TestCase):
         for params in (dict(action="edit"), dict(action="inpaint"), dict(upscale="2k"), dict(budget_limit="1"), dict(budget_limit="1", budget_unit="USD")):
             with self.assertRaises(ValueError):
                 normalize(dict(prompt="x", action="generate") | params)
-        self.assertEqual(normalize(dict(prompt="x", action="generate", budget_limit="1.5", budget_unit="gpu_minutes"))["budget_limit"], "1.5")
+        with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+            normalize(dict(prompt="x", action="generate", budget_limit="1.5", budget_unit="gpu_minutes"))
         v9_norm = normalize(dict(prompt="complex blueprint", action="generate", model="midjourney-v9", thinking=True, raw=True, hd=True))
         self.assertEqual(v9_norm["capability_id"], "mj.v9.generate")
         self.assertTrue(v9_norm["thinking"])
@@ -276,7 +277,7 @@ class MidjourneyTests(unittest.TestCase):
                 patch.object(server, "queue_manager", manager), patch.object(server, "tasks", manager.tasks):
             args = dict(engine="midjourney", project_id=self.project, model="midjourney-v9", prompt="portrait",
                         reference_artifact_ids=[ref.artifact_id], aspect_ratio="16:9", stylize=50, raw=True,
-                        hd=True, wait_seconds=0, budget_limit="0", budget_unit="gpu_minutes")
+                        hd=True, wait_seconds=0)
             for iw in (None, 0, 1.25, 3):
                 asyncio.run(server.image_create(**args, iw=iw, idempotency_key=f"weight-{iw}"))
                 job = manager._queue.get_nowait()
@@ -303,6 +304,30 @@ class MidjourneyTests(unittest.TestCase):
             self.assertTrue(manager._queue.empty())
             self.assertEqual(len(sent), 4)
 
+    def test_legacy_budget_rejected_before_midjourney_submission(self):
+        import asyncio
+        from src import server
+
+        manager = self.manager()
+        ref = manager.artifacts.create_from_bytes(self.project, "ref.png", self.raw[1], "image/png")
+        with (patch.object(server, "queue_manager", manager), patch.object(server, "tasks", manager.tasks),
+              patch.object(self.channel, "check") as check):
+            for limit, speed in (("0", None), ("0.00", "relax"), ("5", "fast")):
+                args = dict(project_id=self.project, engine="midjourney", model="midjourney-v9",
+                            idempotency_key="budget-test", prompt="portrait", reference_artifact_ids=[ref.artifact_id],
+                            iw=3, aspect_ratio="16:9", stylize=50, raw=True, hd=True,
+                            budget_limit=limit, budget_unit="gpu_minutes")
+                if speed:
+                    args["speed"] = speed
+                reply = asyncio.run(server.mcp.call_tool("image.create", args))
+                self.assertTrue(reply.is_error)
+                self.assertEqual(reply.structured_content["error"]["code"], "unsupported_parameter")
+                self.assertEqual(reply.structured_content["error"]["field"], "budget_limit")
+                self.assertNotIn("task_id", reply.structured_content)
+            check.assert_not_called()
+            self.assertTrue(manager._queue.empty())
+            self.assertIsNone(manager.tasks.find_submission(self.project, "budget-test"))
+
     def test_iw_requires_v9_image_prompt(self):
         for extra in ({}, {"reference_artifact_ids": [" "]}, {"style_references": [{"weight": 50}]},
                       {"model": "midjourney-v8.2", "reference_artifact_ids": ["ref"]}):
@@ -311,17 +336,17 @@ class MidjourneyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
             normalize(dict(prompt="portrait --iw 3", action="generate", reference_artifact_ids=["ref"]))
 
-    def test_public_create_transmits_gpu_minutes_and_account(self):
+    def test_public_create_transmits_account_without_limit(self):
         import asyncio
         from src import server
         manager = self.manager()
         with patch.object(server, "queue_manager", manager), patch.object(server, "tasks", manager.tasks):
             async def create():
                 await server.image_create(engine="midjourney", project_id=self.project, idempotency_key="public",
-                    prompt="square", aspect_ratio="1:1", channel_account_id="default", budget_limit="1.5", budget_unit="gpu_minutes")
+                    prompt="square", aspect_ratio="1:1", channel_account_id="default")
                 return await manager._queue.get()
             job = asyncio.run(create())
-        self.assertEqual(job.params["budget_unit"], "gpu_minutes")
+        self.assertNotIn("budget_unit", job.params)
         self.assertEqual(job.params["channel_account_id"], "default")
 
     def test_delete_all_candidates_descending_and_retry_missing(self):
@@ -544,8 +569,6 @@ class MidjourneyTests(unittest.TestCase):
                 model="midjourney-v8.2",
                 aspect_ratio="16:9",
                 speed="fast",
-                budget_limit="5",
-                budget_unit="gpu_minutes",
                 source_artifact_id=src_art.artifact_id,
                 reference_artifact_ids=[src_art.artifact_id, ref_art.artifact_id],
                 weird=120,
@@ -595,8 +618,6 @@ class MidjourneyTests(unittest.TestCase):
                 action="generate",
                 model="midjourney-niji-8",
                 reference_artifact_ids=[ref_art.artifact_id],
-                budget_limit="5",
-                budget_unit="gpu_minutes",
             ))
             gen_task = manager.tasks.create(self.project, "gen-ref-key", "midjourney", gen_params, model=gen_params["model"])
             manager.tasks.claim_task(gen_task.task_id)

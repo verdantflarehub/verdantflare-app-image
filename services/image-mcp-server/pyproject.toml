@@ -1,10 +1,11 @@
 [project]
 name = "verdantflare-image-mcp-server"
-version = "0.3.14"
+version = "0.3.15"
 description = "VerdantFlare image-mcp-server service"
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "mcp==2.1.0",
+  "jsonschema==4.26.0",
   "httpx==0.28.1",
   "pydantic==2.12.5",
   "starlette==0.41.3",

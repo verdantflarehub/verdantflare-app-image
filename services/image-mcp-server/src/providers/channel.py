@@ -101,12 +101,12 @@ class ImageChannel:
         return value
 
     def submit(self, organization, task_id, operation_id, model_id, payload,
-               account_id=None, budget_limit=None):
+               account_id=None):
         try:
             return self._status(self._request('POST', '/v1/calls', organization, {
                 'task_id': task_id, 'idempotency_key': operation_id,
                 'model_id': model_id, 'capability': 'image', 'payload': payload,
-                'account_id': account_id, 'budget_limit': budget_limit,
+                'account_id': account_id,
             }), task_id)
         except ChannelRejected as exc:
             return {'task_id': task_id, 'call_id': None, 'accepted': False,

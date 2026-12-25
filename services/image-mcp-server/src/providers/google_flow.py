@@ -1,5 +1,4 @@
 """Project-scoped Flow calls and restart-safe publication of generated image bytes."""
-from decimal import Decimal, InvalidOperation
 import hashlib
 import io
 import os
@@ -25,7 +24,7 @@ def normalize(params):
         raise ValueError("capability_not_supported")
     if not isinstance(params.get("prompt"), str) or not 0 < len(params["prompt"].strip()) <= 5000:
         raise ValueError("invalid_prompt")
-    allowed = {"model", "prompt", "aspect_ratio", "action", "budget_limit", "reference_images",
+    allowed = {"model", "prompt", "aspect_ratio", "action", "reference_images",
                "reference_artifact_ids", "source_artifact_id", "resolution", "quality", "background", "upscale",
                "channel_account_id"}
     if not params.get("size"):
@@ -56,14 +55,6 @@ def normalize(params):
         if not isinstance(acct_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", acct_id):
             raise ValueError("invalid_channel_account_id")
         result["channel_account_id"] = acct_id
-    if params.get("budget_limit") is not None:
-        try:
-            budget = Decimal(str(params["budget_limit"]))
-        except InvalidOperation:
-            raise ValueError("invalid_budget_limit") from None
-        if not budget.is_finite() or not 0 <= budget <= 2**31-1 or budget != budget.to_integral_value():
-            raise ValueError("invalid_budget_limit")
-        result["budget_limit"] = int(budget)
     return result
 
 
@@ -83,6 +74,19 @@ class FlowChannel(ImageChannel):
     def headers(self, project, actor):
         return {"Authorization":"Bearer "+self.token,"X-User-Id":actor["user_id"],
                 "X-Organization-Id":actor["organization_id"],"X-Project-Id":project,"X-Project-Write":"true"}
+
+    def budget(self, project, actor, params):
+        # Pricing is model-based. Never stage references or send user text to /cost.
+        args = dict(prompt="budget", aspect=params["aspect_ratio"])
+        if params.get("upscale"):
+            args["upscale"] = params["upscale"]
+        payload = dict(model=params["model"], capability="image", parameters=args)
+        try:
+            reply = self.client.post(self.endpoint + "/v1/cost", headers=self.headers(project, actor),
+                                     json=payload, timeout=3).raise_for_status().json()
+        except (httpx.HTTPError, ValueError):
+            raise ChannelUnavailable("channel_unavailable") from None
+        return reply.get("credits") if isinstance(reply, dict) else None
 
     def check(self, project, actor, params):
         headers = self.headers(project,actor)
@@ -114,6 +118,8 @@ class FlowChannel(ImageChannel):
             if recovery or rec.phase:
                 response = self.client.get(self.endpoint+"/v1/calls/by-idempotency/"+job.task_id,headers=headers)
             else:
+                if {"budget_limit", "budget_unit", "price_ceiling"} & job.params.keys():
+                    raise ValueError("unsupported_parameter")
                 args = {"prompt":job.params["prompt"],"aspect":job.params["aspect_ratio"]}
                 refs = []
                 for ref in job.params["reference_artifact_ids"]:
@@ -132,8 +138,6 @@ class FlowChannel(ImageChannel):
                 if job.params.get("upscale"):
                     args["upscale"] = job.params["upscale"]
                 payload = dict(idempotency_key=job.task_id,model=job.params["model"],capability="image",parameters=args)
-                if "budget_limit" in job.params:
-                    payload["budget_limit"] = job.params["budget_limit"]
                 if job.params.get("channel_account_id"):
                     payload["channel_account_id"] = job.params["channel_account_id"]
                 if not tasks.flow_intent(job.task_id):

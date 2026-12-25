@@ -36,7 +36,7 @@ class TestMossProviderValidation(unittest.TestCase):
         self.assertTrue(caps["enabled"])
         self.assertEqual(caps["provider"], "self-hosted")
         self.assertFalse(caps["requires_channel_account"])
-        self.assertFalse(caps["budget_limit_required"])
+        self.assertNotIn("budget_limit_required", caps)
         self.assertEqual(caps["model"], DEFAULT_MOSS_MODEL)
         self.assertEqual(caps["limits"]["max_layout_items"], 32)
         self.assertEqual(caps["limits"]["default_steps"], 50)

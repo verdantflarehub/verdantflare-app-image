@@ -649,7 +649,7 @@ class TestDashboardStaticHtml(unittest.TestCase):
                         self.assertEqual(too_big.status_code, 413)
                         self.assertEqual(too_big.json().get("code"), "PAYLOAD_TOO_LARGE")
 
-                        # 4. api_create_task for engine="midjourney" auto-infers project_id, defaults budget_limit & gpu_minutes, preserves stealth
+                        # 4. api_create_task for engine="midjourney" auto-infers project_id, ignores obsolete budget defaults, preserves stealth
                         create_resp = client.post(
                             "/api/tasks",
                             headers=headers,
@@ -666,8 +666,8 @@ class TestDashboardStaticHtml(unittest.TestCase):
                         self.assertEqual(create_resp.status_code, 201, create_resp.text)
                         created = task_store.get(create_resp.json()["task_id"])
                         self.assertEqual(created.project_id, "proj-authorized-a")
-                        self.assertEqual(created.request_params["budget_limit"], "7")
-                        self.assertEqual(created.request_params["budget_unit"], "gpu_minutes")
+                        self.assertNotIn("budget_limit", created.request_params)
+                        self.assertNotIn("budget_unit", created.request_params)
                         self.assertTrue(created.request_params["stealth"])
                         self.assertEqual(created.request_params["capability_id"], "mj.v8_2.edit")
                 finally:

@@ -302,8 +302,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     providers.replaceChildren()
     for (const p of visible) {
       const rows = menu.filter(m => provider(m) === p)
-      const first = rows.find(m => !m.personalBlockers.length && !m.budgetUnit) ||
-        rows.find(m => !m.personalBlockers.length) || rows[0]
+      const first = rows.find(m => !m.personalBlockers.length) || rows[0]
       const card = btn('', () => { if (p !== selected) switchTo(first) }, p === selected)
       const intro = Object.hasOwn(cards,p) ? cards[p] : [first.summary || '查看模型与可用渠道。',via(first)]
       const caption = video && p === 'Google' ? '用文字或参考图规划镜头。' : intro[0]
@@ -375,7 +374,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       else ratio = ratios.find(matches) || standard
     }
     apply('aspectRatio','画幅',ratio,ratios,inherited ? '的画幅跟随底图' : '')
-    apply('resolution','分辨率',wanted.resolution,model.budgetUnit ? [] : model.resolutions)
+    apply('resolution','分辨率',wanted.resolution,model.resolutions)
     if (!submitting) return true
     if (errors.length) {
       prompt.setCustomValidity(errors.join('。') + '。请调整提示词或模型。')
@@ -390,8 +389,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     syncSpecs()
     const blocked = !model || model.personalBlockers.length || (editing && !refs.length)
     const tooLong = checkWriting(model?.promptLimit || 2000)
-    submit.disabled = !!(blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current ||
-      model?.budgetUnit && !(Number(draft.budgetLimit) > 0))
+    submit.disabled = !!(blocked || loading || tooLong || sending || !prompt.value.trim() || intent && !current)
     submit.textContent = sending ? '正在提交…' : editing ? '编辑图片' : '生成' + noun
     $('footer span').textContent = [draft.aspectRatio, draft.resolution || draft.qualityProfile,
       video ? (draft.durationSeconds && draft.durationSeconds + ' 秒') : model && !model.personalBlockers.length && (model.nativeCandidates || 1) + ' 张'].filter(Boolean).join(' · ')
@@ -866,7 +864,6 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     if (previous) {
       const values = {...defaults}
       for (const key of manual) values[key] = draft[key]
-      if ('budgetLimit' in draft) values.budgetLimit = draft.budgetLimit
       drafts.set(identity(previous), {values, manual})
     }
     const stored = drafts.get(identity(m))
@@ -915,14 +912,6 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
           rows.append(input)
         }
       }
-    } else if (m.budgetUnit) {
-      if (saved?.budgetLimit) draft.budgetLimit = saved.budgetLimit
-      const label = node('label','GPU 分钟上限 · Relax · 4 张候选')
-      const input = node('input')
-      Object.assign(input,{type:'number',step:0.0001,min:0.0001,max:99999,placeholder:'需要显式设置预算',value:draft.budgetLimit || ''})
-      input.oninput = () => { draft.budgetLimit = input.value; check() }
-      label.append(input)
-      rows.append(label)
     } else {
       option(6,'分辨率','resolution',m.resolutions)
       if (!m.resolutions.length && m.resolutionHint) rows.append(node('span','分辨率 · '+m.resolutionHint,'cr-fixed'))
@@ -1352,7 +1341,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
           menu.push(model)
         }
       }
-      choose(next || model || menu.find(m=>!m.personalBlockers.length && !m.budgetUnit) || menu[0])
+      choose(next || model || menu.find(m=>!m.personalBlockers.length) || menu[0])
     } catch (error) {
       if(version!==catalogVersion) return
       loading=true

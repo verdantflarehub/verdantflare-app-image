@@ -24,11 +24,16 @@ class GoogleQueueTests(unittest.TestCase):
             Mock(), Mock(), self.channel, self.authorize)
         self.params = {'action': 'generate', 'prompt': 'test',
             'channel_runtime': 'google-channel-v1',
-            'channel_authority': {'organization_id': 'org', 'user_id': 'user'},
-            'budget_limit': '1'}
+            'channel_authority': {'organization_id': 'org', 'user_id': 'user'}}
         self.record = self.store.create('project-test', 'operation', 'gemini', self.params)
         self.job = TaskJob(self.record.task_id, 'project-test', 'gemini', 'generate', self.params)
         self.store.claim_task(self.record.task_id)
+
+    def test_old_limit_never_replays_pending_submission(self):
+        self.job.params["budget_limit"] = "1"
+        with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+            self.queue._execute_google(self.job)
+        self.channel.submit.assert_not_called()
 
     def test_restart_preserves_unknown_and_only_reads(self):
         self.channel.submit.return_value = {'accepted': None, 'state': 'acceptance_unknown'}
@@ -94,13 +99,13 @@ class GoogleQueueTests(unittest.TestCase):
         self.assertEqual(rec.error, 'channel_call_failed: image_safety')
 
     def test_prepare_uses_authorizer_and_rejects_supplied_authority(self):
-        params = {'action': 'generate', 'prompt': 'test', 'budget_limit': '1'}
+        params = {'action': 'generate', 'prompt': 'test'}
         prepared = self.queue.prepare('gemini', 'project-test', params)
         self.assertEqual(prepared['channel_runtime'], 'google-channel-v1')
         self.authorize.assert_called_once_with('project-test', None)
         with self.assertRaises(ValueError):
             self.queue.prepare('gemini', 'project-test', params | {'channel_authority': {'organization_id': 'other'}})
-        for amount in (None, 1, '-1', 'NaN', 'Infinity', '0', '1e100'):
+        for amount in (None, '1', 1, '-1', 'NaN', 'Infinity', '0', '1e100'):
             with self.subTest(amount=amount), self.assertRaises(ValueError):
                 self.queue.prepare('gemini', 'project-test', params | {'budget_limit': amount})
 
@@ -118,7 +123,6 @@ class GoogleQueueTests(unittest.TestCase):
             'reference_artifact_ids': [ref.artifact_id],
             'channel_runtime': 'google-channel-v1',
             'channel_authority': {'organization_id': 'org', 'user_id': 'user'},
-            'budget_limit': '1',
         }
         rec = self.store.create('project-test', 'op-ref-ar', 'gemini', params)
         self.store.claim_task(rec.task_id)
@@ -141,7 +145,7 @@ class GoogleQueueTests(unittest.TestCase):
         }
         for m, expected in valid_models.items():
             with self.subTest(model=m):
-                params = {'action': 'generate', 'prompt': 'test', 'budget_limit': '1', 'model': m}
+                params = {'action': 'generate', 'prompt': 'test', 'model': m}
                 prepared = self.queue.prepare('gemini', 'project-test', params)
                 self.assertEqual(prepared['model'], expected)
 
@@ -151,7 +155,7 @@ class GoogleQueueTests(unittest.TestCase):
             'gemini-3.1-flash-image-preview', 'imagen-4-ultra', 'imagen-4.0-ultra-generate-001', 'gemini-unknown-model', 'gpt-4o']
         for m in invalid_models:
             with self.subTest(invalid_model=m), self.assertRaises(ValueError):
-                self.queue.prepare('gemini', 'project-test', {'action': 'generate', 'prompt': 'test', 'budget_limit': '1', 'model': m})
+                self.queue.prepare('gemini', 'project-test', {'action': 'generate', 'prompt': 'test', 'model': m})
 
     def test_capabilities_declares_supported_gemini_models_and_channel_catalog(self):
         caps = self.queue.capabilities()
@@ -205,7 +209,6 @@ class GoogleQueueTests(unittest.TestCase):
                 'prompt': 'test',
                 'source_artifact_id': 'art-1',
                 'mask_artifact_id': 'art-mask',
-                'budget_limit': '1',
             })
         with self.assertRaises(ValueError):
             self.queue.prepare('gemini', 'project-test', {
@@ -213,7 +216,6 @@ class GoogleQueueTests(unittest.TestCase):
                 'prompt': 'test',
                 'source_artifact_id': 'art-1',
                 'mask_artifact_id': 'art-mask',
-                'budget_limit': '1',
             })
 
     def test_recover_channel_unknown_transitions_failed_or_rejected_channel_calls(self):

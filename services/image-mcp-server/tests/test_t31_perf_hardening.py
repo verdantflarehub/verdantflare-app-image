@@ -34,7 +34,7 @@ class _DelayedChannel:
         self.recover_calls: list[str] = []
         self.recover_complete: set[str] = set()
 
-    def submit(self, organization, task_id, operation_id, model_id, payload, account_id=None, budget_limit=None):
+    def submit(self, organization, task_id, operation_id, model_id, payload, account_id=None):
         if self.on_start is not None:
             self.on_start(task_id)
         time.sleep(self.delay_seconds)

@@ -158,7 +158,6 @@ class MossProvider:
             "provider": "self-hosted",
             "enabled": bool(self.base_url),
             "requires_channel_account": False,
-            "budget_limit_required": False,
             "capabilities": [
                 "text_to_image",
                 "reference_to_image",

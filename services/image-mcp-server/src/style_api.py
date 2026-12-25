@@ -1,5 +1,6 @@
 """Shared service boundary for the internal web proxy and MCP tools."""
 import asyncio
+from .budget import obsolete
 from mcp.server.mcpserver import MCPServer
 import json
 import os
@@ -115,6 +116,10 @@ class ImageServer(MCPServer):
         return [*await super().list_tools(), *self.style_tools.values()]
 
     async def call_tool(self, name, arguments, context=None):
+        if isinstance(arguments, dict) and (error := obsolete(arguments)):
+            data = {"error": error}
+            return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                        structured_content=data, is_error=True)
         if name not in self.style_tools:
             return await super().call_tool(name, arguments, context)
         try:
