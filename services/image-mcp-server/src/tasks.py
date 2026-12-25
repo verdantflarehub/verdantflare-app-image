@@ -144,6 +144,11 @@ CREATE TABLE IF NOT EXISTS image_original_cache (
     PRIMARY KEY(task_id, idx)
 );
 
+CREATE TABLE IF NOT EXISTS comfyui_originals (
+    task_id TEXT PRIMARY KEY, remote_task_id TEXT NOT NULL, sha256 TEXT NOT NULL,
+    store_id TEXT NOT NULL, artifact_id TEXT NOT NULL, version_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS image_originals (
     task_id TEXT NOT NULL, idx INTEGER NOT NULL, sha256 TEXT NOT NULL,
     write_id TEXT NOT NULL, upload_id TEXT, put_started INTEGER NOT NULL DEFAULT 0,

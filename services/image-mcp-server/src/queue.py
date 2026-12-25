@@ -2437,7 +2437,11 @@ class TaskQueueManager:
                             artifact_id=asset.artifact_id, output_index=0, sha256=asset.sha256,
                             size_bytes=asset.size_bytes, **media):
                         return
-                    publish_original(self.tasks, task, 0, data, asset.media_type, asset.sha256, recheck=recheck)
+                    if task.engine == "comfyui":
+                        from .order_media import adopt_comfyui
+                        adopt_comfyui(self.tasks, task, actor, asset, recheck)
+                    else:
+                        publish_original(self.tasks, task, 0, data, asset.media_type, asset.sha256, recheck=recheck)
                 recheck()
             except (ValueError, OSError, sqlite3.Error, httpx.HTTPError, ArtifactError, ArtifactNotFound):
                 # Keep the original task and upload key. Recovery never dispatches the generator.

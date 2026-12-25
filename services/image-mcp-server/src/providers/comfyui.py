@@ -716,7 +716,7 @@ class ComfyUIWorkflowProvider:
             if not isinstance(raw_val, str) or not raw_val.strip():
                 raise ValueError("invalid_workflow_artifact_id")
             aid = raw_val.strip()
-            if is_uuid4_or_7(aid):
+            if aid.startswith("vfa1_") and is_uuid7(aid[5:]):
                 return aid
             try:
                 rec = artifacts.get(aid, project_id)
@@ -893,6 +893,7 @@ class ComfyUIWorkflowProvider:
             "endpoint_slug": slug,
             "version": version,
             "display_name": matched.get("display_name") or slug,
+            "output_node_ids": spec.get("output_node_ids"),
             "resolved_params": validated_inputs,
             "media_slot_types": media_slot_types,
         }
@@ -974,90 +975,42 @@ class ComfyUIWorkflowProvider:
         local_artifact_id: str,
         artifacts: ArtifactStore,
     ) -> str:
-        if is_uuid4_or_7(local_artifact_id):
-            return local_artifact_id
-        rec = artifacts.get(local_artifact_id, project_id)
-        raw = artifacts.content_path(rec).read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest != rec.sha256:
-            raise ComfyUIProviderError("input_artifact_integrity_failed", uncertain=False)
-
-        base_url, svc_token = self._resolved_artifact_service()
-        base_headers = {
-            "Authorization": f"Bearer {svc_token}",
-            "X-User-Id": principal.user_id,
-            "X-Organization-Id": principal.organization_id,
-        }
-        handle_id = new_uuid7()
+        fixed = local_artifact_id
+        expected = {}
+        if not fixed.startswith("vfa1_"):
+            if artifacts is None:
+                raise ComfyUIProviderError("comfyui_input_unverified", uncertain=False)
+            rec = artifacts.get(local_artifact_id, project_id)
+            ref = rec.metadata.get("content_ref")
+            fixed = rec.metadata.get("station_id")
+            if (rec.metadata.get("origin") != "station" or rec.project_id != project_id
+                    or not isinstance(ref, dict) or set(ref) != {"store_id", "artifact_id", "version_id"}
+                    or not is_uuid7(ref.get("version_id")) or fixed != "vfa1_" + ref["version_id"]):
+                raise ComfyUIProviderError("comfyui_input_unverified", uncertain=False)
+            expected = dict(ref, sha256=rec.sha256, size=rec.size_bytes, mime=rec.media_type)
+        if not is_uuid7(fixed[5:]) or fixed != fixed.strip():
+            raise ComfyUIProviderError("comfyui_input_unverified", uncertain=False)
+        base_url, token = self._resolved_artifact_service()
         try:
-            prep_resp = self._client.post(
-                f"{base_url}/v2/artifacts/uploads",
-                headers={**base_headers, "X-Request-Id": new_uuid7(), "Content-Type": "application/json"},
-                json={
-                    "write_id": new_uuid7(),
-                    "source": {
-                        "kind": "legacy_import",
-                        "project_id": project_id,
-                        "original_ref": {
-                            "service_id": "comfyui-input",
-                            "artifact_id": handle_id,
-                            "version_id": "v1",
-                        },
-                    },
-                    "sha256": digest,
-                    "size": len(raw),
-                    "mime": (rec.media_type.split(";")[0].strip() or "image/png"),
-                },
-                timeout=30.0,
-            )
-            if prep_resp.status_code == 403:
-                raise ComfyUIProviderError("comfyui_forbidden", uncertain=False)
-            prep_resp.raise_for_status()
-            prep = prep_resp.json()
-            upload_id = str(prep["upload_id"])
-            is_v2_native = bool(prep.get("content_path"))
-            studio_artifact_id = handle_id if is_v2_native else str(prep.get("artifact_id") or handle_id)
-
-            if str(prep.get("state") or "prepared") == "prepared":
-                put_resp = self._client.put(
-                    f"{base_url}/v2/artifacts/uploads/{upload_id}/content",
-                    headers={
-                        **base_headers,
-                        "X-Request-Id": new_uuid7(),
-                        "Content-Type": (rec.media_type.split(";")[0].strip() or "application/octet-stream"),
-                        "Content-Length": str(len(raw)),
-                    },
-                    content=raw,
-                    timeout=60.0,
-                )
-                put_resp.raise_for_status()
-
-            if is_v2_native:
-                commit_resp = self._client.post(
-                    f"{base_url}/v2/artifacts/uploads/{upload_id}/commit",
-                    headers={**base_headers, "X-Request-Id": new_uuid7()},
-                    timeout=30.0,
-                )
-                commit_resp.raise_for_status()
-            else:
-                commit_resp = self._client.post(
-                    f"{base_url}/v2/artifacts/uploads/{upload_id}/commit",
-                    headers={**base_headers, "X-Request-Id": new_uuid7(), "Content-Type": "application/json"},
-                    json={"sha256": digest, "size_bytes": len(raw)},
-                    timeout=30.0,
-                )
-                commit_resp.raise_for_status()
-                committed = commit_resp.json() if commit_resp.content else {}
-                if isinstance(committed, dict) and committed.get("artifact_id"):
-                    studio_artifact_id = str(committed["artifact_id"])
-        except ComfyUIProviderError:
-            raise
-        except Exception as exc:
-            raise ComfyUIProviderError("comfyui_input_artifact_upload_failed", uncertain=False) from exc
-
-        if not is_uuid4_or_7(studio_artifact_id):
-            raise ComfyUIProviderError("comfyui_invalid_studio_artifact_id", uncertain=False)
-        return studio_artifact_id
+            response = self._client.post(base_url + "/v2/artifacts/media/resolve", follow_redirects=False,
+                headers={"Authorization": "Bearer " + token, "X-User-Id": principal.user_id,
+                         "X-Organization-Id": principal.organization_id, "X-Project-Id": project_id,
+                         "X-Request-Id": new_uuid7()},
+                json={"project_id": project_id, "artifact_id": fixed}, timeout=30)
+            response.raise_for_status()
+            ver = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise ComfyUIProviderError("comfyui_input_unavailable", uncertain=False) from exc
+        if (not isinstance(ver, dict) or ver.get("organization_id") != principal.organization_id
+                or not isinstance(ver.get("source"), dict) or ver["source"].get("project_id") != project_id
+                or not all(is_uuid7(ver.get(k)) for k in ("store_id", "artifact_id", "version_id"))
+                or fixed != "vfa1_" + ver["version_id"] or not isinstance(ver.get("sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", ver["sha256"])
+                or type(ver.get("size")) is not int or not 0 < ver["size"] <= (256 << 20)
+                or ver.get("mime") not in ("image/jpeg", "image/png", "image/webp")
+                or any(ver.get(k) != v for k, v in expected.items())):
+            raise ComfyUIProviderError("comfyui_input_unverified", uncertain=False)
+        return fixed
 
     def _download_studio_output_bytes(
         self,
@@ -1075,16 +1028,17 @@ class ComfyUIWorkflowProvider:
             raise ComfyUIProviderError("comfyui_output_metadata_invalid", uncertain=False)
 
         base_url, svc_token = self._resolved_artifact_service()
-        if is_uuid4_or_7(store_id) and is_uuid4_or_7(version_id):
-            query = urllib.parse.urlencode({"store_id": store_id, "artifact_id": studio_aid})
-            content_url = f"{base_url}/v2/artifacts/{version_id}/content?{query}"
-        else:
-            query = urllib.parse.urlencode({"project_id": project_id, "artifact_id": studio_aid})
-            content_url = f"{base_url}/v2/artifacts/{studio_aid}/content?{query}"
+        fixed = "vfa1_" + version_id
+        if (not all(is_uuid7(v) for v in (studio_aid, store_id, version_id))
+                or output_meta.get("media_id", fixed) != fixed
+                or type(expected_size) is not int or not 0 < expected_size <= _MAX_OUTPUT_IMAGE_BYTES):
+            raise ComfyUIProviderError("comfyui_output_metadata_invalid", uncertain=False)
+        content_url = f"{base_url}/v2/artifacts/media/{fixed}/content"
         try:
             resp = self._client.get(
-                content_url,
+                content_url, follow_redirects=False,
                 headers={
+                    "X-Project-Id": project_id, "Accept-Encoding": "identity",
                     "Authorization": f"Bearer {svc_token}",
                     "X-User-Id": principal.user_id,
                     "X-Organization-Id": principal.organization_id,
@@ -1097,6 +1051,9 @@ class ComfyUIWorkflowProvider:
             if resp.status_code == 404:
                 raise ComfyUIProviderError("comfyui_output_not_found", uncertain=False)
             resp.raise_for_status()
+            if (resp.status_code != 200 or resp.headers.get("Content-Encoding", "identity") != "identity"
+                    or resp.headers.get("Content-Type", "").split(";")[0] != output_meta.get("mime_type")):
+                raise ComfyUIProviderError("comfyui_output_metadata_invalid", uncertain=False)
             raw = resp.content
         except ComfyUIProviderError:
             raise
@@ -1158,19 +1115,13 @@ class ComfyUIWorkflowProvider:
             for slot_name in media_slots:
                 if slot_name not in resolved_params:
                     continue
-                if slot_name not in bridged_inputs:
-                    if cancel_marker.exists() and not journal.get("submitted"):
-                        raise ComfyUIProviderError("canceled_by_caller", uncertain=False)
-                    bridged_inputs[slot_name] = self._bridge_local_input_to_studio(
-                        principal=principal,
-                        project_id=project_id,
-                        task_id=task_id,
-                        local_artifact_id=str(resolved_params[slot_name]),
-                        artifacts=artifacts,
-                    )
-                    journal["bridged_inputs"] = bridged_inputs
-                    self._write_journal(journal_path, journal)
+                if cancel_marker.exists() and not journal.get("submitted"):
+                    raise ComfyUIProviderError("canceled_by_caller", uncertain=False)
+                bridged_inputs[slot_name] = self._bridge_local_input_to_studio(
+                    principal=principal, project_id=project_id, task_id=task_id,
+                    local_artifact_id=str(resolved_params[slot_name]), artifacts=artifacts)
                 resolved_params[slot_name] = bridged_inputs[slot_name]
+            journal["bridged_inputs"] = bridged_inputs
 
             if cancel_marker.exists() and not journal.get("submitted"):
                 raise ComfyUIProviderError("canceled_by_caller", uncertain=False)
@@ -1299,7 +1250,10 @@ class ComfyUIWorkflowProvider:
         if on_phase is not None:
             on_phase("collecting")
         results = remote_task.get("result")
-        if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+        nodes = wf_info.get("output_node_ids")
+        if (not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict)
+                or (nodes and results[0].get("node_id") not in nodes)
+                or remote_task.get("task_id") != remote_task_id or remote_task.get("project_id") != project_id):
             raise ComfyUIProviderError("comfyui_empty_result", uncertain=False)
         primary_out = results[0]
         raw_bytes, mime_type, filename = self._download_studio_output_bytes(
@@ -1317,6 +1271,7 @@ class ComfyUIWorkflowProvider:
             "published_api_id": wf_info.get("published_api_id"),
             "comfyui_task_id": remote_task_id,
             "studio_artifact_id": primary_out.get("artifact_id"),
+            "content_ref": {k: primary_out[k] for k in ("store_id", "artifact_id", "version_id")},
             "task_id": task_id,
         }
         return raw_bytes, mime_type, filename, metadata
@@ -1380,17 +1335,10 @@ class ComfyUIWorkflowProvider:
                 for slot_name in media_slots:
                     if slot_name not in resolved_params:
                         continue
-                    if slot_name in bridged_inputs:
-                        resolved_params[slot_name] = bridged_inputs[slot_name]
-                    elif artifacts is not None:
-                        bridged_inputs[slot_name] = self._bridge_local_input_to_studio(
-                            principal=principal,
-                            project_id=project_id,
-                            task_id=task_id,
-                            local_artifact_id=str(resolved_params[slot_name]),
-                            artifacts=artifacts,
-                        )
-                        resolved_params[slot_name] = bridged_inputs[slot_name]
+                    bridged_inputs[slot_name] = self._bridge_local_input_to_studio(
+                        principal=principal, project_id=project_id, task_id=task_id,
+                        local_artifact_id=str(resolved_params[slot_name]), artifacts=artifacts)
+                    resolved_params[slot_name] = bridged_inputs[slot_name]
                 replayed = self._call_headless_tool(
                     principal,
                     "api.invoke",

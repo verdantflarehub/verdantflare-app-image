@@ -26,6 +26,7 @@ USER_A = "019a8700-0000-7000-8000-000000000011"
 PROJECT_A = "019a8700-0000-7000-8000-000000000101"
 STUDIO_IN_AID = "019a8700-0000-7000-8000-000000000201"
 STUDIO_OUT_AID = "019a8700-0000-7000-8000-000000000202"
+OUTPUT_VERSION = "019a8700-0000-7000-8000-000000000302"
 REMOTE_TASK_ID = "019a8700-0000-7000-8000-000000000301"
 
 
@@ -168,7 +169,7 @@ class ComfyUILocalChannelTests(unittest.TestCase):
                                 "result": [
                                     {
                                         "artifact_id": STUDIO_OUT_AID,
-                                        "version_id": "v1",
+                                        "version_id": OUTPUT_VERSION, "store_id": ORG_B,
                                         "node_id": "9",
                                         "filename": "sdxl_out.png",
                                         "mime_type": "image/png",
@@ -209,8 +210,19 @@ class ComfyUILocalChannelTests(unittest.TestCase):
                     raw = self.uploaded_inputs["upl-1"]
                     assert hashlib.sha256(raw).hexdigest() == meta["sha256"]
                     return httpx.Response(200, json={"artifact_id": STUDIO_IN_AID, "version_id": "v1"})
-                if path == f"/v2/artifacts/{STUDIO_OUT_AID}/content" and request.method == "GET":
-                    if request.url.params.get("project_id") != PROJECT_A:
+                if path == "/v2/artifacts/media/resolve":
+                    if json.loads(request.content)["artifact_id"] == "vfa1_"+STUDIO_IN_AID:
+                        return httpx.Response(200, json=dict(organization_id=ORG_A, store_id=ORG_B,
+                            version_id=STUDIO_IN_AID, artifact_id=USER_A, mime="image/png",
+                            sha256=self.reference.sha256, size=self.reference.size_bytes,
+                            source=dict(project_id=PROJECT_A)))
+                    self.assertEqual(json.loads(request.content), dict(project_id=PROJECT_A, artifact_id="vfa1_"+OUTPUT_VERSION))
+                    return httpx.Response(200, json=dict(organization_id=ORG_A, created_by=USER_A,
+                        store_id=ORG_B, version_id=OUTPUT_VERSION, artifact_id=STUDIO_OUT_AID, mime="image/png",
+                        sha256=self.output_sha, size=len(self.output_png),
+                        source=dict(kind="task_output", project_id=PROJECT_A, run_id=REMOTE_TASK_ID, service_id="comfyui")))
+                if path == f"/v2/artifacts/media/vfa1_{OUTPUT_VERSION}/content" and request.method == "GET":
+                    if request.headers["X-Project-Id"] != PROJECT_A or request.url.query:
                         return httpx.Response(403, json={"error": "FORBIDDEN"})
                     return httpx.Response(
                         200,
@@ -251,6 +263,25 @@ class ComfyUILocalChannelTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.http_client.close()
         self.tmp.cleanup()
+
+    def test_image_binding_rejects_unmanaged_and_mismatched_input(self):
+        from src.providers.comfyui import _Principal, ComfyUIProviderError
+        principal = _Principal(organization_id=ORG_A, user_id=USER_A, caller_verified=True)
+        def resolve(asset):
+            return self.comfyui._bridge_local_input_to_studio(
+                principal=principal, project_id=PROJECT_A, task_id=REMOTE_TASK_ID,
+                local_artifact_id=asset.artifact_id, artifacts=self.artifacts)
+        self.reference = self.artifacts.create_from_bytes(
+            project_id=PROJECT_A, filename="local.png", data=_make_png_bytes(), media_type="image/png")
+        with self.assertRaises(ComfyUIProviderError):
+            resolve(self.reference)
+        other = self.artifacts.create_from_bytes(
+            project_id=PROJECT_A, filename="other.png", data=self.output_png, media_type="image/png",
+            metadata={"origin": "station", "station_id": "vfa1_" + STUDIO_IN_AID,
+                      "content_ref": dict(store_id=ORG_B, artifact_id=USER_A, version_id=STUDIO_IN_AID)})
+        with self.assertRaises(ComfyUIProviderError):
+            resolve(other)
+        self.assertEqual(self.uploaded_inputs, {})
 
     def test_origin_allowlist_blocks_external_and_allows_cluster_dns(self) -> None:
         self.assertEqual(
@@ -319,7 +350,10 @@ class ComfyUILocalChannelTests(unittest.TestCase):
             filename="ref.png",
             data=ref_bytes,
             media_type="image/png",
+            metadata={"origin": "station", "station_id": "vfa1_" + STUDIO_IN_AID,
+                      "content_ref": dict(store_id=ORG_B, artifact_id=USER_A, version_id=STUDIO_IN_AID)},
         )
+        self.reference = ref_art
 
         tok = CALLER.set({"organization_id": ORG_A, "user_id": USER_A})
         try:
@@ -371,7 +405,22 @@ class ComfyUILocalChannelTests(unittest.TestCase):
                     params=prepared,
                 )
             )
-            self.tasks.update_status(rec.task_id, "completed")
+            import os
+            from contextlib import nullcontext
+            from src.order_media import verify_original
+            with patch.dict(os.environ, IMAGE_ARTIFACT_SERVICE_URL="http://artifact.verdantflare-station.svc.cluster.local",
+                            IMAGE_ARTIFACT_SERVICE_TOKEN="studio-artifact-secret"), patch(
+                    "src.channel_authority.create_client", side_effect=lambda _: nullcontext(self.http_client)):
+                self.queue._finish_local_archive(rec.task_id)
+                task = self.tasks.get(rec.task_id)
+                actor = prepared["channel_authority"]
+                tasks = TaskStore(self.root / "tasks.db")
+                pinned = tasks.station_output(task, actor, 0)
+                self.assertEqual(verify_original(tasks, task, actor, 0, pinned)["version_id"], OUTPUT_VERSION)
+                with tasks._get_conn() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM image_originals").fetchone()[0], 0)
+                with self.assertRaises(ValueError):
+                    verify_original(tasks, task, actor, 0, dict(pinned, sha256="0"*64))
 
         # 1. In-flight task drained to completion and verified Studio artifact SHA-256
         done = self.tasks.get(rec.task_id)
@@ -381,10 +430,10 @@ class ComfyUILocalChannelTests(unittest.TestCase):
         self.assertEqual(out_art.sha256, self.output_sha)
         self.assertEqual(out_art.metadata["source_badge"], "本地")
         self.assertEqual(out_art.metadata["comfyui_task_id"], REMOTE_TASK_ID)
-        self.assertEqual(self.uploaded_inputs["upl-1"], ref_bytes)
+        self.assertEqual(self.uploaded_inputs, {})
 
         invoke_call = next(c for c in self.headless_calls if c["name"] == "api.invoke")
-        self.assertEqual(invoke_call["arguments"]["params"]["ref_image"], STUDIO_IN_AID)
+        self.assertEqual(invoke_call["arguments"]["params"]["ref_image"], "vfa1_" + STUDIO_IN_AID)
         self.assertEqual(invoke_call["arguments"]["params"]["sampler_name"], "euler")
         self.assertEqual(invoke_call["arguments"]["params"]["seed"], 42)
 
@@ -411,7 +460,10 @@ class ComfyUILocalChannelTests(unittest.TestCase):
             filename="ref2.png",
             data=_make_png_bytes((60, 80, 100)),
             media_type="image/png",
+            metadata={"origin": "station", "station_id": "vfa1_" + STUDIO_IN_AID,
+                      "content_ref": dict(store_id=ORG_B, artifact_id=USER_A, version_id=STUDIO_IN_AID)},
         )
+        self.reference = ref_art
         tok = CALLER.set({"organization_id": ORG_A, "user_id": USER_A})
         try:
             with self.assertRaisesRegex(ValueError, "unsupported_workflow_parameter"):
@@ -473,7 +525,10 @@ class ComfyUILocalChannelTests(unittest.TestCase):
             filename="ref-auth.png",
             data=_make_png_bytes((70, 90, 110)),
             media_type="image/png",
+            metadata={"origin": "station", "station_id": "vfa1_" + STUDIO_IN_AID,
+                      "content_ref": dict(store_id=ORG_B, artifact_id=USER_A, version_id=STUDIO_IN_AID)},
         )
+        self.reference = ref_art
         allow_write = True
 
         def strict_authorize(pid: str, _auth=None, *, require_write: bool = True) -> dict[str, str]:
@@ -586,7 +641,10 @@ class ComfyUILocalChannelTests(unittest.TestCase):
             filename="ref-unconfirmed.png",
             data=_make_png_bytes((90, 120, 150)),
             media_type="image/png",
+            metadata={"origin": "station", "station_id": "vfa1_" + STUDIO_IN_AID,
+                      "content_ref": dict(store_id=ORG_B, artifact_id=USER_A, version_id=STUDIO_IN_AID)},
         )
+        self.reference = ref_art
         tok = CALLER.set({"organization_id": ORG_A, "user_id": USER_A})
         try:
             prepared = self.queue.prepare(
@@ -621,6 +679,8 @@ class ComfyUILocalChannelTests(unittest.TestCase):
         orig_call = self.comfyui._call_headless_tool
 
         def staged_headless(principal, tool_name, arguments):
+            if tool_name == "api.invoke":
+                self.assertEqual(arguments["params"]["ref_image"], "vfa1_" + STUDIO_IN_AID)
             if tool_name == "task.cancel" and not remote_cancel_confirmed:
                 self.headless_calls.append({"name": tool_name, "arguments": arguments})
                 return {
@@ -776,7 +836,10 @@ class ComfyUILocalChannelTests(unittest.TestCase):
             filename="ref-mismatch.png",
             data=_make_png_bytes((10, 20, 30)),
             media_type="image/png",
+            metadata={"origin": "station", "station_id": "vfa1_" + STUDIO_IN_AID,
+                      "content_ref": dict(store_id=ORG_B, artifact_id=USER_A, version_id=STUDIO_IN_AID)},
         )
+        self.reference = ref_art
 
         tok = CALLER.set({"organization_id": ORG_A, "user_id": USER_A})
         try:
@@ -879,7 +942,10 @@ class ComfyUILocalChannelTests(unittest.TestCase):
             filename="ref-unknown.png",
             data=_make_png_bytes((40, 50, 60)),
             media_type="image/png",
+            metadata={"origin": "station", "station_id": "vfa1_" + STUDIO_IN_AID,
+                      "content_ref": dict(store_id=ORG_B, artifact_id=USER_A, version_id=STUDIO_IN_AID)},
         )
+        self.reference = ref_art
         for bad_exec_digest in (
             None,
             "",

@@ -105,6 +105,30 @@ def commit_channel_output(client, tasks, task_id, slot, source_task, upload, dig
     return request("POST", "/commit").raise_for_status().json()
 
 
+def adopt_comfyui(tasks, task, actor, asset, recheck):
+    """Bind the already registered worker result. Never reserve an Image upload for it."""
+    from .providers.comfyui import is_uuid4_or_7
+    meta = asset.metadata
+    remote = meta.get("comfyui_task_id")
+    ref = meta.get("content_ref")
+    if (meta.get("task_id") != task.task_id or meta.get("engine") != "comfyui"
+            or not is_uuid4_or_7(remote) or not isinstance(ref, dict)
+            or not all(is_uuid7(ref.get(k)) for k in ("store_id", "artifact_id", "version_id"))
+            or ref["artifact_id"] != meta.get("studio_artifact_id")):
+        raise ValueError("original_receipt_required")
+    values = (task.task_id, remote, asset.sha256, ref["store_id"], ref["artifact_id"], ref["version_id"])
+    with tasks._get_conn() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("INSERT OR IGNORE INTO comfyui_originals VALUES (?,?,?,?,?,?)", values)
+        row = db.execute("SELECT * FROM comfyui_originals WHERE task_id=?", (task.task_id,)).fetchone()
+        if tuple(row) != values:
+            raise ValueError("original_conflict")
+    pinned = dict(sha256=asset.sha256, size=asset.size_bytes, mime=asset.media_type, content_ref=ref)
+    verify_original(tasks, task, actor, 0, pinned)
+    recheck()
+    tasks.pin_station_output(task, actor, 0, asset.sha256, asset.size_bytes, asset.media_type, ref)
+
+
 def verify_original(tasks, task, actor, index, pinned):
     from .channel_authority import create_client
     url = os.environ.get("IMAGE_ARTIFACT_SERVICE_URL", "").rstrip("/")
@@ -115,9 +139,18 @@ def verify_original(tasks, task, actor, index, pinned):
     with tasks._get_conn() as db:
         row = db.execute("SELECT write_id, upload_id FROM image_originals WHERE task_id=? AND idx=? AND sha256=?",
                          (task.task_id, index, digest)).fetchone()
-    if not row:
+        worker = None
+        if task.engine == "comfyui" and index == 0:
+            worker = db.execute("SELECT * FROM comfyui_originals WHERE task_id=? AND sha256=?",
+                                (task.task_id, digest)).fetchone()
+    if bool(row) == bool(worker):
         raise ValueError("original_receipt_required")
     ref = pinned.get("content_ref")
+    if worker:
+        saved = {k: worker[k] for k in ("store_id", "artifact_id", "version_id")}
+        if ref is not None and ref != saved:
+            raise ValueError("artifact_receipt_mismatch")
+        ref = saved
     headers = {"Authorization": "Bearer "+token, "X-Project-Id": task.project_id,
                "X-User-Id": actor["user_id"], "X-Organization-Id": actor["organization_id"],
                "X-Request-Id": new_uuid7()}
@@ -144,6 +177,14 @@ def verify_original(tasks, task, actor, index, pinned):
             or not all(is_uuid7(version.get(k)) for k in ("store_id", "artifact_id", "version_id"))):
         raise ValueError("artifact_receipt_mismatch")
     source = version["source"]
+    if worker:
+        remote = worker["remote_task_id"]
+        if (any(version.get(k) != v for k, v in expected.items())
+                or source.get("run_id") != remote or source.get("task_id", remote) != remote
+                or source.get("kind") != "task_output" or source.get("project_id") != task.project_id
+                or source.get("service_id") != "comfyui"):
+            raise ValueError("artifact_receipt_mismatch")
+        return ref
     if (any(version.get(k) != v for k, v in expected.items()) or source.get("run_id") != (task.order_id or task.task_id)
             or source.get("task_id") != row["write_id"] or source.get("kind") != "task_output"
             or source.get("project_id") != task.project_id or source.get("service_id") != "image"):
