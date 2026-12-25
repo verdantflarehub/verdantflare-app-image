@@ -5,7 +5,7 @@ import re
 from jsonschema import Draft202012Validator
 
 from .media_input import TOOLS, bind_inputs
-from .providers import apimart, midjourney
+from .providers import apimart, google_flow, midjourney
 from .providers.channel import ChannelUnavailable
 
 
@@ -125,6 +125,35 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for):
                 and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount)):
             item.update(unit=quote["unit"], amount=amount)
             result.update(status="estimated", reason=None)
+    if engine == "google-flow":
+        params = {k: v for k, v in args.items() if k not in {
+            "project_id", "idempotency_key", "engine", "wait_seconds"}}
+        # Public references were validated above. Flow execution expects local bindings.
+        count = sum(len(params.pop(key, []) or []) for key in ("reference_images", "reference_artifact_ids"))
+        count += int(bool(params.pop("source_artifact_id", None)))
+        if count > 3:
+            return invalid("reference_artifact_ids")
+        try:
+            spec = google_flow.normalize(dict(params, model=model, action=action,
+                                              aspect_ratio=basis.get("aspect_ratio")))
+        except ValueError:
+            return invalid("parameters")
+        basis.update(model=spec["model"], aspect_ratio=spec["aspect_ratio"],
+                     reference_count=count)
+        if "upscale" in spec:
+            basis["upscale"] = spec["upscale"]
+        channel = channel_for(engine)
+        if channel is None:
+            return result
+        try:
+            credits = channel.budget(project, actor, spec)
+        except ChannelUnavailable:
+            return result
+        if type(credits) is int and credits >= 0:
+            item.update(amount=str(credits))
+            result.update(status="estimated", reason=None)
+        elif credits is None:
+            result.update(reason="rate_unknown")
     if engine in {"midjourney", "apimart"}:
         channel = channel_for(engine)
         params = {k: v for k, v in args.items() if k not in {

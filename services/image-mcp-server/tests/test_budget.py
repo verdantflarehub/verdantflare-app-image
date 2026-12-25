@@ -107,3 +107,24 @@ def test_image_rates_do_not_forward_media_or_prompt():
                 payload.update(count=1, resolution="2k", reference_count=0)
             channel._request.assert_called_once_with("POST", "/v1/budget", "org", payload, timeout=3)
             channel.submit.assert_not_called()
+
+
+def test_flow_quotes_without_staging_references():
+    from src.providers.google_flow import FlowChannel
+    client = Mock()
+    channel = FlowChannel("https://flow.invalid", "x" * 32, client)
+    actor = dict(organization_id="org", user_id="user")
+    with (patch.object(server, "authorize", return_value=actor),
+          patch.object(server.queue_manager, "flow_channel", channel)):
+        for credits in (0, 17, None):
+            client.post.return_value.raise_for_status.return_value.json.return_value = dict(credits=credits)
+            result = call("image.create", engine="google-flow", project_id="p", prompt="secret",
+                          reference_artifact_ids=["vfa1_01234567-89ab-7def-8123-456789abcdef"])
+            assert result["basis"]["reference_count"] == 1
+            assert result["items"] == [dict(source="google-flow", unit="credits",
+                                            amount=None if credits is None else str(credits))]
+            assert result["status"] == ("unknown" if credits is None else "estimated")
+            assert client.post.call_args.args[0] == "https://flow.invalid/v1/cost"
+            assert client.post.call_args.kwargs["json"] == dict(
+                capability="image", model="nano3", parameters=dict(prompt="budget", aspect="16:9"))
+        client.put.assert_not_called()
