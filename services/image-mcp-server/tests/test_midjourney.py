@@ -698,3 +698,58 @@ class MidjourneyTests(unittest.TestCase):
             self.assertEqual(rec_running.phase, "channel_running")
             self.assertIsNotNone(rec_running.execution_started_at)
             self.assertGreaterEqual(rec_running.execution_started_at, initial_started)
+
+    def test_rejected_order_survives_cleanup_and_replay(self):
+        import asyncio
+        from src import server
+
+        manager = self.manager()
+        rejection = httpx.Response(422, json={"schema_version": 1, "error": {"code": "invalid_field"}})
+        with (patch.object(server, "tasks", manager.tasks),
+              patch.object(server, "queue_manager", manager),
+              patch.object(server, "artifacts", manager.artifacts),
+              patch.object(server, "authorize", return_value=self.actor),
+              patch.object(self.client, "post", return_value=rejection) as post):
+            args = dict(project_id=self.project, idempotency_key="original")
+            create = dict(**args, engine="midjourney", prompt="square", aspect_ratio="1:1", wait_seconds=0)
+            receipt = asyncio.run(server.image_create(**create)).structured_content
+            self.assertEqual(receipt["status"], "queued")
+            job = manager._queue.get_nowait()
+            self.assertEqual(server.image_status(**args).structured_content["task_id"], job.task_id)
+            manager.tasks.claim_task(job.task_id)
+            manager._execute_channel(job)
+            self.assertEqual(manager.tasks.get(job.task_id).error, "invalid_field")
+            cleanup = manager.cleanup_tasks(clean_unknown=False, clean_failed=True)
+            self.assertEqual(cleanup["retained_order_task_ids"], [job.task_id])
+            self.assertEqual(cleanup["cleaned_failed_count"], 0)
+            for name, query in (("image.status", args), ("image.status", dict(task_id=job.task_id)),
+                                ("image.wait", dict(task_id=job.task_id)), ("image.result", dict(task_id=job.task_id))):
+                reply = asyncio.run(server.mcp.call_tool(name, query))
+                self.assertEqual(reply.structured_content["task_id"], job.task_id)
+                self.assertEqual(reply.structured_content["status"], "failed")
+            for view in ("tasks", "orders"):
+                query = dict(project_id=self.project, view=view)
+                rows = asyncio.run(server.mcp.call_tool("image.list", query)).structured_content[view]
+                self.assertEqual([row["order_id"] for row in rows], [receipt["order_id"]])
+            replay = asyncio.run(server.image_create(**create)).structured_content
+            self.assertEqual(replay["task_id"], job.task_id)
+            self.assertTrue(manager._queue.empty())
+            post.assert_called_once()
+
+    def test_missing_order_mcp_error_is_safe(self):
+        import asyncio
+        from src import server
+
+        with (patch.object(server, "tasks", self.manager().tasks),
+              patch.object(server, "authorize", return_value=self.actor)):
+            for name, args in (("image.status", dict(project_id=self.project, idempotency_key="private-key")),
+                               ("image.status", dict(task_id="private-task")),
+                               ("image.wait", dict(task_id="private-task")),
+                               ("image.result", dict(task_id="private-task"))):
+                reply = asyncio.run(server.mcp.call_tool(name, args))
+                self.assertTrue(reply.is_error)
+                error = reply.structured_content["error"]
+                self.assertEqual(error["code"], "submission_not_found")
+                self.assertFalse(error["retryable"])
+                self.assertIn("不要重复下单", error["message"])
+                self.assertNotIn("private-", reply.model_dump_json())

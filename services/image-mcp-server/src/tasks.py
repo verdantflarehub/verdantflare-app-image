@@ -333,8 +333,8 @@ def is_generation_order_retained(
 ) -> bool:
     """Return True when an image task's generation order must be retained against deletion.
 
-    Pure generation failures (status == 'failed' with no stored output/receipt and
-    not in a recoverable/collection-failed/submission-unknown phase) may be deleted cleanly.
+    Midjourney returns a receipt before channel admission. Even a rejection
+    needs its original row for lookup and idempotent replay.
     """
     if not order_id:
         return False
@@ -347,7 +347,9 @@ def is_generation_order_retained(
     err = str(error or "")
     if err.startswith("artifact_partial:") or err == "partial_persistence":
         return True
-    if isinstance(request_params, dict) and request_params.get("order_set"):
+    if isinstance(request_params, dict) and (
+        request_params.get("order_set") or request_params.get("channel_runtime") == "midjourney-channel-v1"
+    ):
         return True
     return False
 

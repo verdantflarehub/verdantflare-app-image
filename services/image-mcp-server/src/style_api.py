@@ -3,6 +3,7 @@ import asyncio
 import httpx
 from .media_input import TOOLS, bind_inputs, public_schema, public_result
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import UnexpectedToolError
 import json
 import os
 import uuid
@@ -13,7 +14,7 @@ from starlette.responses import JSONResponse
 from .artifacts import ArtifactError, ArtifactNotFound
 from .channel_authority import CALLER, authorize
 from .style_library import OPERATIONS, StyleError, StyleLibrary
-from .tasks import TaskAdmissionClosed
+from .tasks import TaskAdmissionClosed, TaskNotFound
 
 
 def enabled(key):
@@ -144,7 +145,21 @@ class ImageServer(MCPServer):
             return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
                                         structured_content=data, is_error=True)
         if name not in self.style_tools:
-            reply = await super().call_tool(name, arguments, context)
+            try:
+                reply = await super().call_tool(name, arguments, context)
+            except UnexpectedToolError as exc:
+                cause = exc.__cause__
+                if (name not in {"image.status", "image.wait", "image.result"}
+                        or not isinstance(cause, TaskNotFound)
+                        or str(cause) in {"turn_unavailable", "output_not_found"}):
+                    raise
+                # Hidden and missing submissions must be indistinguishable.
+                data = {"error": {
+                    "code": "submission_not_found", "retryable": False,
+                    "message": "未查到可见任务。请核对原项目、账号和任务号，或用原项目和幂等键查询 image.status。仍无记录时请凭回执联系管理员核查渠道，不要重复下单。",
+                }}
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))],
+                                            structured_content=data, is_error=True)
             if name in {"image.capabilities", "image.import", "image.import_delete", "image.archive_for_video"}:
                 return reply
             raw = reply.structured_content or {}
