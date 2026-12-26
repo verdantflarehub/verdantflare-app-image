@@ -1,0 +1,38 @@
+<div class="rail-box">
+  <div class="sourceLine">
+    <strong>原图</strong><button id="replaceFileBtn" hidden>更换</button
+    ><button id="clearFileBtn" hidden>移除</button>
+  </div>
+  <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp" hidden />
+  <button
+    class="source"
+    id="dropStage"
+    aria-label="选择原图"
+    aria-haspopup="dialog"
+    aria-controls="picker"
+    aria-expanded="false"
+  >
+    <svg viewBox="0 0 24 24"><path d="M12 15V3m-5 5 5-5 5 5M3 14v5q0 2 2 2h14q2 0 2-2v-5" /></svg>
+    <strong>选择原图</strong><small>拖入图片，或从 Image MCP 选择</small>
+    <img id="sourceThumb" alt="" hidden /><span id="sourceName" hidden></span>
+  </button>
+  <div id="sourceStatus" role="status"></div>
+</div>
+
+<div class="rail-box">
+  <strong>处理倍率</strong>
+  <div id="srScaleBox" class="sr-options">
+    <button data-scale="1">1×<small>细节增强</small></button>
+    <button data-scale="2">2×<small>均衡推荐</small></button>
+    <button data-scale="4">4×<small>高清放大</small></button>
+  </div>
+  <div id="srDimensions" class="sr-dimensions"></div>
+</div>
+<div class="rail-box">
+  <label for="srStrength"><strong>细节增强</strong></label>
+  <div class="sr-options">
+    <button data-strength="0">保真 0</button><button data-strength="2">均衡 2</button
+    ><button data-strength="4">增强 4</button>
+  </div>
+  <input type="range" min="0" max="4" value="2" id="srStrength" />
+</div>

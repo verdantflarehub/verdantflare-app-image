@@ -38,6 +38,7 @@ func makeTestPNG(w, h int, fill color.RGBA) []byte {
 func TestImageSRControlMCPDashboardAndUnifiedLedgerAndStopGate(t *testing.T) {
 	stopped := false
 	srv := newImageSRServer()
+	srv.StudioToken = strings.Repeat("s", 32)
 	srv.IsStopped = func(context.Context) bool { return stopped }
 
 	// 0. Embedded 3-page Dashboard has Wujie ready(), appSDK, and #compare-stage Split Slider
@@ -94,6 +95,7 @@ func TestImageSRControlMCPDashboardAndUnifiedLedgerAndStopGate(t *testing.T) {
 
 	// UI submit under org-1
 	reqUI := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"sourceArtifactId":"art-2","scale":2,"idempotencyKey":"ui-1"}`))
+	reqUI.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	reqUI.Header.Set("X-User-Id", "u1")
 	reqUI.Header.Set("X-Organization-Id", "org-1")
 	reqUI.Header.Set("X-Project-Id", "prj-1")
@@ -105,6 +107,7 @@ func TestImageSRControlMCPDashboardAndUnifiedLedgerAndStopGate(t *testing.T) {
 
 	// Unified task list for org-1 has 2 items (1 mcp, 1 ui)
 	reqTasks := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+	reqTasks.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	reqTasks.Header.Set("X-User-Id", "u1")
 	reqTasks.Header.Set("X-Organization-Id", "org-1")
 	wTasks := httptest.NewRecorder()
@@ -280,6 +283,7 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 	// Wire server against fake endpoints
 	spec := operatorcontrol.ImageSRSpec()
 	srv := operatorcontrol.NewServer(spec)
+	srv.StudioToken = strings.Repeat("s", 32)
 	rt := &operatorcontrol.HTTPRuntimeForwarder{BaseURL: runtimeSrv.URL, AppID: "image-sr", TokenPath: tokPath}
 	gate := &operatorcontrol.RuntimeStopGate{Runtime: rt, TTL: 50 * time.Millisecond}
 	leases := &operatorcontrol.HTTPSchedulerLeaseClient{
@@ -313,6 +317,7 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 	}
 	wCheckEmpty := httptest.NewRecorder()
 	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+	reqList.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	reqList.Header.Set("X-User-Id", "u1")
 	reqList.Header.Set("X-Organization-Id", "org-1")
 	srv.ServeHTTP(wCheckEmpty, reqList)
@@ -360,6 +365,7 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 
 	// Submit Task 2 asynchronously (enters queued state behind Task 1's slot, 0 lease held)
 	reqTask2 := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"projectId":"prj-xiaoe","sourceArtifactId":"art-0000000000000001","scale":2,"idempotencyKey":"req-queued-2"}`))
+	reqTask2.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	reqTask2.Header.Set("X-User-Id", "u1")
 	reqTask2.Header.Set("X-Organization-Id", "org-1")
 	wTask2 := httptest.NewRecorder()
@@ -380,6 +386,7 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 	for time.Now().Before(deadline) {
 		wGet2 := httptest.NewRecorder()
 		rGet2 := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+rec2.TaskID, nil)
+		rGet2.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 		rGet2.Header.Set("X-User-Id", "u1")
 		rGet2.Header.Set("X-Organization-Id", "org-1")
 		srv.ServeHTTP(wGet2, rGet2)
@@ -421,6 +428,7 @@ func TestImageSRFullPipelineACLStopDrainAndPreviews(t *testing.T) {
 	t1ID := t1Env.Result.StructuredContent["task_id"].(string)
 	wDetail := httptest.NewRecorder()
 	rDetail := httptest.NewRequest(http.MethodGet, "/api/v1/tasks/"+t1ID, nil)
+	rDetail.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	rDetail.Header.Set("X-User-Id", "u1")
 	rDetail.Header.Set("X-Organization-Id", "org-1")
 	srv.ServeHTTP(wDetail, rDetail)
@@ -572,6 +580,7 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 		Runtime: rt, Leases: leases, Projects: projects, StopGate: gate,
 	}
 	srv := operatorcontrol.NewServer(operatorcontrol.ImageSRSpec())
+	srv.StudioToken = strings.Repeat("s", 32)
 	srv.Runtime = rt
 	srv.StopGate = gate
 	srv.Leases = leases
@@ -595,6 +604,7 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 		// Cached read still sees false before write admission refreshes it
 	}
 	reqUI := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"projectId":"prj-s7","sourceArtifactId":"art-0000000000000077","scale":4,"idempotencyKey":"s7-ui-after-stop"}`))
+	reqUI.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	reqUI.Header.Set("X-User-Id", "u1")
 	reqUI.Header.Set("X-Organization-Id", "org-1")
 	wUI := httptest.NewRecorder()
@@ -624,6 +634,7 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 	_ = gate.IsStoppedFresh(context.Background())
 	flipStopDuringAuth.Store(true)
 	reqRace := httptest.NewRequest(http.MethodPost, "/api/v1/tasks", bytes.NewBufferString(`{"projectId":"prj-s7","sourceArtifactId":"art-0000000000000077","scale":2,"idempotencyKey":"s7-auth-race"}`))
+	reqRace.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	reqRace.Header.Set("X-User-Id", "u1")
 	reqRace.Header.Set("X-Organization-Id", "org-1")
 	wRace := httptest.NewRecorder()
@@ -636,6 +647,7 @@ func TestImageSRStopGate2sCacheBypassAndHoldingVRAMStopDrain(t *testing.T) {
 	// Verify ZERO tasks were inserted into ledger across all 3 stopped submissions!
 	wList := httptest.NewRecorder()
 	reqList := httptest.NewRequest(http.MethodGet, "/api/v1/tasks", nil)
+	reqList.Header.Set("Authorization", "Bearer "+srv.StudioToken)
 	reqList.Header.Set("X-User-Id", "u1")
 	reqList.Header.Set("X-Organization-Id", "org-1")
 	srv.ServeHTTP(wList, reqList)

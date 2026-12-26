@@ -103,6 +103,9 @@ func (s *Server) finishSRArchive(ctx context.Context, task TaskRecord, retry boo
 func (c *AppProjectClient) archiveSR(ctx context.Context, t TaskRecord, filename string, retry bool, verify func() error) (map[string]string, error) {
 	a := t.Archive
 	source := map[string]string{"kind": "task_output", "project_id": t.ProjectID, "service_id": "image", "run_id": t.TaskID, "task_id": a.WriteID}
+	if t.ProjectID == "" {
+		delete(source, "project_id")
+	}
 	client := *c.httpClient()
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	request := func(method, path, mediaType string, body io.Reader) (*http.Response, error) {
@@ -182,7 +185,8 @@ func (c *AppProjectClient) archiveSR(ctx context.Context, t TaskRecord, filename
 	if err := verify(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenInRoot(c.ArtifactRoot, filepath.Join(t.ProjectID, t.OutputArtifactID+"-"+filename))
+	media, scope := taskMedia(c, t)
+	f, err := os.OpenInRoot(media.ArtifactRoot, filepath.Join(scope, t.OutputArtifactID+"-"+filename))
 	if err != nil {
 		return nil, err
 	}

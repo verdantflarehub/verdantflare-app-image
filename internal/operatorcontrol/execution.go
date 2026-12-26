@@ -1824,7 +1824,7 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 			return srv.markTaskFailed(execCtx, task, "PROJECT_CLIENT_UNAVAILABLE", "project client not configured"), errors.New("project client unavailable")
 		}
 		var rErr error
-		resolved, rErr = e.Projects.AuthorizeAndResolveInput(execCtx, task.UserID, task.OrganizationID, task.ProjectID, task.SourceArtifactID, true)
+		resolved, rErr = e.Projects.ResolveSR(execCtx, task.UserID, task.OrganizationID, task.ProjectID, task.SourceArtifactID, true)
 		if rErr != nil {
 			settled = true
 			_, code := ErrorCodeOf(rErr)
@@ -1943,7 +1943,8 @@ func (e *ImageSRExecutor) RunTask(ctx context.Context, srv *Server, task TaskRec
 		}
 	}
 
-	saved, err := e.Projects.SaveOutputArtifactFromFile(execCtx, task.UserID, task.OrganizationID, task.ProjectID, resolved.RevisionID, task.TaskID, artifactSourcePath, map[string]any{
+	media, scope := taskMedia(e.Projects, task)
+	saved, err := media.SaveOutputArtifactFromFile(execCtx, task.UserID, task.OrganizationID, scope, resolved.RevisionID, task.TaskID, artifactSourcePath, map[string]any{
 		"engine":             "image-sr",
 		"model":              "kandinsky-imagesr-2.0",
 		"action":             "upscale",

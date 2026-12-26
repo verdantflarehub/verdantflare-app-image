@@ -154,7 +154,7 @@ type Server struct {
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.6",
+		AppVersion:  "0.2.7",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -291,7 +291,7 @@ func withShortTimeout(d time.Duration) (context.Context, context.CancelFunc) {
 
 func (s *Server) renderDashboardHTML() string {
 	var page strings.Builder
-	if err := dashboardTemplate.Execute(&page, s.Spec.AppID == "image-moss"); err != nil {
+	if err := dashboardTemplate.Execute(&page, dashboardData(s.Spec.AppID)); err != nil {
 		panic(err)
 	}
 	normalized := page.String()
@@ -320,6 +320,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/mcp" && r.Method == http.MethodPost {
 		s.handleMCP(w, r)
+		return
+	}
+	if s.Spec.AppID == "image-sr" && (r.URL.Path == libraryPath || (s.Projects != nil && (r.URL.Path == "/api/v1/tasks" || strings.HasPrefix(r.URL.Path, "/api/v1/tasks/")))) && !s.hasValidStudioBearer(r) {
+		writeErr(w, 403, "PERMISSION_DENIED", "invalid studio app token")
+		return
+	}
+	if s.Spec.AppID == "image-sr" && r.URL.Path == libraryPath {
+		s.handleLibrary(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/engine/") {
@@ -451,6 +459,9 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "UNAUTHENTICATED", "missing identity headers")
 		return
 	}
+	if s.Spec.AppID == "image-sr" {
+		projectID = ""
+	}
 	if s.Spec.AppID == "image-moss" && r.URL.Path == cleanupPath && r.Method == http.MethodPost {
 		s.handleCleanup(w, r, userID, orgID, projectID)
 		return
@@ -471,6 +482,15 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 					t.CleanupKind = cleanupKind(t)
 				}
 				visible = append(visible, t)
+			}
+			items = visible
+		}
+		if s.Spec.AppID == "image-sr" {
+			visible := items[:0]
+			for _, item := range items {
+				if item.UserID == userID {
+					visible = append(visible, item)
+				}
 			}
 			items = visible
 		}
@@ -518,7 +538,11 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			srcArt = strings.TrimSpace(srcArt)
+			if strings.HasPrefix(srcArt, "up-") || strings.HasPrefix(srcArt, "im-") {
+				projectID = ""
+			}
 			params["sourceArtifactId"] = srcArt
+			params["source_artifact_id"] = srcArt
 		}
 		asyncFlag := true
 		if wv, ok := raw["wait"].(bool); ok && wv {
@@ -547,7 +571,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
-		if !ok {
+		if !ok || (s.Spec.AppID == "image-sr" && rec.UserID != userID) {
 			writeErr(w, http.StatusNotFound, "NOT_FOUND", "task not found")
 			return
 		}
@@ -760,8 +784,20 @@ func (s *Server) submitTaskWithOptions(ctx context.Context, source, userID, orgI
 
 	if s.Spec.AppID == "image-sr" && s.SRExecutor != nil && s.SRExecutor.Configured() {
 		c := s.SRExecutor.Projects
-		if c == nil || c.ProjectURL == "" || c.ProjectToken == "" || c.ArtifactRoot == "" || c.ArtifactURL == "" || c.ArtifactToken == "" || s.Authorize == nil {
+		if c == nil || (projectID != "" && (c.ProjectURL == "" || c.ProjectToken == "")) || c.ArtifactRoot == "" || c.ArtifactURL == "" || c.ArtifactToken == "" || s.Authorize == nil {
 			return TaskRecord{}, false, &ControlError{Status: 503, Code: "ARCHIVE_UNAVAILABLE", Message: "image archive unavailable"}
+		}
+	}
+	if s.Spec.AppID == "image-sr" && projectID == "" {
+		if idemKey != "" {
+			idemKey = sha256HexBytes([]byte(userID + "\x00" + idemKey))
+		}
+		if resolved != nil {
+			probe := TaskRecord{Scale: 2}
+			populateImageSRFields(&probe, params)
+			if resolved.Width > 0 && resolved.Height > 0 && resolved.Width > 40000000/probe.Scale/probe.Scale/resolved.Height {
+				return TaskRecord{}, false, &ControlError{Status: 400, Code: "IMAGE_TOO_LARGE", Message: "output exceeds 40 MP"}
+			}
 		}
 	}
 	digest := computeDigest(params)
@@ -1108,7 +1144,7 @@ func (s *Server) cachedTaskThumbnail(rec *TaskRecord) string {
 		return rec.OutputPreviewURL
 	}
 	outID := resolveOutputArtifactID(rec)
-	cacheKey := rec.ProjectID + ":" + firstNonEmpty(outID, rec.TaskID)
+	cacheKey := rec.OrganizationID + ":" + rec.UserID + ":" + rec.ProjectID + ":" + firstNonEmpty(outID, rec.TaskID)
 	s.thumbMu.RLock()
 	if s.thumbCache != nil {
 		if hit, ok := s.thumbCache[cacheKey]; ok {
@@ -1120,7 +1156,8 @@ func (s *Server) cachedTaskThumbnail(rec *TaskRecord) string {
 
 	var thumb string
 	if s.Projects != nil && outID != "" {
-		thumb = s.Projects.LoadArtifactThumbnailDataURL(rec.ProjectID, outID, 320)
+		c, scope := taskMedia(s.Projects, *rec)
+		thumb = c.LoadArtifactThumbnailDataURL(scope, outID, 320)
 	}
 	if thumb == "" && rec.Result != nil {
 		if localOut, ok := rec.Result["local_output_path"].(string); ok && localOut != "" {
@@ -1173,19 +1210,20 @@ func (s *Server) populateTaskPreviews(rec *TaskRecord) {
 	if rec == nil {
 		return
 	}
+	c, scope := taskMedia(s.Projects, *rec)
 	refIDs := resolveAllReferenceArtifactIDs(rec)
 	if len(refIDs) > 0 && rec.SourceArtifactID == "" {
 		rec.SourceArtifactID = refIDs[0]
 	}
 	if rec.InputPreviewURL == "" && s.Projects != nil && len(refIDs) > 0 {
-		rec.InputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, refIDs[0], 1080)
+		rec.InputPreviewURL = c.LoadArtifactPreviewDataURL(scope, refIDs[0], 1080)
 	}
 	if len(refIDs) > 0 && len(rec.ReferencePreviews) == 0 {
 		refs := make([]TaskRefPreview, 0, len(refIDs))
 		for idx, id := range refIDs {
 			var thumb string
 			if s.Projects != nil {
-				thumb = s.Projects.LoadArtifactThumbnailDataURL(rec.ProjectID, id, 320)
+				thumb = c.LoadArtifactThumbnailDataURL(scope, id, 320)
 			}
 			if thumb == "" && idx == 0 && rec.InputPreviewURL != "" {
 				thumb = rec.InputPreviewURL
@@ -1202,7 +1240,7 @@ func (s *Server) populateTaskPreviews(rec *TaskRecord) {
 		rec.OutputArtifactID = outID
 	}
 	if rec.OutputPreviewURL == "" && s.Projects != nil && outID != "" {
-		rec.OutputPreviewURL = s.Projects.LoadArtifactPreviewDataURL(rec.ProjectID, outID, 1080)
+		rec.OutputPreviewURL = c.LoadArtifactPreviewDataURL(scope, outID, 1080)
 	}
 	if rec.OutputPreviewURL == "" && rec.Result != nil {
 		if localOut, ok := rec.Result["local_output_path"].(string); ok && localOut != "" {

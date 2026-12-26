@@ -1,0 +1,68 @@
+<section class="picker" role="dialog" aria-label="选择原图" id="picker" hidden>
+  <header>
+    <button id="uploads">上传</button><button id="works">Image MCP 作品</button>
+    <button id="expandLib" aria-expanded="false">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6">
+        <path d="M2 6V2h4m4 0h4v4m0 4v4h-4m-4 0H2v-4" /></svg
+      ><span>展开</span>
+    </button>
+    <button id="closePicker" aria-label="关闭">×</button>
+  </header>
+  <div class="libBar">
+    <input type="search" id="workSearch" aria-label="搜索图片" placeholder="搜索作品、文件名或提示词" />
+    <button id="refreshSources" title="刷新图库" aria-label="刷新图库">↻</button
+    ><button id="stars" aria-pressed="false">☆ 收藏</button>
+    <button id="filtersBtn" aria-expanded="false">筛选</button>
+    <select id="sortLib" aria-label="排序">
+      <option>最新</option>
+      <option>最早</option>
+      <option>最近使用</option>
+    </select>
+    <select id="jump" aria-label="跳至月份"></select>
+  </div>
+  <div class="libBar" id="filters" hidden>
+    <select id="period" aria-label="时间">
+      <option>全部时间</option>
+      <option>今天</option>
+      <option>近7天</option>
+      <option>近30天</option>
+      <option>自定义</option>
+    </select>
+    <input id="fromDate" aria-label="开始日期" type="date" hidden /><input
+      id="toDate"
+      aria-label="结束日期"
+      type="date"
+      hidden
+    />
+    <select id="modelLib" aria-label="生成模型">
+      <option>全部模型</option>
+    </select>
+    <select id="shapeLib" aria-label="方向">
+      <option>全部方向</option>
+      <option>横图</option>
+      <option>竖图</option>
+      <option>方图</option>
+    </select>
+    <select id="pixels" aria-label="分辨率">
+      <option>全部分辨率</option>
+      <option>长边小于 1024</option>
+      <option>长边 1024–2047</option>
+      <option>长边 ≥ 2048</option>
+    </select>
+
+    <button id="clearQuery">重置</button>
+  </div>
+  <div class="summary">
+    <small id="libraryHint"></small><button id="resetLib">清空条件</button
+    ><button id="toTop">回到顶部 ↑</button>
+  </div>
+  <div id="tiles" tabindex="0" aria-label="图片列表"><div id="gridCanvas"></div></div>
+  <dialog id="inspect">
+    <img alt="大图预览" id="inspectImg" />
+    <footer>
+      <div><strong id="inspectName"></strong><small id="inspectInfo"></small></div>
+      <button class="btn" id="backGrid">返回</button
+      ><button class="btn primary" id="useImage">使用原图</button>
+    </footer>
+  </dialog>
+</section>

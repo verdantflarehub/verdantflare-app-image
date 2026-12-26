@@ -194,6 +194,9 @@ func (s *Server) StudioBundle() (StudioBundle, error) {
 	if s.Spec.AppID == "image-moss" {
 		reg.Rules = append(reg.Rules, StudioRuleSpec{Method: "POST", Path: cleanupPath, UpstreamPath: cleanupPath, MaxBody: 65536, TimeoutSeconds: 30})
 	}
+	if s.Spec.AppID == "image-sr" {
+		reg.Rules = append(reg.Rules, StudioRuleSpec{Method: "POST", Path: libraryPath, UpstreamPath: libraryPath, MaxBody: 320 << 10, TimeoutSeconds: 30})
+	}
 	regBytes, err := json.MarshalIndent(reg, "", "  ")
 	if err != nil {
 		return StudioBundle{}, err

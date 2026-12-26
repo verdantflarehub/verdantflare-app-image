@@ -879,7 +879,7 @@
       padding: 24px;
       cursor: zoom-out;
     }
-    .lightbox img { max-width: 94vw; max-height: 90vh; object-fit: contain; border-radius: 10px; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }[[%if .%]]
+    .lightbox img { max-width: 94vw; max-height: 90vh; object-fit: contain; border-radius: 10px; box-shadow: 0 20px 50px rgba(0,0,0,0.6); }[[%if .Moss%]]
   #cleanup {
       width: min(440px, 92vw);
       margin: auto;
@@ -945,9 +945,9 @@
       border-radius: 8px;
       font-size: 13px;
     }[[%end%]]
-  </style>
+[[%if .SR%]][[%.CSS%]][[%end%]]  </style>
 </head>
-[[%if .%]]<body><dialog id="cleanup"
+[[%if .Moss%]]<body><dialog id="cleanup"
           aria-labelledby="cleanTitle">
     <h3 id="cleanTitle">清理任务</h3>
     <p>仅处理当前筛选范围内的记录。保留图片和执行历史，不会中断生成。</p>
@@ -1001,7 +1001,7 @@
 
       <div class="bar-group">
         <button type="button" class="btn" data-act="toggle-works-layout">查看：<strong id="worksLayoutLabel">网格画廊</strong></button>
-[[%if .%]]        <button class="btn" id="cleanOpen" disabled>清理</button><button type="button" class="btn" data-act="reload-tasks">刷新</button>[[%else%]]        <button type="button" class="btn" data-act="reload-tasks">刷新</button>[[%end%]]
+[[%if .Moss%]]        <button class="btn" id="cleanOpen" disabled>清理</button><button type="button" class="btn" data-act="reload-tasks">刷新</button>[[%else%]]        <button type="button" class="btn" data-act="reload-tasks">刷新</button>[[%end%]]
         <button type="button" class="btn primary" data-act="go-create">+ 创建 / 编辑图像</button>
       </div>
     </div>
@@ -1011,17 +1011,17 @@
         <button type="button" class="status-chip active" id="stAll" data-act="status-filter" data-val="all">全部 0</button>
         <button type="button" class="status-chip" id="stDone" data-act="status-filter" data-val="succeeded">已出图 0</button>
         <button type="button" class="status-chip" id="stActive" data-act="status-filter" data-val="active">进行中 0</button>
-[[%if .%]]        <button class="status-chip" id="stReview" data-act="status-filter" data-val="review">待核对 0</button><button type="button" class="status-chip" id="stFail" data-act="status-filter" data-val="failed">失败 0</button>[[%else%]]        <button type="button" class="status-chip" id="stFail" data-act="status-filter" data-val="failed">失败 0</button>[[%end%]]
+[[%if .Moss%]]        <button class="status-chip" id="stReview" data-act="status-filter" data-val="review">待核对 0</button><button type="button" class="status-chip" id="stFail" data-act="status-filter" data-val="failed">失败 0</button>[[%else%]]        <button type="button" class="status-chip" id="stFail" data-act="status-filter" data-val="failed">失败 0</button>[[%end%]]
       </div>
       <span id="taskSummaryStat" class="sub num"></span>
     </div>
 
-[[%if .%]]    <div role="status" id="cleanResult"></div><div id="taskGrid" class="grid"></div>[[%else%]]    <div id="taskGrid" class="grid"></div>[[%end%]]
+[[%if .Moss%]]    <div role="status" id="cleanResult"></div><div id="taskGrid" class="grid"></div>[[%else%]]    <div id="taskGrid" class="grid"></div>[[%end%]]
   </section>
 
   <!-- ==================== INDEPENDENT PAGE 2: 创建与编辑 (HIGGSFIELD WORKBENCH) ==================== -->
   <section id="viewStudio" hidden>
-    <div class="studio-workbench">
+    <div class="studio-workbench">[[%if .SR%]][[%.Picker%]][[%end%]]
       <!-- Left Creation & Editing Rail -->
       <aside class="create-rail">
         <div class="rail-top" id="mossModeSwitchRow">
@@ -1135,17 +1135,17 @@
                   <div style="color:var(--muted);margin-bottom:3px">反向提示词</div>
                   <input id="negInput" class="mini-input" type="text" placeholder="可选，排除低质或多余元素">
                 </div>
-                <div>
+[[%if not .SR%]]                <div>
                   <div style="color:var(--muted);margin-bottom:3px">所属项目</div>
                   <input id="projectIdInput" class="mini-input num" type="text" placeholder="自动读取当前或最近项目">
-                </div>
+                </div>[[%end%]]
               </div>
             </div>
           </div>
 
           <!-- ImageSR / FaceFusion Transform Controls -->
           <div id="transformStudioFields" style="display:flex;flex-direction:column;gap:10px;flex:1" hidden>
-            <div class="rail-box">
+[[%if .SR%]][[%.Source%]][[%else%]]            <div class="rail-box">
               <div class="rail-box-head">
                 <span class="rail-box-title" id="transformSrcLabel">源图像素材编号</span>
                 <button type="button" class="text-action" data-act="toggle-transform-picker">从作品带入</button>
@@ -1159,9 +1159,9 @@
             <div class="rail-box" id="faceIdentityBox" hidden>
               <div class="rail-box-head"><span class="rail-box-title">源人脸身份素材编号</span></div>
               <input id="faceIdentityInput" class="mini-input num" type="text" placeholder="art-...">
-            </div>
+            </div>[[%end%]]
 
-            <div class="rail-box" id="srScaleBox">
+[[%if not .SR%]]            <div class="rail-box" id="srScaleBox">
               <div class="rail-box-head"><span class="rail-box-title">超分与细节增强倍率</span></div>
               <select id="scaleSelect" class="mini-input">
                 <option value="2">2x 超分增强</option>
@@ -1173,7 +1173,7 @@
             <div class="rail-box">
               <div class="rail-box-head"><span class="rail-box-title">所属项目</span></div>
               <input id="transformProjectInput" class="mini-input num" type="text" placeholder="自动读取当前或最近项目">
-            </div>
+            </div>[[%end%]]
           </div>
         </div>
 
@@ -1390,8 +1390,8 @@
         return { ok: status >= 200 && status < 300, status, data };
       }
       const opts = { method, headers: {} };
-      const ctxProj = currentContextProjectId();
-      if (ctxProj) opts.headers['X-Project-Id'] = ctxProj;
+[[%if not .SR%]]      const ctxProj = currentContextProjectId();
+      if (ctxProj) opts.headers['X-Project-Id'] = ctxProj;[[%end%]]
       if (bodyObj !== undefined) {
         opts.headers['Content-Type'] = 'application/json';
         opts.body = JSON.stringify(bodyObj);
@@ -1425,7 +1425,8 @@
     }
 
     function switchPage(page) {
-      currentPage = page;
+[[%if .SR%]]      if(page!=='studio') srPicker.close();
+[[%end%]]      currentPage = page;
       document.getElementById('viewWorks').hidden = page !== 'works';
       document.getElementById('viewStudio').hidden = page !== 'studio';
       document.getElementById('viewEngine').hidden = page !== 'engine';
@@ -1436,12 +1437,12 @@
       if (page === 'studio') {
         syncProjectInputs();
         if (IS_MOSS) renderMossRail();
-        else renderTransformPicker();
+[[%if .SR%]]        else srPicker.sync();[[%else%]]        else renderTransformPicker();[[%end%]]
         renderFilmstrip();
-        if (!activeStageTaskId) {
+[[%if not .SR%]]        if (!activeStageTaskId) {
           const done = allTasks.find(t => t.status === 'succeeded');
           if (done) loadStageTask(done.taskId);
-        }
+        }[[%end%]]
       } else if (page === 'engine') {
         loadEngine();
       } else {
@@ -1450,11 +1451,11 @@
     }
 
     function syncProjectInputs() {
-      const pid = inferredProjectId();
+[[%if .SR%]]      return;[[%else%]]      const pid = inferredProjectId();
       const p1 = document.getElementById('projectIdInput');
       const p2 = document.getElementById('transformProjectInput');
       if (p1 && !p1.value && pid) p1.value = pid;
-      if (p2 && !p2.value && pid) p2.value = pid;
+      if (p2 && !p2.value && pid) p2.value = pid;[[%end%]]
     }
 
     function isTaskEditMode(t) {
@@ -1480,8 +1481,8 @@
       }
       if (!IS_MOSS) {
         const sc = t.scale || p.scale || 2;
-        const art = t.sourceArtifactId || p.source_artifact_id || '';
-        return `${sc}x 图像超分增强${art ? ' · ' + art : ''}`;
+[[%if .SR%]]        return sc === 1 ? '原图细节增强' : sc + '× 图像超分';[[%else%]]        const art = t.sourceArtifactId || p.source_artifact_id || '';
+        return `${sc}x 图像超分增强${art ? ' · ' + art : ''}`;[[%end%]]
       }
       return t.taskId || '';
     }
@@ -1547,7 +1548,7 @@
       const mf = document.getElementById('modeFilter').value;
 
       const doneTotal = allTasks.filter(t => t.status === 'succeeded').length;
-[[%if .%]]      const active = t => t.cleanupKind !== 'review' && (t.status === 'queued' || t.status === 'running');
+[[%if .Moss%]]      const active = t => t.cleanupKind !== 'review' && (t.status === 'queued' || t.status === 'running');
       const runTotal = allTasks.filter(active).length;
       byId('stReview').textContent = '待核对 '+allTasks.filter(t => t.cleanupKind === 'review').length;
       byId('stReview').classList.toggle('active', statusFilter === 'review');
@@ -1569,7 +1570,7 @@
           if (mf === 'create' && isEd) return false;
         }
         if (statusFilter === 'succeeded' && t.status !== 'succeeded') return false;
-[[%if .%]]        if (statusFilter === 'active' && !active(t)) return false;
+[[%if .Moss%]]        if (statusFilter === 'active' && !active(t)) return false;
         if (statusFilter === 'review' && t.cleanupKind !== 'review') return false;[[%else%]]        if (statusFilter === 'active' && t.status !== 'queued' && t.status !== 'running') return false;[[%end%]]
         if (statusFilter === 'failed' && t.status !== 'failed') return false;
         if (q) {
@@ -1579,7 +1580,7 @@
         return true;
       });
 
-      const grid = document.getElementById('taskGrid');[[%if .%]]
+      const grid = document.getElementById('taskGrid');[[%if .Moss%]]
       candidates = items.filter(t => t.cleanupKind);
       byId('cleanOpen').disabled = !candidates.length;[[%end%]]
       const toHydrate = [];
@@ -1587,7 +1588,7 @@
       if (worksLayout === 'stream') {
         grid.className = 'works-stream';
         grid.innerHTML = items.map(t => {
-[[%if .%]]          const st = t.cleanupKind === 'review' ? {text:'待核对',cls:'run'} : statusLabel(t.status);[[%else%]]          const st = statusLabel(t.status);[[%end%]]
+[[%if .Moss%]]          const st = t.cleanupKind === 'review' ? {text:'待核对',cls:'run'} : statusLabel(t.status);[[%else%]]          const st = statusLabel(t.status);[[%end%]]
           const promptText = extractTaskPrompt(t);
           const dims = extractTaskDims(t);
           const preview = t.outputPreviewUrl || hydratedPreviews.get(t.taskId) || '';
@@ -1599,7 +1600,7 @@
             <div class="stream-media" data-act="open-task-in-studio" data-task-id="${escapeHtml(t.taskId)}" style="cursor:pointer">
               ${preview
                 ? `<img src="${escapeHtml(preview)}" alt="${escapeHtml(promptText)}">`
-[[%if .%]]                : `<div class="thumb-placeholder ${t.status === 'failed' ? 'failed' : ''}"><span>${escapeHtml(t.status === 'failed' ? (t.errorCode || '生成失败') : t.cleanupKind === 'review' ? '等待核对结果' : '加载中…')}</span></div>`}[[%else%]]                : `<div class="thumb-placeholder ${t.status === 'failed' ? 'failed' : ''}"><span>${escapeHtml(t.status === 'failed' ? (t.errorCode || '生成失败') : '加载中…')}</span></div>`}[[%end%]]
+[[%if .Moss%]]                : `<div class="thumb-placeholder ${t.status === 'failed' ? 'failed' : ''}"><span>${escapeHtml(t.status === 'failed' ? (t.errorCode || '生成失败') : t.cleanupKind === 'review' ? '等待核对结果' : '加载中…')}</span></div>`}[[%else%]]                : `<div class="thumb-placeholder ${t.status === 'failed' ? 'failed' : ''}"><span>${escapeHtml(t.status === 'failed' ? (t.errorCode || '生成失败') : '加载中…')}</span></div>`}[[%end%]]
               ${(t.status === 'succeeded' && artId)
                 ? `<button type="button" class="card-hover-edit" data-act="edit-from-card" data-task-id="${escapeHtml(t.taskId)}">✎ 编辑此图</button>`
                 : ''}
@@ -1632,7 +1633,7 @@
 
       grid.className = 'grid';
       grid.innerHTML = items.map(t => {
-[[%if .%]]        const st = t.cleanupKind === 'review' ? {text:'待核对',cls:'run'} : statusLabel(t.status);[[%else%]]        const st = statusLabel(t.status);[[%end%]]
+[[%if .Moss%]]        const st = t.cleanupKind === 'review' ? {text:'待核对',cls:'run'} : statusLabel(t.status);[[%else%]]        const st = statusLabel(t.status);[[%end%]]
         const promptText = extractTaskPrompt(t);
         const dims = extractTaskDims(t);
         const modePrefix = IS_MOSS ? ((isTaskEditMode(t) ? '编辑' : '创建') + (dims ? ' · ' + dims : '')) : dims;
@@ -1654,7 +1655,7 @@
           thumbInner = `<div class="thumb-placeholder failed"><span class="thumb-icon">!</span><span>${escapeHtml(t.errorCode || '生成未完成')}</span></div>`;
         } else {
           thumbCls += ' loading';
-[[%if .%]]          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>${t.cleanupKind === 'review' ? '等待核对结果' : '正在排队或生成中'}</span></div>`;[[%else%]]          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>正在排队或生成中</span></div>`;[[%end%]]
+[[%if .Moss%]]          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>${t.cleanupKind === 'review' ? '等待核对结果' : '正在排队或生成中'}</span></div>`;[[%else%]]          thumbInner = `<div class="thumb-placeholder"><span class="thumb-icon">⋯</span><span>正在排队或生成中</span></div>`;[[%end%]]
         }
 
         return `<article class="gallery-card" data-act="open-task-in-studio" data-task-id="${escapeHtml(t.taskId)}">
@@ -1996,7 +1997,7 @@
         }
         renderMossRail();
       } else {
-        const srcId = t.sourceArtifactId || p.source_artifact_id || p.target_artifact_id || '';
+[[%if .SR%]]        srPicker.restore(t,inUrl);[[%else%]]        const srcId = t.sourceArtifactId || p.source_artifact_id || p.target_artifact_id || '';
         if (srcId) document.getElementById('srcArtifactInput').value = srcId;
         if (IS_FACE && p.source_identity_artifact_id) {
           document.getElementById('faceIdentityInput').value = p.source_identity_artifact_id;
@@ -2004,7 +2005,7 @@
         if (!IS_FACE && (t.scale || p.scale)) {
           document.getElementById('scaleSelect').value = String(t.scale || p.scale);
         }
-        if (t.projectId) document.getElementById('transformProjectInput').value = t.projectId;
+        if (t.projectId) document.getElementById('transformProjectInput').value = t.projectId;[[%end%]]
       }
     }
 
@@ -2014,7 +2015,8 @@
       activeStageTaskId = taskId;
       renderFilmstrip();
       const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
-      if (!r.ok || !r.data) return;
+[[%if .SR%]]      if (activeStageTaskId !== taskId) return;
+[[%end%]]      if (!r.ok || !r.data) return;
       const t = r.data;
       const res = t.result || {};
       const meta = res.metadata || {};
@@ -2057,7 +2059,8 @@
           clearInterval(pollTimer);
           pollTimer = null;
           document.getElementById('submitStudioBtn').disabled = false;
-          await loadStageTask(taskId, { syncRail: false });
+[[%if .SR%]]          srPicker.sync(); if(activeStageTaskId!==taskId)return;
+[[%end%]]          await loadStageTask(taskId, { syncRail: false });
         } else if (activeStageTaskId === taskId) {
           activeStageDetail = { taskId: t.taskId, status: t.status, errorCode: t.errorCode || '' };
           applyStageDisplay();
@@ -2138,7 +2141,8 @@
           params: { project_id: proj, target_artifact_id: targetId, source_identity_artifact_id: faceId }
         };
       } else {
-        const val = (document.getElementById('srcArtifactInput').value || '').trim();
+[[%if .SR%]]        payload = srPicker.payload();
+        if (!payload) return;[[%else%]]        const val = (document.getElementById('srcArtifactInput').value || '').trim();
         const proj = (document.getElementById('transformProjectInput').value || '').trim() || inferredProjectId();
         const scale = parseInt(document.getElementById('scaleSelect').value, 10) || 2;
         if (!val || !proj) {
@@ -2151,11 +2155,11 @@
           sourceArtifactId: val,
           scale,
           params: { project_id: proj, source_artifact_id: val, scale }
-        };
+        };[[%end%]]
       }
 
       document.getElementById('submitStudioBtn').disabled = true;
-      const r = await apiCall('POST', '/api/v1/tasks', payload);
+      const r = await apiCall('POST', '/api/v1/tasks', payload)[[%if .SR%]].catch(()=>({ok:false,status:503,data:{message:'提交失败，请重试'}}))[[%end%]];
       if (!r.ok) {
         document.getElementById('submitStudioBtn').disabled = false;
         if (r.status === 409 && r.data && (r.data.code === 'APP_STOPPED' || r.data.errorCode === 'APP_STOPPED')) {
@@ -2202,18 +2206,18 @@
       document.getElementById('lightbox').hidden = true;
       document.getElementById('lightboxImg').src = '';
     }
-[[%if .%]]
+[[%if .Moss%]]
     let loadVersion = 0;[[%end%]]
-    async function loadTasks() {[[%if .%]]
+    async function loadTasks() {[[%if .Moss%]]
       const version = ++loadVersion;[[%end%]]
       try {
         const r = await apiCall('GET', '/api/v1/tasks');
-        if (!r.ok) return;[[%if .%]]
+        if (!r.ok) return;[[%if .Moss%]]
         if (version !== loadVersion) return false;[[%end%]]
         allTasks = (r.data && r.data.items) || [];
         renderWorksItems();
         syncProjectInputs();
-        if (IS_MOSS && currentPage === 'studio') renderMossRail();[[%if .%]]
+        if (IS_MOSS && currentPage === 'studio') renderMossRail();[[%if .Moss%]]
         return true;[[%end%]]
       } catch (_) {
       } finally {
@@ -2286,14 +2290,14 @@
           studioRefs = [];
           const pBox = document.getElementById('mossPromptInput');
           if (pBox) pBox.value = '';
-          const firstDone = allTasks.find(t => t.status === 'succeeded');
+[[%if .SR%]]          switchPage('studio');[[%else%]]          const firstDone = allTasks.find(t => t.status === 'succeeded');
           if (!activeStageTaskId && firstDone) {
             activeStageTaskId = firstDone.taskId;
             switchPage('studio');
             loadStageTask(firstDone.taskId, { syncRail: false });
           } else {
             switchPage('studio');
-          }
+          }[[%end%]]
           break;
         }
         case 'toggle-works-layout':
@@ -2331,8 +2335,8 @@
             studioRefs = [{ artifactId: aid, url: preview, projectId: t.projectId || '' }];
             if (t.projectId) document.getElementById('projectIdInput').value = t.projectId;
           } else if (!IS_MOSS && aid) {
-            document.getElementById('srcArtifactInput').value = aid;
-            if (t.projectId) document.getElementById('transformProjectInput').value = t.projectId;
+[[%if .SR%]]            srPicker.selectOutput(aid);[[%else%]]            document.getElementById('srcArtifactInput').value = aid;
+            if (t.projectId) document.getElementById('transformProjectInput').value = t.projectId;[[%end%]]
           }
           switchPage('studio');
           loadStageTask(tid, { syncRail: false });
@@ -2453,7 +2457,7 @@
               renderMossRail();
               document.getElementById('mossPromptInput').focus();
             } else {
-              document.getElementById('srcArtifactInput').value = activeStageDetail.artifactId;
+[[%if .SR%]]              srPicker.selectOutput(activeStageDetail.artifactId);[[%else%]]              document.getElementById('srcArtifactInput').value = activeStageDetail.artifactId;[[%end%]]
             }
           }
           break;
@@ -2491,7 +2495,7 @@
     document.getElementById('customHInput').addEventListener('change', applyCustomDimensions);
     document.getElementById('compareSlider').addEventListener('input', e => updateSplitPosition(e.target.value));
     document.getElementById('logContainer').addEventListener('change', loadLogs);
-[[%if .%]]
+[[%if .Moss%]]
     const byId = id => document.getElementById(id);
     const dialog = byId('cleanup');
     const choices = [...dialog.querySelectorAll('input')];
@@ -2542,8 +2546,8 @@
         byId('cleanResult').textContent = message;
       }
     };[[%end%]]
-    bindThemeSync();
-    initOperatorModeUI();[[%if .%]]
+[[%if .SR%]][[%.JS%]][[%end%]]    bindThemeSync();
+    initOperatorModeUI();[[%if .Moss%]]
     for (const id of ['cleanOpen','stReview']) byId(id).hidden = !IS_MOSS;[[%end%]]
     loadTasks();
   </script>

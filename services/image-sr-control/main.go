@@ -35,7 +35,7 @@ func newImageSRServer() *operatorcontrol.Server {
 	projects := operatorcontrol.NewAppProjectClientFromEnv(os.Getenv)
 	if projects.Configured() {
 		srv.Projects = projects
-		srv.Authorize = projects.AuthorizeAndResolveInput
+		srv.Authorize = projects.ResolveSR
 	}
 
 	srExec := operatorcontrol.NewImageSRExecutorFromEnv(rt, leases, projects, gate)

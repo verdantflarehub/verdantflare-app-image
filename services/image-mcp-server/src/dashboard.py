@@ -1049,6 +1049,30 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
             if ratings_store is not None and hasattr(ratings_store, "load_all_ratings")
             else None
         )
+        if params.get("view") == "sr-sources":
+            # Keep history authorization and individual output ratings identical to the dashboard.
+            items = []
+            for record in records:
+                if record.status != "completed":
+                    continue
+                visible, _, _, _ = build_task_outputs(
+                    record, artifacts_store, tasks_store, ratings_store, strict=False,
+                    include_nsfw=include_nsfw, ratings_bulk=ratings_bulk,
+                )
+                inputs = record.request_params or {}
+                for output in visible:
+                    if not str(output["media_type"]).startswith("image/"):
+                        continue
+                    items.append({
+                        "id": "im-" + output["artifact_id"],
+                        "name": str(inputs.get("title") or record.prompt_preview or output["filename"])[:120],
+                        "filename": output["filename"], "date": record.created_at[:10],
+                        "model": record.model or inputs.get("model") or record.engine,
+                        "prompt": str(inputs.get("prompt") or record.prompt_preview or "")[:1000],
+                        "width": output["width"], "height": output["height"],
+                    })
+            return {"sr_items": items, "next": offset + len(records), "more": has_more}
+
         values = [
             _enrich_task_dict(
                 record,
