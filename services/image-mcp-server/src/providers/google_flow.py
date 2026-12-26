@@ -7,6 +7,7 @@ from uuid import UUID
 
 import httpx
 from PIL import Image
+from ..execution_fields import check_pending
 from .channel import ImageChannel, ChannelUnavailable
 from .comfyui import new_uuid7
 
@@ -118,8 +119,7 @@ class FlowChannel(ImageChannel):
             if recovery or rec.phase:
                 response = self.client.get(self.endpoint+"/v1/calls/by-idempotency/"+job.task_id,headers=headers)
             else:
-                if {"budget_limit", "budget_unit", "price_ceiling"} & job.params.keys():
-                    raise ValueError("unsupported_parameter")
+                check_pending(job.params, rec.request_params)
                 args = {"prompt":job.params["prompt"],"aspect":job.params["aspect_ratio"]}
                 refs = []
                 for ref in job.params["reference_artifact_ids"]:

@@ -4,27 +4,19 @@ import re
 
 from jsonschema import Draft202012Validator
 
+from .execution_fields import LIMITS as LIMITS, obsolete
 from .providers import apimart, google_flow, midjourney
 from .providers.channel import ChannelUnavailable
 
 
 TOOLS = {"image.generate", "image.create", "image.create_set", "image.edit", "image.inpaint",
          "image.faceswap", "image.upscale"}
-LIMITS = ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
-          "points", "platform_points")
 SCHEMA = {
     "name": "image.budget",
     "description": "Estimate native costs without creating a job or reserving funds.",
     "inputSchema": {"type": "object", "required": ["tool", "arguments"], "additionalProperties": False,
                     "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}}},
 }
-
-
-def obsolete(args):
-    field = next((key for key in LIMITS if key in args), None)
-    if field:
-        return {"code": "unsupported_parameter", "field": field, "retryable": False,
-                "message": "Remove this field. For an estimate, use image.budget."}
 
 
 def invalid(key):

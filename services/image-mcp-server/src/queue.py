@@ -16,6 +16,7 @@ from typing import Any, Callable, Coroutine
 
 import httpx
 
+from .execution_fields import check_pending, obsolete
 from .artifacts import ArtifactStore
 from .gpu_lease import GpuCoordinator, K8sApi, LeaseBusy, SchedulerError, SchedulerLeaseClient
 from .providers.codex import CodexProvider, DEFAULT_IMAGE_MODEL
@@ -360,7 +361,6 @@ class TaskQueueManager:
         return normalized
 
     def _prepare_request(self, engine, project_id, params):
-        from .budget import obsolete
         if obsolete(params):
             raise ValueError("unsupported_parameter")
         if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow", "image-sr", "midjourney"}:
@@ -1233,6 +1233,7 @@ class TaskQueueManager:
             if recovery or record.phase is not None:
                 result = channel.recover(organization, job.task_id, job.task_id)
             else:
+                check_pending(job.params, record.request_params)
                 if runtime == 'google-channel-v1' and (
                     job.action == 'inpaint' or job.params.get('mask_artifact_id') or job.params.get('mask')
                 ):
@@ -1330,8 +1331,6 @@ class TaskQueueManager:
                             raise ValueError('source_integrity_failed')
                         payload['mask'] = {'mime_type': mask.media_type, 'data': base64.b64encode(data).decode()}
                 self._check_channel_discovery(job.engine, effective_action, channel)
-                if {"budget_limit", "budget_unit", "price_ceiling"} & job.params.keys():
-                    raise ValueError("unsupported_parameter")
                 if not self.tasks.channel_intent(job.task_id):
                     return
                 result = channel.submit(organization, job.task_id, job.task_id,
