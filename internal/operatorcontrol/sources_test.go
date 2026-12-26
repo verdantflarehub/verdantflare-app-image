@@ -181,6 +181,19 @@ func TestSRArchiveWithoutProject(t *testing.T) {
 	}
 }
 
+func TestOnlyImageSROwnsBreadcrumb(t *testing.T) {
+	for _, spec := range []OperatorSpec{ImageSRSpec(), ImageMossSpec(), ImageFaceFusionSpec()} {
+		bundle, err := NewServer(spec).StudioBundle()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var d StudioDashboardDeclarationSpec
+		if err := json.Unmarshal(bundle.DeclarationJSON, &d); err != nil || d.Dashboard.OwnsBreadcrumb != (spec.AppID == "image-sr") {
+			t.Fatalf("%s: wrong breadcrumb ownership, decode error %v", spec.AppID, err)
+		}
+	}
+}
+
 func TestLegacyWorks(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-User-Id") != "u" || r.Header.Get("X-Organization-Id") != "o" || r.Header.Get("Authorization") != "Bearer credential" {

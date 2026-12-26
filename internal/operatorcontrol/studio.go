@@ -72,6 +72,7 @@ type StudioDashboardPageSpec struct {
 	OptionalCapabilities []string `json:"optionalCapabilities"`
 	AppAPIPolicyRef      string   `json:"appApiPolicyRef"`
 	KeepAlive            bool     `json:"keepAlive"`
+	OwnsBreadcrumb       bool     `json:"ownsBreadcrumb,omitempty"`
 }
 
 // StudioDashboardDeclarationSpec strictly matches verdantflare-service-control studioDashboardDeclarationFile.
@@ -156,6 +157,7 @@ func (s *Server) StudioBundle() (StudioBundle, error) {
 			OptionalCapabilities: []string{"artifact.read", "artifact.write"},
 			AppAPIPolicyRef:      policyRef,
 			KeepAlive:            true,
+			OwnsBreadcrumb:       s.Spec.AppID == "image-sr",
 		},
 	}
 	declBytes, err := json.Marshal(decl)
