@@ -974,6 +974,7 @@ class ComfyUILocalChannelTests(unittest.TestCase):
                         "source_badge": "本地",
                         "worker_image_digest": "sha256:" + "1" * 64,
                         "current_worker_image_digest": bad_exec_digest,
+                        "reason": "worker_image_digest_unknown" if bad_exec_digest is None else None,
                         "spec": self.golden_spec,
                     }
                 ]
@@ -987,6 +988,21 @@ class ComfyUILocalChannelTests(unittest.TestCase):
                     self.assertFalse(entry["available"])
                     self.assertEqual(entry["digest_compatible"], "unknown")
                     self.assertEqual(entry["reason"], "worker_image_digest_unknown")
+                    params = dict(action="edit", model="comfyui:sdxl-lora-img2img@1.0.8",
+                                  prompt="quote", source_artifact_id="vfa1_" + STUDIO_IN_AID)
+                    def read_quote():
+                        return self.comfyui.quote(params, PROJECT_A, self.artifacts, lambda *_a, **_kw: CALLER.get())
+
+                    with patch.object(self.comfyui, "_call_headless_tool", return_value={}) as call:
+                        if bad_exec_digest is None:
+                            read_quote()
+                            call.assert_called_once()
+                            self.assertEqual(call.call_args.args[1], "comfyui.budget")
+                            self.assertEqual(call.call_args.args[2]["arguments"]["version"], "1.0.8")
+                        else:
+                            with self.assertRaisesRegex(ValueError, "^comfyui_worker_image_digest_unknown$"):
+                                read_quote()
+                            call.assert_not_called()
                     with self.assertRaisesRegex(ValueError, "^comfyui_worker_image_digest_unknown$"):
                         self.queue.prepare(
                             "comfyui",

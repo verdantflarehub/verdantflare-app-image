@@ -487,6 +487,14 @@ class ComfyUIWorkflowProvider:
             )
             enriched = dict(item)
             enriched.update(
+                # Only an explicit upstream readiness diagnosis permits a
+                # metadata quote while the executor is offline.
+                quote_without_executor=(
+                    item.get("reason") == "worker_image_digest_unknown"
+                    and compat["expected_worker_image_digest"] is not None
+                    and compat["current_worker_image_digest"] is None
+                    and compat["digest_compatible"] == "unknown"
+                ),
                 available=compat["available"],
                 digest_compatible=compat["digest_compatible"],
                 reason=compat["reason"],
@@ -734,6 +742,8 @@ class ComfyUIWorkflowProvider:
         project_id: str,
         artifacts: ArtifactStore,
         authorize_fn: Callable[[str, Any], dict[str, str]] | None = None,
+        *,
+        _quote_only: bool = False,
     ) -> dict[str, Any]:
         if not is_uuid7(project_id):
             raise ValueError("invalid_comfyui_project_id")
@@ -759,7 +769,9 @@ class ComfyUIWorkflowProvider:
         )
         if matched is None:
             raise ValueError("comfyui_workflow_unavailable")
-        if matched.get("available") is not True:
+        if matched.get("available") is not True and not (
+            _quote_only and matched.get("quote_without_executor") is True
+        ):
             reason = str(matched.get("reason") or "").strip()
             if reason == "worker_image_digest_mismatch" or matched.get("digest_compatible") is False:
                 raise ValueError("comfyui_worker_image_digest_mismatch")
@@ -900,7 +912,7 @@ class ComfyUIWorkflowProvider:
         return out
 
     def quote(self, params, project_id, artifacts, authorize_fn):
-        normalized = self.normalize(params, project_id, artifacts, authorize_fn)
+        normalized = self.normalize(params, project_id, artifacts, authorize_fn, _quote_only=True)
         principal = _Principal(**normalized["comfyui_authority"])
         if not principal.caller_verified:
             raise PermissionError()
