@@ -227,6 +227,29 @@ class MidjourneyTests(unittest.TestCase):
             job = self.create(manager, "eleven")
             manager.tasks.midjourney_intent(job.task_id, job.params)
 
+    def test_empty_native_catalog_does_not_advertise_apimart_models(self):
+        manager = self.manager()
+        self.channel.catalog = {"capabilities": []}
+        engines = manager._build_capabilities(probe_remote=False)["engines"]
+        native = next(row for row in engines if row["engine"] == "midjourney")
+        self.assertEqual(native["supported_models"], [])
+        self.assertEqual(native["model_catalog"], [])
+
+    def test_native_catalog_passes_through_only_channel_titles(self):
+        manager = self.manager()
+        self.channel.catalog = {"capabilities": [
+            dict(model_id="midjourney-v9", display_name="Channel display", card_title="Channel card"),
+            dict(model_id="midjourney-v8.2"),
+        ]}
+        engines = manager._build_capabilities(probe_remote=False)["engines"]
+        native = next(row for row in engines if row["engine"] == "midjourney")
+        self.assertEqual(native["supported_models"], ["midjourney-v9", "midjourney-v8.2"])
+        named, unnamed = native["model_catalog"]
+        self.assertEqual(named["display_name"], "Channel display")
+        self.assertEqual(named["card_title"], "Channel card")
+        self.assertIsNone(unnamed["display_name"])
+        self.assertIsNone(unnamed["card_title"])
+
     def test_personal_candidates_only_for_fresh_and_enabled_generation(self):
         manager = self.manager()
         self.channel.catalog = {"capabilities": [
@@ -241,7 +264,7 @@ class MidjourneyTests(unittest.TestCase):
             models = {row["model_id"]: row for row in catalog(True)}
             self.assertEqual(models["midjourney-v9"]["native_candidates"], 4)
             self.assertNotIn("native_candidates", models["midjourney-v8.2"])
-            self.assertNotIn("native_candidates", models["midjourney-niji-8"])
+            self.assertNotIn("midjourney-niji-8", models)
 
     def test_disabled_discovery_never_uses_apimart(self):
         manager = self.manager()
