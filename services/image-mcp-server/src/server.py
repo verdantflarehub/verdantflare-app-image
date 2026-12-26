@@ -823,7 +823,11 @@ def _track_batch(tool):
 
 @mcp.tool(name="image.budget")
 async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolResult:
-    """Estimate native costs without creating a job or reserving funds."""
+    """Estimate native costs without creating a job or reserving funds.
+
+    For TryOn edit pricing only, image.edit accepts project_id, engine, model
+    and reference_count (1-4, excluding the source) instead of media and text.
+    """
     schema = next((entry["inputSchema"] for entry in IMAGE_TOOLS_SCHEMA if entry["name"] == tool), None)
     if schema is None:
         schema = next((t.input_schema for t in await mcp.list_tools() if t.name == tool), None)

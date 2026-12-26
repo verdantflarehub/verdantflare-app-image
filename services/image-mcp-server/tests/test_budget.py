@@ -218,3 +218,40 @@ def test_pinned_workflow_budget():
         assert read()["status"] == "unknown"
         downstream.side_effect = PermissionError()
         assert read()["error"]["code"] == "project_access_denied"
+
+
+def test_tryon_spec_matches_full_edit_without_opening_inputs():
+    from src.providers.codex import DEFAULT_IMAGE_MODEL
+    from src.providers.gemini import DEFAULT_GEMINI_MODEL
+    ids = ["vfa1_01990000-0000-7000-8000-%012d" % i for i in range(5)]
+    for engine, model, attr in (("gemini", DEFAULT_GEMINI_MODEL, "google_channel"),
+                                ("codex", DEFAULT_IMAGE_MODEL, "chatgpt_channel")):
+        channel = Mock()
+        channel._request.return_value = dict(amount="0.02", unit="USD", count=1)
+        with (patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth,
+              patch.object(server.queue_manager, attr, channel),
+              patch.object(server.tasks, "create") as create,
+              patch.object(server.artifacts, "get", side_effect=AssertionError("media read"))):
+            args = dict(engine=engine, model=model, project_id="p")
+            for count in range(1, 5):
+                full = call("image.edit", **args, source_artifact_id=ids[0], prompt="secret",
+                            reference_artifact_ids=ids[1:count + 1])
+                expected = channel._request.call_args
+                result = call("image.edit", **args, reference_count=count)
+                assert result["basis"] == full["basis"]
+                assert result["status"] == "estimated" and result["items"] == full["items"]
+                assert channel._request.call_args == expected
+            assert channel._request.call_count == 8
+            auth.assert_called_with(server.authority_client, "p", None, require_write=True, quote=True)
+            for bad in [True, 0, 5, None, 2.0, "1"]:
+                assert "error" in call("image.edit", **args, reference_count=bad)
+            for change in [dict(prompt="secret"), dict(source_artifact_id=ids[0]), dict(engine="grok"),
+                           dict(model="unknown"), dict(project_id="")]:
+                assert "error" in call("image.edit", **(args | change), reference_count=1)
+            auth.side_effect = ValueError("denied")
+            assert call("image.edit", **args, reference_count=1)["error"]["code"] == "project_access_denied"
+            assert channel._request.call_count == 8
+            create.assert_not_called()
+            channel.submit.assert_not_called()
+    edit = next(t for t in server.IMAGE_TOOLS_SCHEMA if t["name"] == "image.edit")
+    assert "reference_count" not in edit["inputSchema"]["properties"]

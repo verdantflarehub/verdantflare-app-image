@@ -11,6 +11,8 @@ from .media_input import TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
 from .providers import apimart, google_flow, midjourney
 from .providers.channel import ChannelUnavailable
+from .providers.codex import DEFAULT_IMAGE_MODEL
+from .providers.gemini import DEFAULT_GEMINI_MODEL
 from .providers.moss import MossProvider
 
 
@@ -94,19 +96,37 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
     error = obsolete(args)
     if error:
         return {"error": error}
+    # TryOn knows the edit dimensions before it has read any original file.
+    spec_only = tool == "image.edit" and "reference_count" in args
+    if spec_only:
+        required_keys = ("project_id", "engine", "model", "reference_count")
+        for key in required_keys:
+            if key not in args:
+                return invalid(key)
+        if set(args) != set(required_keys):
+            return invalid("parameters")
+        if not isinstance(args["project_id"], str) or not args["project_id"].strip():
+            return invalid("project_id")
+        if args["engine"] not in ("gemini", "codex"):
+            return invalid("engine")
+        if args["model"] != (DEFAULT_GEMINI_MODEL if args["engine"] == "gemini" else DEFAULT_IMAGE_MODEL):
+            return invalid("model")
+        if type(args["reference_count"]) is not int or not 1 <= args["reference_count"] <= 4:
+            return invalid("reference_count")
     personal = tool in TOOLS - {"image.faceswap", "image.upscale"} and muse.selected(
         args.get("engine"), args.get("model"))
     if personal and args.get("engine") == "muse" and "engine" in schema.get("properties", {}):
         # Only the budget validator accepts this read-only engine.
         schema = {**schema, "properties": {**schema["properties"], "engine": {"const": "muse"}}}
-    required = [k for k in schema.get("required", []) if k != "idempotency_key"]
-    for field in required:
-        if field not in args:
-            return invalid(field)
-    validator = Draft202012Validator({**schema, "required": required, "additionalProperties": False})
-    problem = next(validator.iter_errors(args), None)
-    if problem:
-        return invalid(str(next(iter(problem.path), "parameters")))
+    if not spec_only:
+        required = [k for k in schema.get("required", []) if k != "idempotency_key"]
+        for field in required:
+            if field not in args:
+                return invalid(field)
+        validator = Draft202012Validator({**schema, "required": required, "additionalProperties": False})
+        problem = next(validator.iter_errors(args), None)
+        if problem:
+            return invalid(str(next(iter(problem.path), "parameters")))
     project = args.get("project_id")
     if tool in TOOLS and not (project or "").strip():
         return invalid("project_id")
@@ -134,7 +154,7 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         basis["count"] = len(prompts)
     elif tool in {"image.faceswap", "image.upscale"}:
         engine = "faceswap" if tool == "image.faceswap" else "image-sr"
-    elif not args.get("prompt", "").strip():
+    elif not spec_only and not args.get("prompt", "").strip():
         return invalid("prompt")
     if personal:
         basis["reference_count"] = len(args.get("reference_artifact_ids") or args.get("reference_images") or [])
@@ -150,7 +170,8 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
     action = {"image.edit": "edit", "image.inpaint": "inpaint", "image.upscale": "upscale",
               "image.faceswap": "faceswap"}.get(tool, "generate")
     refs = args.get("reference_artifact_ids") or args.get("reference_images") or []
-    basis.update(engine=engine, action=action, reference_count=len(refs))
+    reference_count = args["reference_count"] if spec_only else len(refs)
+    basis.update(engine=engine, action=action, reference_count=reference_count)
     model = args.get("model") or default_model(engine, action)
     if model and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", model):
         basis["model"] = model
@@ -203,7 +224,7 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         if engine == "codex":
             payload = {"model_id": model, "action": action, "count": basis["count"]}
         elif engine == "gemini":
-            payload.update(count=basis["count"], reference_count=len(refs))
+            payload.update(count=basis["count"], reference_count=reference_count)
             if "resolution" in basis:
                 payload["resolution"] = basis["resolution"]
         channel = channel_for(engine)
