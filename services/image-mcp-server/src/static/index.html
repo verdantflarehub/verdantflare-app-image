@@ -2651,6 +2651,11 @@
       'moss image': 'moss-image-sft-int8-convrot'
     };
 
+    const MIDJOURNEY_TITLES = new Map([
+      ['midjourney-v9', 'Midjourney v9'],
+      ['midjourney-v8.2', 'Midjourney v8.2'],
+      ['midjourney-niji-8', 'Midjourney Niji 8']
+    ]);
     const MODEL_DISPLAY_MAP = {
       'nano3': 'Nano Banana 3',
       'nano2': 'Nano Banana 2',
@@ -2673,9 +2678,7 @@
       'gpt-image-2.5-sunburst': 'GPT Image 2.5 Sunburst',
       'gpt-image-2.5-flare': 'GPT Image 2.5 Flare',
       'grok-imagine-image-2.0': 'Grok Imagine Image 2.0',
-      'midjourney-v9': 'Midjourney v9',
-      'midjourney-v8.2': 'Midjourney v8.2',
-      'midjourney-niji-8': 'Midjourney Niji 8',
+      ...Object.fromEntries(MIDJOURNEY_TITLES),
       'hyperswap_1a_256': 'FaceFusion 3.9.0'
     };
 
@@ -4474,8 +4477,10 @@
           const itemStatusLabel = (catalogItem && catalogItem.available === false)
             ? (catalogItem.reason === 'worker_image_digest_mismatch' ? '摘要不兼容（不可用）' : '摘要未知（不可用）')
             : statusLabel;
-          if (catalogItem && catalogItem.display_name) {
-            MODEL_DISPLAY_MAP[lowerCode] = catalogItem.display_name;
+          // Discovery can return the raw model ID as the display name.
+          const catalogTitle = MIDJOURNEY_TITLES.get(lowerCode) || catalogItem?.display_name;
+          if (catalogTitle) {
+            MODEL_DISPLAY_MAP[lowerCode] = catalogTitle;
           }
           const existing = grp.items.find(m =>
             String(m.modelId || '').toLowerCase() === lowerCode ||
@@ -4501,7 +4506,7 @@
             : (Array.isArray(eng.supported_operations) && eng.supported_operations.length > 0 ? eng.supported_operations : null);
           if (existing) {
             if (catalogItem) {
-              if (catalogItem.display_name) existing.displayName = catalogItem.display_name;
+              if (catalogTitle) existing.displayName = catalogTitle;
               if (catalogItem.official_name) existing.officialName = catalogItem.official_name;
               if (catalogItem.pricing_line) existing.pricingLine = catalogItem.pricing_line;
               if (catalogItem.release_meta) existing.releaseMeta = catalogItem.release_meta;
@@ -4515,7 +4520,7 @@
             }
           } else {
             grp.items.push({
-              displayName: (catalogItem && catalogItem.display_name) || modelDisplayName(canonicalCode, eng.engine),
+              displayName: catalogTitle || modelDisplayName(canonicalCode, eng.engine),
               modelId: canonicalCode,
               engine: eng.engine,
               operatorAppId: (catalogItem && catalogItem.operator_app_id) || eng.operator_app_id || '',
