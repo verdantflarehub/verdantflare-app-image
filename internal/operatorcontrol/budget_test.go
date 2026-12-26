@@ -10,20 +10,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+const accessReceipt = `{"tool":"project.open","estimated_at":"2026-12-26T10:00:00Z","status":"free","basis":{"operation":"open","count":1,"require_write":true},"items":[],"points":null,"reason":null}`
 
 func TestBudgetReadOnly(t *testing.T) {
 	acl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
-		if r.URL.Path != "/internal/v1/project/open" || r.Header.Get("X-Organization-Id") != "org" || json.NewDecoder(r.Body).Decode(&body) != nil || body["require_write"] != true {
+		if r.Method != "POST" || r.URL.Path != "/internal/v1/project/budget_access" ||
+			r.Header.Get("Authorization") != "Bearer test" || r.Header.Get("X-User-Id") != "u" ||
+			r.Header.Get("X-Request-Id") == "" || r.Header.Get("X-Organization-Id") != "org" ||
+			json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 ||
+			body["require_write"] != true || r.Header.Get("X-Project-Id") != body["project_id"] {
 			t.Error("unexpected access")
 		}
 		if body["project_id"] != "p" {
 			w.WriteHeader(403)
 			return
 		}
-		w.Write([]byte("{}"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Request-Id", r.Header.Get("X-Request-Id"))
+		w.Write([]byte(accessReceipt))
 	}))
 	defer acl.Close()
 	root := t.TempDir()
@@ -134,6 +143,72 @@ func TestBudgetReadOnly(t *testing.T) {
 			}
 			if len(s.tasks) != 1 || s.tasks[0].Status != "queued" {
 				t.Fatal("mutated tasks")
+			}
+		})
+	}
+}
+
+func TestBudgetAccessFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"old service", 404, "{}"},
+		{"redirect", 307, ""},
+		{"empty", 200, "{}"},
+		{"read only", 200, strings.Replace(accessReceipt, "true", "false", 1)},
+		{"different operation", 200, strings.Replace(accessReceipt, "project.open", "project.list", 1)},
+		{"mismatched request", 200, accessReceipt},
+		{"wrong content type", 200, accessReceipt},
+		{"missing points", 200, strings.Replace(accessReceipt, `"points":null,`, "", 1)},
+		{"too large", 200, accessReceipt + strings.Repeat(" ", 4096)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/internal/v1/project/budget_access" {
+					t.Error("unexpected fallback")
+				}
+				if tc.name != "mismatched request" {
+					w.Header().Set("X-Request-Id", r.Header.Get("X-Request-Id"))
+				}
+				if tc.name != "wrong content type" {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				w.Header().Set("Location", "/internal/v1/project/open")
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			c := AppProjectClient{ProjectURL: server.URL, ProjectToken: "test"}
+			status, code := ErrorCodeOf(c.checkBudgetAccess(context.Background(), "u", "org", "p"))
+			if status != 502 || code != "PROJECT_AUTH_UNAVAILABLE" || calls.Load() != 1 {
+				t.Fatalf("status=%d code=%s calls=%d", status, code, calls.Load())
+			}
+		})
+	}
+}
+
+func TestBudgetAccessProjectErrors(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{{404, "NOT_FOUND"}, {409, "CONTENT_NOT_READY"}} {
+		t.Run(tc.code, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rid := r.Header.Get("X-Request-Id")
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Request-Id", rid)
+				w.WriteHeader(tc.status)
+				json.NewEncoder(w).Encode(map[string]string{"request_id": rid, "code": tc.code})
+			}))
+			defer server.Close()
+			c := AppProjectClient{ProjectURL: server.URL, ProjectToken: "test"}
+			status, code := ErrorCodeOf(c.checkBudgetAccess(context.Background(), "u", "org", "p"))
+			if status != tc.status || code != tc.code {
+				t.Fatalf("status=%d code=%s", status, code)
 			}
 		})
 	}

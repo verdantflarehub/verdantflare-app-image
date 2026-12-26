@@ -1,6 +1,8 @@
 package operatorcontrol
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"math"
@@ -102,6 +104,81 @@ func validValue(value any, schema map[string]any) bool {
 	return false
 }
 
+// Preflight checks the same write requirement as execution without opening
+// the project manifest, populating caches or recording an Artifact read.
+func (c *AppProjectClient) checkBudgetAccess(ctx context.Context, user, org, project string) error {
+	if !safeSegmentRe.MatchString(project) || strings.Contains(project, "..") {
+		return &ControlError{Status: 400, Code: "INVALID_ARGUMENT", Message: "invalid project_id"}
+	}
+	if strings.TrimSpace(user) == "" || strings.TrimSpace(org) == "" {
+		return ErrPermissionDenied
+	}
+	unavailable := &ControlError{Status: 502, Code: "PROJECT_AUTH_UNAVAILABLE", Message: "project preflight unavailable"}
+	body, _ := json.Marshal(map[string]any{"project_id": project, "require_write": true})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ProjectURL+"/internal/v1/project/budget_access", bytes.NewReader(body))
+	if err != nil {
+		return unavailable
+	}
+	rid := newUUIDv7()
+	req.Header.Set("Authorization", "Bearer "+c.ProjectToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-User-Id", user)
+	req.Header.Set("X-Organization-Id", org)
+	req.Header.Set("X-Project-Id", project)
+	req.Header.Set("X-Request-Id", rid)
+	client := *c.httpClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return unavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return ErrPermissionDenied
+	}
+	if resp.Header.Get("Content-Type") != "application/json" || resp.Header.Get("X-Request-Id") != rid {
+		return unavailable
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(data) > 4096 {
+		return unavailable
+	}
+	if resp.StatusCode != http.StatusOK {
+		var failure struct {
+			Code      string
+			RequestID string `json:"request_id"`
+		}
+		if json.Unmarshal(data, &failure) != nil || failure.RequestID != rid {
+			return unavailable
+		}
+		if resp.StatusCode == http.StatusNotFound && failure.Code == "NOT_FOUND" {
+			return ErrProjectNotFound
+		}
+		if resp.StatusCode == http.StatusConflict && failure.Code == "CONTENT_NOT_READY" {
+			return &ControlError{Status: http.StatusConflict, Code: failure.Code, Message: "project content not ready"}
+		}
+		return unavailable
+	}
+	var reply struct {
+		Tool, Status string
+		At           time.Time `json:"estimated_at"`
+		Basis        struct {
+			Count     int
+			Operation string
+			Write     bool `json:"require_write"`
+		}
+		Items          []json.RawMessage
+		Points, Reason json.RawMessage
+	}
+	if json.Unmarshal(data, &reply) != nil ||
+		reply.Tool != "project.open" || reply.Status != "free" || reply.At.IsZero() ||
+		reply.Basis.Operation != "open" || reply.Basis.Count != 1 || !reply.Basis.Write ||
+		reply.Items == nil || len(reply.Items) != 0 || string(reply.Points) != "null" || string(reply.Reason) != "null" {
+		return unavailable
+	}
+	return nil
+}
+
 func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, user, org string, env map[string]any) {
 	spec := s.Spec.Tool
 	if env["tool"] != spec.Name {
@@ -142,8 +219,7 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, user, org
 		writeMCPToolError(w, 503, id, "PROJECT_AUTH_UNAVAILABLE", "project authorization unavailable")
 		return
 	}
-	// Empty source checks write access without reading or staging image content.
-	if _, err := s.Projects.AuthorizeAndResolveInput(r.Context(), user, org, project, "", true); err != nil {
+	if err := s.Projects.checkBudgetAccess(r.Context(), user, org, project); err != nil {
 		status, code := ErrorCodeOf(err)
 		writeMCPToolError(w, status, id, code, "project authorization failed")
 		return
