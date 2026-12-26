@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +8,24 @@ from src.artifacts import ArtifactStore, ArtifactRecord, ArtifactNotFound, Artif
 
 
 class TestArtifacts(unittest.TestCase):
+    def test_concurrent_first_writes_to_new_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ArtifactStore(root_dir=Path(tmp) / "store")
+            barrier = threading.Barrier(4, timeout=10)
+
+            def write(i):
+                data = f"output-{i}".encode()
+                barrier.wait()
+                return store.create_from_bytes("creator/parallel", f"{i}.bin", data, "application/octet-stream")
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(write, range(4)))
+            self.assertEqual(len({r.artifact_id for r in results}), 4)
+            for i, record in enumerate(results):
+                path = store.content_path(record)
+                self.assertTrue(path.resolve().is_relative_to(store.root_dir.resolve()))
+                self.assertEqual(path.read_bytes(), f"output-{i}".encode())
+
     def test_nested_project_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = ArtifactStore(root_dir=Path(tmp))
