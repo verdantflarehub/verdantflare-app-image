@@ -162,6 +162,9 @@ class ArchiveTest(unittest.TestCase):
             self.requests.clear()
             reply = asyncio.run(server.mcp.call_tool("image.result", args))
             self.assertEqual(reply.structured_content["artifact_id"], fixed)
+            self.assertEqual(reply.structured_content["engine"], "moss-image")
+            self.assertNotIn("metadata", reply.structured_content)
+            self.assertIn('"engine": "moss-image"', reply.content[0].text)
             self.assertEqual(reply.structured_content["outputs"][0]["artifact_id"], fixed)
             self.version["source"]["run_id"] = "unrelated"
             self.assertTrue(server.image_result(**args).is_error)

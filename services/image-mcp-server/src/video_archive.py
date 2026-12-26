@@ -35,7 +35,7 @@ def registered_moss_result(client, tasks, task, actor, recheck):
                 media_type=verified["media_type"], station_receipt={"artifact_id": verified["artifact_id"]},
                 artifact_id=verified["artifact_id"])
     return dict(task_id=task.task_id, project_id=task.project_id, status="completed",
-                outputs=[slot], received_count=1, available_count=1, **slot)
+                engine=task.engine, outputs=[slot], received_count=1, available_count=1, **slot)
 
 
 def _publish(client, tasks, artifacts, task, expected_sha256, actor, recheck, *, read_only=False):
