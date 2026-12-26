@@ -339,6 +339,9 @@ class TaskStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self._waiters_lock = threading.Lock()
+        self._channel_lock = threading.RLock()
+        self._channel_users = 0
+        self._idle_connection: sqlite3.Connection | None = None
         self._waiters: dict[str, list[tuple[Any, Any]]] = {}
         self._any_waiters: list[tuple[Any, Any]] = []
 
@@ -380,14 +383,53 @@ class TaskStore:
         return cls(db_path=root / "tasks.db")
 
     def _get_conn(self) -> sqlite3.Connection:
+        return self._open_connection(ClosingConnection)
+
+    def _open_connection(self, factory) -> sqlite3.Connection:
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=30.0,
             check_same_thread=False,
-            factory=ClosingConnection,
+            factory=factory,
         )
         conn.row_factory = sqlite3.Row
         return conn
+
+    @contextmanager
+    def channel_session(self):
+        """Retain at most one idle connection while channel jobs overlap."""
+        with self._channel_lock:
+            self._channel_users += 1
+        try:
+            yield
+        finally:
+            with self._channel_lock:
+                self._channel_users -= 1
+                if not self._channel_users and self._idle_connection is not None:
+                    conn, self._idle_connection = self._idle_connection, None
+                    conn.close()
+
+    @contextmanager
+    def short_transaction(self):
+        """Only for short SQL operations. Never hold across provider or file I/O."""
+        with self._channel_lock:
+            if self._channel_users:
+                conn, self._idle_connection = self._idle_connection, None
+                if conn is None:
+                    conn = self._open_connection(sqlite3.Connection)
+                try:
+                    with conn:
+                        yield conn
+                    # Nested operations borrow a separate connection.
+                    if self._idle_connection is None and not conn.in_transaction:
+                        self._idle_connection = conn
+                        conn = None
+                finally:
+                    if conn is not None:
+                        conn.close()
+                return
+        with self._get_conn() as conn:
+            yield conn
 
     def ensure_ready(self) -> None:
         global _DDL_INIT_COUNT
@@ -507,7 +549,7 @@ class TaskStore:
             yield
 
     def finish_activity(self, activity_id: str) -> None:
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             conn.execute("DELETE FROM image_execution_activity WHERE activity_id = ?", (activity_id,))
 
     def record_face_request(self, request_id: str, project_id: str, data: dict) -> None:
@@ -724,7 +766,7 @@ class TaskStore:
         prompt = request_params.get("prompt", "")
         prompt_preview = prompt[:120].strip() if isinstance(prompt, str) else ""
 
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             # Existing idempotency keys can be read while admission is closed.
             # New inserts and the drain snapshot share the same writer lock.
             conn.execute("BEGIN IMMEDIATE")
@@ -841,7 +883,7 @@ class TaskStore:
             "capacity_full": engine already has >= max_inflight active running tasks; task stays queued.
             "skipped": task does not exist or is no longer queued.
         """
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, engine FROM tasks WHERE task_id = ?",
@@ -890,7 +932,7 @@ class TaskStore:
 
     def channel_intent(self, task_id):
         """Fence concurrent workers before the first outbound generation POST."""
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             return conn.execute("UPDATE tasks SET phase='submitting' WHERE task_id=? "
                                 "AND status='running' AND phase IS NULL",
                                 (task_id,)).rowcount == 1
@@ -1061,7 +1103,7 @@ class TaskStore:
             raise ValueError("invalid_output_index")
         self.ensure_ready()
         now = datetime.now(timezone.utc).isoformat()
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             task_row = conn.execute(
                 "SELECT status, project_id FROM tasks WHERE task_id = ?",
@@ -1111,7 +1153,7 @@ class TaskStore:
 
     def list_task_outputs(self, task_id: str) -> list[dict[str, Any]]:
         self.ensure_ready()
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             rows = conn.execute(
                 "SELECT * FROM task_outputs WHERE task_id = ? ORDER BY output_index ASC",
                 (task_id,),
@@ -1122,7 +1164,7 @@ class TaskStore:
         """Persist channel call correlation metadata while task is still non-terminal."""
         self.ensure_ready()
         now = datetime.now(timezone.utc).isoformat()
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT status, request_params FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if not row or row["status"] in ("completed", "failed", "canceled"):
@@ -1188,7 +1230,7 @@ class TaskStore:
         self.ensure_ready()
         now = datetime.now(timezone.utc).isoformat()
         meta_in = channel_meta if isinstance(channel_meta, dict) else {}
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if not row:
@@ -1401,7 +1443,7 @@ class TaskStore:
 
     def get(self, task_id: str) -> TaskRecord:
         self.ensure_ready()
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             cur = conn.execute("SELECT tasks.rowid AS _rowid, tasks.* FROM tasks WHERE task_id = ?", (task_id,))
             row = cur.fetchone()
             if not row:
@@ -1483,7 +1525,7 @@ class TaskStore:
         reset_execution_started: bool = False,
     ) -> TaskRecord:
         self.ensure_ready()
-        with self._get_conn() as conn:
+        with self.short_transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now = datetime.now(timezone.utc).isoformat()
             cur = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,))

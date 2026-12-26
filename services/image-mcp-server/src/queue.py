@@ -1194,6 +1194,12 @@ class TaskQueueManager:
             return lock
 
     def _execute_channel(self, job, recovery=False):
+        if isinstance(self.tasks, TaskStore):
+            with self.tasks.channel_session():
+                return self._run_channel(job, recovery)
+        return self._run_channel(job, recovery)
+
+    def _run_channel(self, job, recovery):
         record = self.tasks.get(job.task_id)
         self._check_binding(record)
         if not recovery and not record.phase and record.request_params.get("order_inputs"):
