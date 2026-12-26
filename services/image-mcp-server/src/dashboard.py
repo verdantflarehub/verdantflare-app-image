@@ -1084,6 +1084,8 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
         return {
             **cleanup,
             "tasks": values,
+            # Informational only. Never advertise website access as an executable engine.
+            "catalog_notices": [{"channel_id": "muse", "media": "image", "state": "website_only"}],
             "capabilities": _get_list_capabilities(queue_manager),
             "total": total,
             "limit": limit,
