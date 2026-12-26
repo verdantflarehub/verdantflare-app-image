@@ -899,6 +899,25 @@ class ComfyUIWorkflowProvider:
         }
         return out
 
+    def quote(self, params, project_id, artifacts, authorize_fn):
+        normalized = self.normalize(params, project_id, artifacts, authorize_fn)
+        principal = _Principal(**normalized["comfyui_authority"])
+        if not principal.caller_verified:
+            raise PermissionError()
+        workflow = normalized["comfyui_workflow"]
+        try:
+            response = self._call_headless_tool(principal, "comfyui.budget", {
+                "tool": "api.invoke", "arguments": {
+                    "project_id": project_id, "endpoint_slug": workflow["endpoint_slug"],
+                    "version": workflow["version"], "params": workflow["resolved_params"]}})
+        except ComfyUIProviderError as exc:
+            if exc.code in {"comfyui_forbidden", "comfyui_unauthorized", "comfyui_project_access_denied"}:
+                raise PermissionError() from exc
+            if exc.code in {"comfyui_invalid_argument", "comfyui_invalid_parameters"}:
+                raise ValueError() from exc
+            response = None
+        return workflow, response
+
     def _call_headless_tool(
         self,
         principal: _Principal,
@@ -945,6 +964,8 @@ class ComfyUIWorkflowProvider:
                     err_code = f"comfyui_{body['code'].strip().lower()}"
                 elif isinstance(body.get("error"), str) and body["error"].strip():
                     err_code = f"comfyui_{body['error'].strip().lower()}"
+            if tool_name == "comfyui.budget" and resp.status_code in (401, 403):
+                raise PermissionError()
             uncertain = tool_name == "api.invoke" and (
                 resp.status_code >= 500
                 or resp.status_code in {408, 425, 429}
