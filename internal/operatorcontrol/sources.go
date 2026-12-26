@@ -21,6 +21,11 @@ import (
 
 var chunkLocks [32]sync.Mutex
 
+// Bound peak memory across sessions. A 40 MP 16-bit PNG alone may decode
+// to 320 MB. Keep small Image MCP thumbnails independent of large previews.
+var largeSourceSlot = make(chan struct{}, 1)
+var thumbnailSlots = make(chan struct{}, 5)
+
 const libraryPath = "/api/v1/sources"
 const maxUpload = 20 << 20
 const blockSize = 192 << 10
@@ -169,6 +174,25 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	var slots chan struct{}
+	switch q.Action {
+	case "preview", "upload":
+		slots = largeSourceSlot
+	case "thumb":
+		if strings.HasPrefix(q.ID, "im-") {
+			slots = thumbnailSlots
+		} else {
+			slots = largeSourceSlot
+		}
+	}
+	if slots != nil {
+		select {
+		case slots <- struct{}{}:
+			defer func() { <-slots }()
+		case <-r.Context().Done():
+			return
+		}
+	}
 	root := privateRoot(s.Projects.ArtifactRoot, user, org)
 	switch q.Action {
 	case "preferences":
@@ -340,7 +364,7 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		width, height, ok := validImage(raw)
-		if err != nil || !ok {
+		if err != nil || !ok || (slots == thumbnailSlots && width*height > 1024*1024) {
 			writeErr(w, 404, "NOT_FOUND", "image unavailable")
 			return
 		}
