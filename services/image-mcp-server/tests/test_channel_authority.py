@@ -12,6 +12,41 @@ from src.channel_authority import CALLER, authorize, create_client
 
 
 class ChannelAuthorityTests(unittest.TestCase):
+    def test_read_only_quote_requires_matching_project_access(self):
+        actor = dict(user_id="u", organization_id="o")
+        calls = []
+
+        def handle(req):
+            calls.append(req.url.path)
+            self.assertEqual(req.headers["X-User-Id"], "u")
+            self.assertEqual(req.headers["X-Organization-Id"], "o")
+            self.assertEqual(req.headers["Authorization"], "Bearer test")
+            body = json.loads(req.content)
+            if req.url.path == "/internal/v1/project/open":
+                self.assertEqual(body, {"project_id": "p", "require_write": True})
+                return httpx.Response(200, json={})
+            self.assertEqual(req.url.path, "/internal/v1/project/budget_access")
+            self.assertEqual(body["project_id"], "p")
+            basis = dict(operation="open", count=1, require_write=body.get("require_write", False))
+            quote = dict(tool="project.open", status="free", items=[], points=None, reason=None, basis=basis)
+            headers = {"X-Request-Id": req.headers["X-Request-Id"]}
+            mutate(headers, quote, basis)
+            return httpx.Response(200, json=quote, headers=headers)
+
+        env = dict(IMAGE_PROJECT_SERVICE_URL="https://project", IMAGE_PROJECT_SERVICE_TOKEN="test")
+        with patch.dict("os.environ", env), httpx.Client(transport=httpx.MockTransport(handle)) as client:
+            mutate = lambda *args: None
+            for write in (True, False):
+                self.assertEqual(authorize(client, "p", actor, require_write=write, quote=True), actor)
+            for mutate in (lambda e, r, b: e.clear(), lambda e, r, b: r.update(status="unknown"),
+                           lambda e, r, b: b.pop("require_write"), lambda e, r, b: b.update(require_write=False),
+                           lambda e, r, b: b.update(require_write=1)):
+                with self.assertRaises(ValueError):
+                    authorize(client, "p", actor, quote=True)
+            self.assertEqual(calls, ["/internal/v1/project/budget_access"] * 7)
+            self.assertEqual(authorize(client, "p", actor), actor)
+            self.assertEqual(calls[-1], "/internal/v1/project/open")
+
     def test_tls_client_keeps_certificate_and_hostname_verification(self):
         contexts = []
         factory = ssl.create_default_context

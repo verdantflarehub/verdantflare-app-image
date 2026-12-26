@@ -21,6 +21,7 @@ def test_upscale_budget_reads_only_matching_metadata(tmp_path):
         def quote():
             return call("image.upscale", project_id="p", source_artifact_id=src, scale=4)
         assert quote()["basis"]["input_pixels"] is None and not path.parent.exists()
+        auth.assert_called_once_with(server.authority_client, "p", None, require_write=True, quote=True)
         path.parent.mkdir(parents=True)
         record = dict(project_id="p", artifact_id=src, metadata=dict(width=400, height=200))
         for patch_data in ({"project_id": "other"}, {"artifact_id": "other"}, {"metadata": {"width": True, "height": 1}}):

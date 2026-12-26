@@ -827,12 +827,17 @@ async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolRe
     schema = next((entry["inputSchema"] for entry in IMAGE_TOOLS_SCHEMA if entry["name"] == tool), None)
     if schema is None:
         schema = next((t.input_schema for t in await mcp.list_tools() if t.name == tool), None)
+    def quote_access(project, authority=None, *, require_write=True):
+        return authorize(authority_client, project, authority, require_write=require_write, quote=True)
+
+    write = tool in budget.TOOLS or tool in {
+        "image.import", "image.import_delete", "image.cancel", "image.rate_content", "image.archive_for_video"}
     result = await asyncio.to_thread(
         budget.estimate, tool, arguments, schema,
-        lambda project: authorize(authority_client, project, require_write=False),
+        lambda project: quote_access(project, require_write=write),
         _infer_engine_from_model, _default_model, _channel_for_engine,
         lambda params, project: queue_manager.comfyui_provider.quote(
-            params, project, queue_manager.artifacts, queue_manager.google_authorize),
+            params, project, queue_manager.artifacts, quote_access),
         artifact_root=artifacts.root_dir)
     return _result(result, is_error="error" in result)
 
