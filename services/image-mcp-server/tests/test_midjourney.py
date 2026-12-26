@@ -291,6 +291,18 @@ class MidjourneyTests(unittest.TestCase):
             self.assertEqual({m["model_id"]: m[key] for m in native["model_catalog"]}, expected)
         self.assertTrue(all(not m["operations"] for m in native["model_catalog"]))
 
+    def test_native_catalog_prefers_channel_titles_and_ignores_raw_ids(self):
+        manager = self.manager()
+        self.channel.catalog = {"capabilities": [
+            dict(model_id="midjourney-v9", display_name="midjourney-v9"),
+            dict(model_id="midjourney-v8.2", display_name="Channel display"),
+            dict(model_id="midjourney-niji-8", card_title="Channel card"),
+        ]}
+        engines = manager._build_capabilities(probe_remote=False)["engines"]
+        models = next(row["model_catalog"] for row in engines if row["engine"] == "midjourney")
+        for key in ("display_name", "card_title"):
+            self.assertEqual([m[key] for m in models], ["Midjourney v9", "Channel display", "Channel card"])
+
     def test_personal_candidates_only_for_fresh_and_enabled_generation(self):
         manager = self.manager()
         self.channel.catalog = {"capabilities": [

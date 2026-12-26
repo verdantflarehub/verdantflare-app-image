@@ -732,7 +732,7 @@ class TaskQueueManager:
                 except Exception:
                     pass
             remote = self.midjourney_channel.catalog or {}
-            # Share the APIMart titles, never its execution capabilities.
+            # Older Midjourney catalogs only provide IDs. Fall back to APIMart titles.
             for label in APIMART_MODEL_CATALOG:
                 mid = label["model_id"]
                 caps = [c for c in remote.get("capabilities", []) if c.get("model_id") == mid]
@@ -740,8 +740,12 @@ class TaskQueueManager:
                            (self.channel_directory is None or self.channel_directory.resolve("midjourney", c["capability_id"]) == self.midjourney_channel.endpoint)]
                 generate_id = midjourney.CAPABILITY_PREFIX_BY_MODEL[mid] + "generate"
                 generate = [c for c in enabled if c["capability_id"] == generate_id]
-                entry = dict(model_id=mid, display_name=label["display_name"],
-                    card_title=label["card_title"], card_group=mid,
+                title = next((name.strip() for cap in caps
+                              for name in (cap.get("display_name"), cap.get("card_title"))
+                              if isinstance(name, str) and name.strip() and name.strip() != mid),
+                             label["display_name"])
+                entry = dict(model_id=mid, display_name=title,
+                    card_title=title, card_group=mid,
                     operations=[c.get("operation") or c["capability_id"].rsplit(".", 1)[-1] for c in enabled],
                     execution_state="enabled" if enabled else "adapter_connected_unverified",
                     readiness="not_checked" if not checked else "unavailable")
