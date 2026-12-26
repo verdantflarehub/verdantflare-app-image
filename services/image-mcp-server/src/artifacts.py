@@ -165,12 +165,15 @@ class ArtifactStore:
 
     def _project_dir(self, project_id: str) -> Path:
         from .project_paths import project_path
-        try:
-            p = project_path(self.root_dir, project_id)
-        except ValueError as exc:
-            raise ArtifactError(str(exc)) from exc
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+        # Concurrent first writes can change the resolved prefix between
+        # validation and mkdir on Windows. Keep file writes outside this lock.
+        with self._index_lock:
+            try:
+                p = project_path(self.root_dir, project_id)
+            except ValueError as exc:
+                raise ArtifactError(str(exc)) from exc
+            p.mkdir(parents=True, exist_ok=True)
+            return p
 
     def _meta_path(self, project_id: str, artifact_id: str) -> Path:
         return self._project_dir(project_id) / f"{artifact_id}.json"
