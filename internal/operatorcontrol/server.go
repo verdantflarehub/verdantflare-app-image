@@ -154,7 +154,7 @@ type Server struct {
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.14",
+		AppVersion:  "0.2.15",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -322,7 +322,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleMCP(w, r)
 		return
 	}
-	if s.Spec.AppID == "image-sr" && (r.URL.Path == libraryPath || (s.Projects != nil && (r.URL.Path == "/api/v1/tasks" || strings.HasPrefix(r.URL.Path, "/api/v1/tasks/")))) && !s.hasValidStudioBearer(r) {
+	if s.Spec.AppID == "image-sr" && (r.URL.Path == libraryPath || r.URL.Path == cleanupPath || (s.Projects != nil && (r.URL.Path == "/api/v1/tasks" || strings.HasPrefix(r.URL.Path, "/api/v1/tasks/")))) && !s.hasValidStudioBearer(r) {
 		writeErr(w, 403, "PERMISSION_DENIED", "invalid studio app token")
 		return
 	}
@@ -462,7 +462,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	if s.Spec.AppID == "image-sr" {
 		projectID = ""
 	}
-	if s.Spec.AppID == "image-moss" && r.URL.Path == cleanupPath && r.Method == http.MethodPost {
+	if supportsCleanup(s.Spec.AppID) && r.URL.Path == cleanupPath && r.Method == http.MethodPost {
 		s.handleCleanup(w, r, userID, orgID, projectID)
 		return
 	}
@@ -472,25 +472,16 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 			return
 		}
-		if s.Spec.AppID == "image-moss" {
+		if supportsCleanup(s.Spec.AppID) {
 			visible := items[:0]
 			for _, t := range items {
-				if t.GalleryHidden {
+				if t.GalleryHidden || (s.Spec.AppID == "image-sr" && t.UserID != userID) {
 					continue
 				}
-				if t.UserID == userID {
+				if t.UserID == userID && t.AppID == s.Spec.AppID {
 					t.CleanupKind = cleanupKind(t)
 				}
 				visible = append(visible, t)
-			}
-			items = visible
-		}
-		if s.Spec.AppID == "image-sr" {
-			visible := items[:0]
-			for _, item := range items {
-				if item.UserID == userID {
-					visible = append(visible, item)
-				}
 			}
 			items = visible
 		}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"image"
 	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,6 +22,9 @@ func cleanupRequest(t *testing.T, s *Server, items []cleanupItem) map[string]int
 	req.Header.Set("X-User-Id", "u")
 	req.Header.Set("X-Organization-Id", "o")
 	req.Header.Set("X-Project-Id", "p")
+	if s.StudioToken != "" {
+		req.Header.Set("Authorization", "Bearer "+s.StudioToken)
+	}
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, req)
 	var got map[string]int
@@ -195,6 +199,94 @@ func TestCleanupLedgerCompareAndSwap(t *testing.T) {
 		t.Fatal("stale update accepted")
 	}
 	if got := cleanupRequest(t, s, items); got["kept"] != 1 {
+		t.Fatal(got)
+	}
+}
+
+func TestSRCleanupSelectionAndRecovery(t *testing.T) {
+	s := NewServer(ImageSRSpec())
+	s.StudioToken = newUUIDv7()
+	s.Projects = &AppProjectClient{ArtifactRoot: t.TempDir()}
+	makeSR := func(id, status string) TaskRecord {
+		rec := cleanupRecord(id, status)
+		rec.AppID = "image-sr"
+		return rec
+	}
+	var items []cleanupItem
+	for _, id := range []string{"old", "private", "foreign", "late", "archiving", "newer", "orphan", "recent", "wrongApp", "existing", "running"} {
+		rec := makeSR(id, "failed")
+		switch id {
+		case "private":
+			rec.ProjectID = ""
+			c, scope := taskMedia(s.Projects, rec)
+			if err := os.MkdirAll(filepath.Join(c.ArtifactRoot, scope), 0700); err != nil {
+				t.Fatal(err)
+			}
+		case "foreign":
+			rec.UserID = "someone"
+		case "late":
+			var pic bytes.Buffer
+			if err := png.Encode(&pic, image.NewRGBA(image.Rect(0, 0, 12, 9))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Projects.SaveOutputArtifact(context.Background(), "u", "o", "p", "", id, pic.Bytes(), map[string]any{"engine": "image-sr"}); err != nil {
+				t.Fatal(err)
+			}
+		case "archiving":
+			rec.Archive = &srArchive{}
+		case "orphan":
+			rec.Status = "running"
+		case "recent":
+			rec.Status, rec.UpdatedAt = "queued", nowRFC3339()
+		case "wrongApp":
+			rec.AppID = "image-moss"
+		case "existing":
+			rec.Result = map[string]any{"station_receipt": map[string]any{"artifact_id": "retain"}}
+		case "running":
+			rec.Status = "running"
+			rec.Result = map[string]any{"lease_id": "ended"}
+		}
+		kind := "failed"
+		if rec.Status != "failed" {
+			kind = "review"
+		}
+		items = append(items, cleanupItem{rec.TaskID, kind, rec.UpdatedAt})
+		if id == "newer" {
+			rec.UpdatedAt = nowRFC3339()
+		}
+		s.tasks = append(s.tasks, rec)
+	}
+	scheduler := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/internal/v1/gpu-scheduler/leases/ended" {
+			t.Error("unexpected scheduler request")
+			w.WriteHeader(403)
+			return
+		}
+		io.WriteString(w, `{"state":"expired","lease_id":"ended","holder_task_id":"running","holder_app_id":"image-sr"}`)
+	}))
+	defer scheduler.Close()
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.SRExecutor = &ImageSRExecutor{Leases: &HTTPSchedulerLeaseClient{TokenPath: token, HolderAppID: "image-sr", BaseURL: scheduler.URL, HTTPClient: scheduler.Client()}}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest("POST", cleanupPath, nil))
+	if w.Code != 403 {
+		t.Fatal("missing Studio authorization accepted", w.Code)
+	}
+	if got := cleanupRequest(t, s, items); got["removed"] != 3 || got["recovered"] != 1 || got["kept"] != 7 {
+		t.Fatal(got)
+	}
+	for _, rec := range s.tasks {
+		if rec.GalleryHidden != (rec.TaskID == "old" || rec.TaskID == "private" || rec.TaskID == "running") {
+			t.Fatal(rec.TaskID)
+		}
+		if rec.TaskID == "late" && (rec.Status != "succeeded" || rec.OutputArtifactID == "") {
+			t.Fatal("output not recovered")
+		}
+	}
+	if got := cleanupRequest(t, s, items); got["kept"] != len(items) {
 		t.Fatal(got)
 	}
 }

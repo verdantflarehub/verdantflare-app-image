@@ -193,7 +193,7 @@ func (s *Server) StudioBundle() (StudioBundle, error) {
 			Tools:   toolNames,
 		},
 	}
-	if s.Spec.AppID == "image-moss" {
+	if supportsCleanup(s.Spec.AppID) {
 		reg.Rules = append(reg.Rules, StudioRuleSpec{Method: "POST", Path: cleanupPath, UpstreamPath: cleanupPath, MaxBody: 65536, TimeoutSeconds: 30})
 	}
 	if s.Spec.AppID == "image-sr" {

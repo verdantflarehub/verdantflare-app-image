@@ -18,8 +18,12 @@ const cleanupPath = "/api/v1/tasks/cleanup"
 
 var controlStarted = time.Now()
 
+func supportsCleanup(app string) bool {
+	return app == "image-moss" || app == "image-sr"
+}
+
 func cleanupKind(t TaskRecord) string {
-	if t.AppID != "image-moss" || t.GalleryHidden {
+	if !supportsCleanup(t.AppID) || t.GalleryHidden || t.Archive != nil {
 		return ""
 	}
 	if t.Status == "failed" {
@@ -58,17 +62,17 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request, user, org
 	ctx, cancel := context.WithTimeout(r.Context(), 24*time.Second)
 	defer cancel()
 	recovered, removed := 0, 0
-	queueIdle := sync.OnceValue(func() bool { return s.mossQueueIdle(ctx) })
+	queueIdle := sync.OnceValue(func() bool { return s.cleanupQueueIdle(ctx) })
 	for _, i := range req.Items {
 		if ctx.Err() != nil {
 			break
 		}
 		t, ok, err := s.getTask(ctx, org, i.TaskID)
-		if err != nil || !ok || t.OrganizationID != org || t.UserID != user || (project != "" && t.ProjectID != project) || t.UpdatedAt != i.UpdatedAt || cleanupKind(t) != i.Kind {
+		if err != nil || !ok || t.AppID != s.Spec.AppID || t.OrganizationID != org || t.UserID != user || (project != "" && t.ProjectID != project) || t.UpdatedAt != i.UpdatedAt || cleanupKind(t) != i.Kind {
 			continue
 		}
 		next := t
-		output, known := s.mossOutput(t)
+		output, known := s.cleanupOutput(t)
 		if !known {
 			continue
 		}
@@ -122,7 +126,7 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request, user, org
 
 // A queued record must predate this executor, have no live scheduler work
 // and no running or requested worker. Never call the warm/stop probe here.
-func (s *Server) mossQueueIdle(ctx context.Context) bool {
+func (s *Server) cleanupQueueIdle(ctx context.Context) bool {
 	if s.Runtime == nil || s.SRExecutor == nil || s.SRExecutor.Leases == nil {
 		return false
 	}
@@ -132,15 +136,15 @@ func (s *Server) mossQueueIdle(ctx context.Context) bool {
 		DesiredReplicas, ReadyReplicas *int
 		LeaseHolder                    string
 	}
-	if err != nil || code != 200 || json.Unmarshal(raw, &status) != nil || status.AppID != "image-moss" || status.DesiredReplicas == nil || status.ReadyReplicas == nil || *status.DesiredReplicas != 0 || *status.ReadyReplicas != 0 || status.LeaseHolder != "" {
+	if err != nil || code != 200 || json.Unmarshal(raw, &status) != nil || status.AppID != s.Spec.AppID || status.DesiredReplicas == nil || status.ReadyReplicas == nil || *status.DesiredReplicas != 0 || *status.ReadyReplicas != 0 || status.LeaseHolder != "" {
 		return false
 	}
 	c := s.SRExecutor.Leases
 	tok, err := os.ReadFile(c.TokenPath)
-	if err != nil || c.HolderAppID != "image-moss" {
+	if err != nil || c.HolderAppID != s.Spec.AppID {
 		return false
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/internal/v1/gpu-scheduler/leases?holder_app_id=image-moss", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.BaseURL, "/")+"/internal/v1/gpu-scheduler/leases?holder_app_id="+c.HolderAppID, nil)
 	if err != nil {
 		return false
 	}
@@ -164,20 +168,38 @@ func (s *Server) mossQueueIdle(ctx context.Context) bool {
 
 // Read the same deterministic handoff as SaveOutputArtifactFromFile.
 // Missing evidence, partial writes and checksum mismatches are inconclusive.
-func (s *Server) mossOutput(t TaskRecord) (string, bool) {
-	if s.Projects == nil || s.Projects.ArtifactRoot == "" || !filepath.IsLocal(t.ProjectID) || filepath.Base(t.ProjectID) != t.ProjectID || t.ProjectID == "." || filepath.Base(t.TaskID) != t.TaskID {
+func (s *Server) cleanupOutput(t TaskRecord) (string, bool) {
+	if s.Projects == nil || s.Projects.ArtifactRoot == "" || !filepath.IsLocal(t.TaskID) || filepath.Base(t.TaskID) != t.TaskID || t.TaskID == "." {
 		return "", false
 	}
-	root := filepath.Join(s.Projects.ArtifactRoot, ".moss-output")
+	media, scope := taskMedia(s.Projects, t)
+	root := media.ArtifactRoot
+	filename := "sr-" + t.TaskID + ".png"
+	if t.AppID == "image-moss" {
+		root = filepath.Join(root, ".moss-output")
+		filename = "moss-" + t.TaskID + ".png"
+	}
+	if !filepath.IsLocal(scope) || filepath.Base(scope) != scope || scope == "." {
+		return "", false
+	}
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return "", false
 	}
-	dir := filepath.Join(root, t.ProjectID)
+	dir := filepath.Join(root, scope)
 	id := "art-" + sha256HexBytes([]byte("sr:" + t.TaskID))[:16]
-	filename := "moss-" + t.TaskID + ".png"
 	path := filepath.Join(dir, id+"-"+filename)
 	raw, err := os.ReadFile(filepath.Join(dir, id+".json"))
 	if os.IsNotExist(err) {
+		if t.AppID == "image-sr" {
+			if t.Result["station_receipt"] != nil || t.Result["local_output_path"] != nil || t.Result["output_sha256"] != nil {
+				return "", false
+			}
+			for _, base := range []string{dir, filepath.Join(dir, "sr_inputs")} {
+				if _, e := os.Stat(filepath.Join(base, "sr_outputs", filename)); !os.IsNotExist(e) {
+					return "", false
+				}
+			}
+		}
 		_, statErr := os.Stat(path)
 		return "", os.IsNotExist(statErr) && resolveOutputArtifactID(&t) == "" && t.OutputPreviewURL == "" && t.Result["artifact_v2"] == nil
 	}
@@ -186,7 +208,7 @@ func (s *Server) mossOutput(t TaskRecord) (string, bool) {
 		Project          string `json:"project_id"`
 		Filename, SHA256 string
 	}
-	if err != nil || json.Unmarshal(raw, &meta) != nil || meta.ID != id || meta.Project != t.ProjectID || meta.Filename != filename {
+	if err != nil || json.Unmarshal(raw, &meta) != nil || meta.ID != id || meta.Project != scope || meta.Filename != filename {
 		return "", false
 	}
 	if existing := resolveOutputArtifactID(&t); existing != "" && existing != id {
