@@ -535,7 +535,7 @@ const srPicker = (() => {
       result = await request({
         action: 'upload',
         index: start / step,
-        id: result.id,
+        ...(start ? { id: result.id } : {}),
         name: file.name,
         size: file.size,
         data,
@@ -563,11 +563,13 @@ const srPicker = (() => {
       request({ action: 'used', id: entry.id })
         .then((pref) => preferences.set(entry.id, pref))
         .catch(() => {
-          status.textContent = '最近使用记录保存失败';
+          if (ticket === pending) status.textContent = '最近使用记录保存失败';
         });
       display({ ...entry, ...result }, true);
     } catch (err) {
-      if (ticket === pending) status.textContent = err.message || '读取失败，请重试';
+      if (ticket === pending) status.textContent = err.message === 'INVALID_BODY'
+        ? '图片请求格式异常，请重新选择原图'
+        : err.message || '读取失败，请重试';
     } finally {
       if (ticket === pending) {
         loading = false;
@@ -605,20 +607,40 @@ const srPicker = (() => {
   return {
     close: () => closePicker(),
     sync,
-    selectOutput: (id) => choose({ id, name: '超分结果' }),
+    beginRestore() {
+      loading = true;
+      status.textContent = '';
+      display(null, false);
+      return ++pending;
+    },
+    isCurrent: ticket => ticket === pending,
+    restoreFailed() {
+      loading = false;
+      status.textContent = '无法读取历史任务，请重试';
+      sync();
+    },
+    selectOutput(id, url, projectId) {
+      if (!projectId) return choose({ id, name: '超分结果' });
+      pending++;
+      loading = false;
+      status.textContent = url ? '' : '成片暂不可用，请重试';
+      display(url ? { id, url, projectId, name: '超分结果' } : null, true);
+    },
     restore(t, url) {
       pending++;
       loading = false;
       const id = t.sourceArtifactId;
       scale = Number(t.scale || t.params?.scale || 2);
       $('srStrength').value = String(t.params?.creativity ?? 2);
-      display(id && url && !t.projectId ? { id, url, name: '原图' } : null, false);
+      status.textContent = id && url ? '' : '历史原图暂不可用，请重新选择';
+      display(id && url ? { id, url, name: '原图', projectId: t.projectId } : null, false);
     },
     payload() {
       sync();
       if ($('submitStudioBtn').disabled) return null;
       return {
         sourceArtifactId: selected.id,
+        ...(selected.projectId ? { projectId: selected.projectId } : {}),
         params: { scale, creativity: Number($('srStrength').value) },
       };
     },

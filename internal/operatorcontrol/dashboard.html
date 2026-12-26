@@ -2014,8 +2014,14 @@
       const syncRail = !opts || opts.syncRail !== false;
       activeStageTaskId = taskId;
       renderFilmstrip();
-      const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId));
-[[%if .SR%]]      if (activeStageTaskId !== taskId) return;
+[[%if .SR%]]      const ticket = syncRail || opts?.useOutput ? srPicker.beginRestore() : null;
+      activeStageDetail = null;
+[[%end%]]      const r = await apiCall('GET', '/api/v1/tasks/' + encodeURIComponent(taskId))[[%if .SR%]].catch(() => null)[[%end%]];
+[[%if .SR%]]      if (activeStageTaskId !== taskId || (ticket !== null && !srPicker.isCurrent(ticket))) return;
+      if (!r?.ok || r.data?.taskId !== taskId) {
+        if (ticket !== null) srPicker.restoreFailed();
+        return;
+      }
 [[%end%]]      if (!r.ok || !r.data) return;
       const t = r.data;
       const res = t.result || {};
@@ -2024,7 +2030,11 @@
       const outUrl = t.outputPreviewUrl || res.outputPreviewUrl || res.output_preview_url || '';
       if (outUrl && !hydratedPreviews.has(t.taskId)) hydratedPreviews.set(t.taskId, outUrl);
 
-      if (syncRail) {
+[[%if .SR%]]      if (opts?.useOutput) {
+        srPicker.selectOutput(resolveArtifactId(t), outUrl, t.projectId);
+        return;
+      }
+[[%end%]]      if (syncRail) {
         hydrateRailFromTask(t, inUrl);
       }
 
@@ -2335,7 +2345,9 @@
             studioRefs = [{ artifactId: aid, url: preview, projectId: t.projectId || '' }];
             if (t.projectId) document.getElementById('projectIdInput').value = t.projectId;
           } else if (!IS_MOSS && aid) {
-[[%if .SR%]]            srPicker.selectOutput(aid);[[%else%]]            document.getElementById('srcArtifactInput').value = aid;
+[[%if .SR%]]            switchPage('studio');
+            loadStageTask(tid, { syncRail: false, useOutput: true });
+            break;[[%else%]]            document.getElementById('srcArtifactInput').value = aid;
             if (t.projectId) document.getElementById('transformProjectInput').value = t.projectId;[[%end%]]
           }
           switchPage('studio');
@@ -2457,7 +2469,7 @@
               renderMossRail();
               document.getElementById('mossPromptInput').focus();
             } else {
-[[%if .SR%]]              srPicker.selectOutput(activeStageDetail.artifactId);[[%else%]]              document.getElementById('srcArtifactInput').value = activeStageDetail.artifactId;[[%end%]]
+[[%if .SR%]]              srPicker.selectOutput(activeStageDetail.artifactId, activeStageDetail.outUrl, activeStageDetail.projectId);[[%else%]]              document.getElementById('srcArtifactInput').value = activeStageDetail.artifactId;[[%end%]]
             }
           }
           break;
