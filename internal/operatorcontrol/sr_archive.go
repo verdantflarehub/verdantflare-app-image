@@ -18,6 +18,7 @@ import (
 
 // Stored in the existing task ledger before the first Station request.
 type srArchive struct {
+	Recovery                                    bool `json:"recovery,omitempty"`
 	WriteID, CommitID, Revision, SHA, SourceSHA string
 	Size                                        int64
 }
@@ -46,6 +47,11 @@ func (s *Server) finishSRArchive(ctx context.Context, task TaskRecord, retry boo
 	current, found, err := s.getTask(ctx, task.OrganizationID, task.TaskID)
 	if err != nil || !found || current.UserID != task.UserID || current.ProjectID != task.ProjectID {
 		return task, errSRArchive
+	}
+	if task.Archive != nil && task.Archive.Recovery {
+		if current.Archive == nil || *current.Archive != *task.Archive || current.Status != task.Status || current.UpdatedAt != task.UpdatedAt {
+			return task, errSRArchive
+		}
 	}
 	if current.Status != "archive_pending" && current.Status != "succeeded" {
 		return current, nil
@@ -94,6 +100,12 @@ func (s *Server) finishSRArchive(ctx context.Context, task TaskRecord, retry boo
 	done.Status = "succeeded"
 	done.Result = result
 	done.UpdatedAt = nowRFC3339()
+	if a.Recovery {
+		if !s.applyCleanup(ctx, task, done) {
+			return task, errSRArchive
+		}
+		return done, nil
+	}
 	if err := s.saveTask(ctx, done); err != nil {
 		return task, errSRArchive
 	}

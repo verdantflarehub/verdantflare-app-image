@@ -23,6 +23,9 @@ func supportsCleanup(app string) bool {
 }
 
 func cleanupKind(t TaskRecord) string {
+	if t.AppID == "image-sr" && !t.GalleryHidden && t.Status == "archive_pending" && t.Archive != nil && t.Archive.Recovery {
+		return "review"
+	}
 	if !supportsCleanup(t.AppID) || t.GalleryHidden || t.Archive != nil {
 		return ""
 	}
@@ -70,6 +73,14 @@ func (s *Server) handleCleanup(w http.ResponseWriter, r *http.Request, user, org
 		t, ok, err := s.getTask(ctx, org, i.TaskID)
 		if err != nil || !ok || t.AppID != s.Spec.AppID || t.OrganizationID != org || t.UserID != user || (project != "" && t.ProjectID != project) || t.UpdatedAt != i.UpdatedAt || cleanupKind(t) != i.Kind {
 			continue
+		}
+		if t.AppID == "image-sr" {
+			if handled, restored := s.recoverSRForCleanup(ctx, t); handled {
+				if restored {
+					recovered++
+				}
+				continue
+			}
 		}
 		next := t
 		output, known := s.cleanupOutput(t)
