@@ -1,5 +1,6 @@
 """Read-only Image cost estimates. Never download or upload media for pricing."""
 from datetime import datetime, timezone
+import json
 import re
 
 from jsonschema import Draft202012Validator
@@ -8,6 +9,7 @@ from .media_input import TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
 from .providers import apimart, google_flow, midjourney
 from .providers.channel import ChannelUnavailable
+from .providers.moss import MossProvider
 
 
 SCHEMA = {
@@ -58,7 +60,33 @@ def workflow_quote(result, workflow, quote):
     return result
 
 
-def estimate(tool, args, schema, authorize, infer, default_model, channel_for, comfyui_quote=None):
+def input_pixels(root, project, source):
+    """Read exact project metadata only. ArtifactStore.get can probe media and write caches."""
+    if root is None or not isinstance(source, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", source):
+        return None
+    from .project_paths import project_path
+    try:
+        path = project_path(root, project) / (source + ".json")
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(1048577)
+        if len(raw) > 1048576:
+            return None
+        record = json.loads(raw)
+    except (OSError, ValueError, RecursionError, RuntimeError):
+        return None
+    if not isinstance(record, dict) or record.get("project_id") != project or record.get("artifact_id") != source:
+        return None
+    meta = record.get("metadata")
+    if isinstance(meta, dict):
+        w, h = meta.get("width"), meta.get("height")
+        if all(type(x) is int and 0 < x <= 2147483647 for x in (w, h)):
+            return w * h
+    return None
+
+
+def estimate(tool, args, schema, authorize, infer, default_model, channel_for, comfyui_quote=None, *, artifact_root=None):
     if not schema or tool == "image.budget":
         return {"error": {"code": "tool_not_found"}}
     error = obsolete(args)
@@ -104,8 +132,8 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
     sources = {"codex": ("chatgpt", None), "gemini": ("google", "USD"),
                "grok": ("grok", "USD"), "apimart": ("apimart", "USD"),
                "google-flow": ("google-flow", "credits"), "midjourney": ("midjourney", "gpu_minutes"),
-               "comfyui": ("comfyui", None), "moss-image": ("moss-image", None),
-               "faceswap": ("faceswap", None), "image-sr": ("image-sr", None)}
+               "comfyui": ("comfyui", None), "moss-image": ("image-moss", None),
+               "faceswap": ("image-face-fusion", None), "image-sr": ("image-sr", None)}
     if engine not in sources:
         return invalid("engine")
     source, unit = sources[engine]
@@ -128,6 +156,28 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             basis[key] = value
     item = {"source": source, "unit": unit, "amount": None}
     result.update(items=[item], status="unknown", reason="estimate_unavailable")
+    if engine in {"moss-image", "image-sr", "faceswap"}:
+        result["reason"] = "rate_unknown"
+        if engine == "image-sr":
+            basis.update(scale=args.get("scale", 2), repeat_passes=1,
+                         input_pixels=input_pixels(artifact_root, project, args["source_artifact_id"]))
+        elif engine == "faceswap":
+            basis.update(swaps=1, restore_face=args.get("restore_face", True))
+        else:
+            params = dict(args, action=action)
+            if action == "generate":
+                params.setdefault("aspect_ratio", "16:9")
+                params.setdefault("resolution", "2k")
+            try:
+                normalized = MossProvider().normalize(params)
+            except ValueError:
+                return invalid("parameters")
+            basis.update(width=normalized["width"], height=normalized["height"])
+            # Explicit pixels override the generation presets.
+            if "width" in args or "height" in args:
+                basis.pop("aspect_ratio", None)
+                basis.pop("resolution", None)
+        return result
     if engine == "comfyui" and comfyui_quote:
         try:
             workflow, quote = comfyui_quote(args, project)

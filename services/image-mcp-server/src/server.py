@@ -832,7 +832,8 @@ async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolRe
         lambda project: authorize(authority_client, project, require_write=False),
         _infer_engine_from_model, _default_model, _channel_for_engine,
         lambda params, project: queue_manager.comfyui_provider.quote(
-            params, project, queue_manager.artifacts, queue_manager.google_authorize))
+            params, project, queue_manager.artifacts, queue_manager.google_authorize),
+        artifact_root=artifacts.root_dir)
     return _result(result, is_error="error" in result)
 
 

@@ -160,15 +160,26 @@ func (s *Server) quote(w http.ResponseWriter, r *http.Request, id any, user, org
 		}
 	case "imagemoss.generate":
 		width, height, ok := resolveMossWidthHeight(args)
-		if ok {
-			basis["width"] = width
-			basis["height"] = height
-		} else if args["aspect_ratio"] != nil || args["width"] != nil || args["height"] != nil {
+		// The direct MOSS API defaults both dimensions to 1024. Image MCP
+		// sends its own resolved dimensions, which take precedence over presets.
+		if args["width"] == nil && args["height"] == nil && args["aspect_ratio"] == nil && args["resolution"] == nil {
+			width, height, ok = 1024, 1024, true
+		}
+		if args["width"] != nil || args["height"] != nil {
+			width, height = intParam(args, "width", 0), intParam(args, "height", 0)
+		}
+		if !ok || width < 512 || width > 2048 || width%16 != 0 {
 			invalid("arguments.width")
 			return
 		}
+		if height < 512 || height > 2048 || height%16 != 0 || width*height > 2097152 {
+			invalid("arguments.height")
+			return
+		}
+		basis["width"], basis["height"] = width, height
 	case "facefusion.swap":
 		basis["swaps"] = 1
+		basis["restore_face"] = true
 		if restore, ok := args["restore_face"].(bool); ok {
 			basis["restore_face"] = restore
 		}
