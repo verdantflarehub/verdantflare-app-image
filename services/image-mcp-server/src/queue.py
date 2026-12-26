@@ -380,6 +380,9 @@ class TaskQueueManager:
         return normalized
 
     def _prepare_request(self, engine, project_id, params):
+        from . import muse
+        if muse.selected(engine, params.get("model")):
+            raise ValueError("channel_unavailable")
         if obsolete(params):
             raise ValueError("unsupported_parameter")
         if engine not in {"codex", "gemini", "grok", "apimart", "moss-image", "comfyui", "google-flow", "image-sr", "midjourney"}:

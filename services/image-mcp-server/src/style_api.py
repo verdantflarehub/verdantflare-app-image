@@ -136,6 +136,11 @@ class ImageServer(MCPServer):
                 return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
                                             structured_content=data, is_error=True)
         if name in TOOLS:
+            from . import muse
+            if isinstance(arguments, dict) and muse.selected(arguments.get("engine"), arguments.get("model")):
+                data = muse.unavailable()
+                return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                            structured_content=data, is_error=True)
             try:
                 from .tryon_inputs import is_edit
                 if is_edit(name, arguments):

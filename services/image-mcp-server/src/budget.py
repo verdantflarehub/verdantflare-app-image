@@ -5,6 +5,8 @@ import re
 
 from jsonschema import Draft202012Validator
 
+from . import muse
+
 from .media_input import TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
 from .providers import apimart, google_flow, midjourney
@@ -92,6 +94,11 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
     error = obsolete(args)
     if error:
         return {"error": error}
+    personal = tool in TOOLS - {"image.faceswap", "image.upscale"} and muse.selected(
+        args.get("engine"), args.get("model"))
+    if personal and args.get("engine") == "muse" and "engine" in schema.get("properties", {}):
+        # Only the budget validator accepts this read-only engine.
+        schema = {**schema, "properties": {**schema["properties"], "engine": {"const": "muse"}}}
     required = [k for k in schema.get("required", []) if k != "idempotency_key"]
     for field in required:
         if field not in args:
@@ -122,13 +129,16 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         prompts = args.get("prompts", [])
         if not 1 <= len(prompts) <= 12 or not all(p.strip() for p in prompts):
             return invalid("prompts")
-        if engine != "codex":
+        if engine != "codex" and not personal:
             return invalid("engine")
         basis["count"] = len(prompts)
     elif tool in {"image.faceswap", "image.upscale"}:
         engine = "faceswap" if tool == "image.faceswap" else "image-sr"
     elif not args.get("prompt", "").strip():
         return invalid("prompt")
+    if personal:
+        basis["reference_count"] = len(args.get("reference_artifact_ids") or args.get("reference_images") or [])
+        return muse.quote(result)
     sources = {"codex": ("chatgpt", None), "gemini": ("google", "USD"),
                "grok": ("grok", "USD"), "apimart": ("apimart", "USD"),
                "google-flow": ("google-flow", "credits"), "midjourney": ("midjourney", "gpu_minutes"),
