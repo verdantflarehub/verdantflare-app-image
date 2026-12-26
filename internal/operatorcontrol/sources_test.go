@@ -180,3 +180,38 @@ func TestSRArchiveWithoutProject(t *testing.T) {
 		t.Fatal("comparison unavailable")
 	}
 }
+
+func TestLegacyWorks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-User-Id") != "u" || r.Header.Get("X-Organization-Id") != "o" || r.Header.Get("Authorization") != "Bearer credential" {
+			t.Error("scope")
+			w.WriteHeader(403)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/tasks/b":
+			io.WriteString(w, `{"task_id":"b","status":"completed","outputs":[{"artifact_id":"2","media_type":"image/jpeg"},{"artifact_id":"3","media_type":"image/webp"},{"artifact_id":"4","media_type":"video/mp4"}]}`)
+		case "/api/tasks/d":
+			w.WriteHeader(403)
+		default:
+			t.Error("unexpected detail")
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("SR_IMAGE_LIBRARY_URL", srv.URL)
+	t.Setenv("SR_IMAGE_LIBRARY_TOKEN", "credential")
+	page := []byte(`{"offset":60,"has_more":true,"tasks":[{"task_id":"a","status":"completed","received_count":1,"artifact_id":"1","media":{"width":20,"height":20,"media_type":"image/png"},"request_params":{"secret":"never"}},{"task_id":"b","status":"completed","received_count":2},{"task_id":"c","status":"completed","received_count":0,"artifact_id":"hidden"},{"task_id":"d","status":"completed","received_count":2}]}`)
+	items, next, more, err := legacyWorks(t.Context(), "u", "o", page, 60)
+	if err != nil || next != 64 || !more || len(items) != 3 {
+		t.Fatalf("%v %d %v %d", err, next, more, len(items))
+	}
+	for i, id := range []string{"im-1", "im-2", "im-3"} {
+		if !strings.Contains(string(items[i]), id) || strings.Contains(string(items[i]), "never") {
+			t.Error("unexpected output")
+		}
+	}
+	if _, _, _, err = legacyWorks(t.Context(), "u", "o", page, 0); err == nil {
+		t.Error("offset mismatch")
+	}
+}

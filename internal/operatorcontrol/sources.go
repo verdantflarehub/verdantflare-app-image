@@ -218,7 +218,13 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 			Next  int
 			More  bool
 		}
-		if err != nil || json.Unmarshal(raw, &v) != nil || v.Items == nil {
+		if err == nil {
+			err = json.Unmarshal(raw, &v)
+		}
+		if err == nil && v.Items == nil {
+			v.Items, v.Next, v.More, err = legacyWorks(r.Context(), user, org, raw, q.Offset)
+		}
+		if err != nil || v.Items == nil {
 			writeErr(w, 503, "LIBRARY_UNAVAILABLE", "Image MCP unavailable")
 			return
 		}
