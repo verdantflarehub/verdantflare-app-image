@@ -12,6 +12,63 @@ def call(tool, **args):
     return reply.structured_content
 
 
+def test_upscale_budget_reads_only_matching_metadata(tmp_path):
+    src = "art-0123456789abcdef"
+    path = tmp_path / "p" / "artifacts" / (src + ".json")
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth,
+          patch.object(server.artifacts, "root_dir", tmp_path),
+          patch.object(server.artifacts, "get", side_effect=AssertionError("media probe"))):
+        def quote():
+            return call("image.upscale", project_id="p", source_artifact_id=src, scale=4)
+        assert quote()["basis"]["input_pixels"] is None and not path.parent.exists()
+        path.parent.mkdir(parents=True)
+        record = dict(project_id="p", artifact_id=src, metadata=dict(width=400, height=200))
+        for patch_data in ({"project_id": "other"}, {"artifact_id": "other"}, {"metadata": {"width": True, "height": 1}}):
+            path.write_text(json.dumps(record | patch_data))
+            assert quote()["basis"]["input_pixels"] is None
+        path.write_text(json.dumps(record))
+        assert quote()["basis"]["input_pixels"] == 80000
+        auth.side_effect = ValueError("denied")
+        with patch("src.budget.input_pixels", side_effect=AssertionError("unauthorized read")):
+            assert "error" in quote()
+
+
+def test_local_operator_budget_specs():
+    src = "art-0123456789abcdef"
+    target = "art-1123456789abcdef"
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.tasks, "create") as create,
+          patch.object(server.queue_manager, "enqueue") as enqueue):
+        def check(tool, source, expected, **args):
+            quote = call(tool, project_id="p", **args)
+            assert quote["status"] == "unknown" and quote["reason"] == "rate_unknown"
+            assert quote["points"] is None and quote["basis"]["count"] == 1
+            assert quote["items"] == [dict(source=source, amount=None, unit=None)]
+            assert expected.items() <= quote["basis"].items()
+            assert all(s not in json.dumps(quote) for s in (src, target, "private"))
+            return quote["basis"]
+
+        for options in ({}, {"scale": 1}, {"scale": 4}):
+            check("image.upscale", "image-sr",
+                  dict(scale=options.get("scale", 2), repeat_passes=1, input_pixels=None),
+                  source_artifact_id=src, **options)
+        for options in ({}, {"restore_face": False}):
+            check("image.faceswap", "image-face-fusion",
+                  dict(swaps=1, restore_face=options.get("restore_face", True)),
+                  target_artifact_id=target, source_identity_artifact_id=src, **options)
+        for opts, width, height in [({}, 1792, 1024), (dict(resolution="1k", aspect_ratio="3:4"), 864, 1152),
+                                    (dict(width=1024, height=1536), 1024, 1536)]:
+            basis = check("image.create", "image-moss", dict(width=width, height=height),
+                          engine="moss-image", prompt="private", **opts)
+            if "width" in opts:
+                assert "resolution" not in basis and "aspect_ratio" not in basis
+        for opts in (dict(width=512), dict(width=513, height=512), dict(resolution="4k"),
+                     dict(width=2048, height=2048)):
+            assert "error" in call("image.create", project_id="p", engine="moss-image", prompt="private", **opts)
+        create.assert_not_called()
+        enqueue.assert_not_called()
+
+
 def test_read_only_midjourney_budget():
     channel = Mock()
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),

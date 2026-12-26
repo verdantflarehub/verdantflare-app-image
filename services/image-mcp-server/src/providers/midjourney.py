@@ -14,7 +14,7 @@ import httpx
 from ..execution_fields import check_pending
 from .channel import ImageChannel, ChannelUnavailable
 from .google_flow import image_info
-from .apimart import normalize_apimart_params, SUPPORTED_APIMART_MODELS
+from .apimart import normalize_apimart_params
 
 RUNTIME = "midjourney-channel-v1"
 # Only reasons returned before the channel inserts a call (drain or account selection).

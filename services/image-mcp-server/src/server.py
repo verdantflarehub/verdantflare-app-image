@@ -804,7 +804,8 @@ async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolRe
     result = await asyncio.to_thread(
         budget.estimate, tool, arguments, schema,
         lambda project: authorize(authority_client, project, require_write=False),
-        _infer_engine_from_model, _default_model, _channel_for_engine)
+        _infer_engine_from_model, _default_model, _channel_for_engine,
+        artifact_root=artifacts.root_dir)
     return _result(result, is_error="error" in result)
 
 

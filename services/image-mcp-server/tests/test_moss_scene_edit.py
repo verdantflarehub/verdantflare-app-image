@@ -112,7 +112,7 @@ class SceneEditPublicContract(unittest.IsolatedAsyncioTestCase):
         q = MagicMock()
         q.prepare.side_effect = lambda engine, project, params: params
         q.enqueue = AsyncMock()
-        task = SimpleNamespace(task_id='test', status='queued', created_at='now')
+        task = SimpleNamespace(task_id='test', status='queued', created_at='now', request_params={})
         with patch.object(server, 'queue_manager', q), patch.object(server.tasks, 'create', return_value=task):
             await server.image_edit(project_id='proj-scene', idempotency_key='a', source_artifact_id='art-1111111111111111', prompt='edit timber', engine='moss-image', moss_mode='edit')
             self.assertEqual(q.prepare.call_args.args[2]['moss_mode'], 'edit')
