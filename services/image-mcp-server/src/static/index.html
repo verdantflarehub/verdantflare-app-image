@@ -2597,14 +2597,8 @@
           const qIndex = path.indexOf('?');
           if (qIndex >= 0) {
             const params = Object.fromEntries(new URLSearchParams(path.slice(qIndex + 1)).entries());
-            try {
-              return await wujieAppRequest('POST', '/api/tasks/query', params);
-            } catch (err) {
-              if (err?.status === 403 || err?.code === 'DASHBOARD_DENIED') {
-                return await wujieAppRequest('GET', '/api/tasks');
-              }
-              throw err;
-            }
+            // An authorization failure must invalidate the catalog, never retry an unscoped query.
+            return await wujieAppRequest('POST', '/api/tasks/query', params);
           }
           return await wujieAppRequest('GET', '/api/tasks');
         }
@@ -2620,7 +2614,7 @@
       }
       if (isLegacyIframe && window.studioRequest) {
         const res = await window.studioRequest(path, options);
-        if (!res.ok) throw new Error('API ' + res.status);
+        if (!res.ok) throw Object.assign(new Error('API ' + res.status), {status:res.status});
         return options.blob ? res.blob() : res.json();
       }
       const token = new URLSearchParams(location.search).get('token') || localStorage.getItem('image_mcp_token') || '';
@@ -2632,7 +2626,7 @@
         body = JSON.stringify(body);
       }
       const res = await fetch(path, { ...options, cache: options.blob ? 'default' : 'no-store', headers, body });
-      if (!res.ok) throw new Error('API ' + res.status);
+      if (!res.ok) throw Object.assign(new Error('API ' + res.status), {status:res.status});
       return options.blob ? res.blob() : res.json();
     }
 
@@ -5878,13 +5872,14 @@
         if (disposed || queryEpoch !== taskQueryEpoch) return;
         lastTaskSyncFailed = true;
         const retry = document.getElementById('catalogRetry');
-        if (retry && !append) {
-          if ([401,403].includes(e?.status) || e?.code === 'DASHBOARD_DENIED') {
+        const denied = [401,403].includes(e?.status) || e?.code === 'DASHBOARD_DENIED';
+        if (retry && (!append || denied)) {
+          retry.hidden = false;
+          if (denied) {
             latestRuntimeEngines = [];
             showMuseImage = false;
             renderChannelCatalog();
           }
-          retry.hidden = false;
           retry.querySelector('span').textContent = latestRuntimeEngines.length ? '目录刷新失败，当前显示上次结果。' : '模型目录暂时不可用。';
         }
         if (append) { taskPageError = e.message || '请重试'; return; }

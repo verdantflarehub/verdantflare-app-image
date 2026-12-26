@@ -62,3 +62,17 @@ test('only registered aliases get a brand and website-only notices stay outside 
   sandbox.loadCapabilities(data, []);
   assert.doesNotMatch(deck.innerHTML, /Muse Image/);
 });
+
+test('all dashboard transports preserve access denial without retrying an unfiltered task query', async () => {
+  const source = html.slice(html.indexOf('    async function requestApi('), html.indexOf('    // BEGIN shared channel brands'));
+  for (const transport of ['standalone','legacy','wujie']) {
+    const calls = [];
+    const denied = async () => { calls.push(transport); return {ok:false,status:403}; };
+    const sandbox = vm.createContext({isWujie:transport==='wujie',isLegacyIframe:transport==='legacy',
+      URLSearchParams,location:{search:''},localStorage:{getItem:()=>''},window:{studioRequest:denied},
+      fetch:denied,wujieAppRequest:async () => {await denied(); throw Object.assign(new Error(),{status:403});}});
+    vm.runInContext(source, sandbox);
+    await assert.rejects(sandbox.requestApi('/api/tasks?limit=20'), {status:403});
+    assert.deepEqual(calls,[transport]);
+  }
+});

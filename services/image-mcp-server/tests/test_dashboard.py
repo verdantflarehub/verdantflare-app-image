@@ -45,6 +45,11 @@ class TestDashboard(unittest.TestCase):
             resp_query = client.get("/api/tasks?token=dash-secret-token")
             self.assertEqual(resp_query.status_code, 200)
             data = resp_query.json()
+            self.assertEqual(data['catalog_notices'], [
+                {'channel_id':'muse', 'media':'image', 'state':'website_only'}
+            ])
+            self.assertNotIn('catalog_notices', data.get('capabilities') or {})
+            self.assertNotIn('catalog_notices', resp.json())
             self.assertIn("tasks", data)
             self.assertIn("total", data)
 
