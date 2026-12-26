@@ -141,9 +141,7 @@ class _DynamicConcurrencyGate:
 from .providers import google_flow, midjourney
 from .providers.apimart import (
     APIMART_ASPECT_RATIOS,
-    APIMART_MODEL_CATALOG,
     DEFAULT_APIMART_MODEL,
-    SUPPORTED_APIMART_MODELS,
     normalize_apimart_params,
 )
 from .providers.sr import ImageSRProvider, internal_params_digest, project_receipt_key
@@ -732,20 +730,16 @@ class TaskQueueManager:
                 except Exception:
                     pass
             remote = self.midjourney_channel.catalog or {}
-            # Older Midjourney catalogs only provide IDs. Fall back to APIMart titles.
-            for label in APIMART_MODEL_CATALOG:
-                mid = label["model_id"]
+            for mid, prefix in midjourney.CAPABILITY_PREFIX_BY_MODEL.items():
                 caps = [c for c in remote.get("capabilities", []) if c.get("model_id") == mid]
+                if not caps:
+                    continue
                 enabled = [c for c in caps if c.get("execution_state") == "enabled" and
                            (self.channel_directory is None or self.channel_directory.resolve("midjourney", c["capability_id"]) == self.midjourney_channel.endpoint)]
-                generate_id = midjourney.CAPABILITY_PREFIX_BY_MODEL[mid] + "generate"
+                generate_id = prefix + "generate"
                 generate = [c for c in enabled if c["capability_id"] == generate_id]
-                title = next((name.strip() for cap in caps
-                              for name in (cap.get("display_name"), cap.get("card_title"))
-                              if isinstance(name, str) and name.strip() and name.strip() != mid),
-                             label["display_name"])
-                entry = dict(model_id=mid, display_name=title,
-                    card_title=title, card_group=mid,
+                entry = dict(model_id=mid, display_name=caps[0].get("display_name"),
+                    card_title=caps[0].get("card_title"), card_group=mid,
                     operations=[c.get("operation") or c["capability_id"].rsplit(".", 1)[-1] for c in enabled],
                     execution_state="enabled" if enabled else "adapter_connected_unverified",
                     readiness="not_checked" if not checked else "unavailable")
@@ -770,7 +764,7 @@ class TaskQueueManager:
                                  aspect_ratios=list(APIMART_ASPECT_RATIOS))
                 mj_catalog.append(entry)
         engines.append(dict(engine="midjourney", channel="midjourney", channel_name="Midjourney",
-                            model=midjourney.DEFAULT_MIDJOURNEY_MODEL, supported_models=list(SUPPORTED_APIMART_MODELS),
+                            model=midjourney.DEFAULT_MIDJOURNEY_MODEL, supported_models=[m["model_id"] for m in mj_catalog],
                             model_catalog=mj_catalog, adapter_version=midjourney.RUNTIME,
                             enabled=any(c["execution_state"] == "enabled" for c in mj_catalog),
                             configured=self.midjourney_channel is not None,

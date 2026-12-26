@@ -13,33 +13,6 @@ _INLINE_STYLE_RAW = re.compile(r"(?:^|\s)--style\s+raw(?:\s|$)", re.IGNORECASE)
 _INLINE_THINKING = re.compile(r"(?:^|\s)--thinking(?:\s|$)", re.IGNORECASE)
 _SREF_TOKEN = re.compile(r"^(?:\d+|random)$", re.IGNORECASE)
 
-APIMART_MODEL_CATALOG = (
-    {
-        "model_id": "midjourney-v9",
-        "display_name": "Midjourney v9",
-        "card_title": "Midjourney v9",
-        "card_group": "midjourney-v9",
-        "operations": ["image.generate"],
-        "execution_state": "enabled",
-    },
-    {
-        "model_id": "midjourney-v8.2",
-        "display_name": "Midjourney v8.2",
-        "card_title": "Midjourney v8.2",
-        "card_group": "midjourney-v8.2",
-        "operations": ["image.generate", "image.edit"],
-        "execution_state": "enabled",
-    },
-    {
-        "model_id": "midjourney-niji-8",
-        "display_name": "Midjourney Niji 8",
-        "card_title": "Midjourney Niji 8",
-        "card_group": "midjourney-niji-8",
-        "operations": ["image.generate", "image.edit"],
-        "execution_state": "enabled",
-    },
-)
-
 
 def normalize_apimart_params(params: dict) -> dict:
     p = dict(params)
