@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 import httpx
 
+from ..execution_fields import check_pending
 from .channel import ImageChannel, ChannelUnavailable
 from .google_flow import image_info
 from .apimart import normalize_apimart_params
@@ -274,8 +275,7 @@ class MidjourneyChannel(ImageChannel):
             if recovery or rec.phase:
                 response = self.client.get(self.endpoint + "/v1/calls/by-idempotency/" + quote(job.task_id, safe=""), headers=headers)
             else:
-                if {"budget_limit", "budget_unit", "price_ceiling"} & job.params.keys():
-                    raise ValueError("unsupported_parameter")
+                check_pending(job.params, rec.request_params)
                 params = dict(job.params)
                 raw_input_ids = [params.get("source_artifact_id"), *(params.get("reference_artifact_ids") or [])]
                 input_ids = list(dict.fromkeys(
