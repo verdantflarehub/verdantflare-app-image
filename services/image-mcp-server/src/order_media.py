@@ -208,7 +208,7 @@ def publish_original(tasks, task, index, data, mime, digest, *, recheck=None):
         if (pinned["sha256"], pinned["size"], pinned["mime"]) != (digest, len(data), mime):
             raise ValueError("original_conflict")
         return verify_original(tasks, task, actor, index, pinned)
-    with tasks._get_conn() as db:
+    with tasks.short_transaction() as db:
         db.execute("INSERT OR IGNORE INTO image_originals(task_id,idx,sha256,write_id) VALUES(?,?,?,?)",
                    (task.task_id, index, digest, new_uuid7()))
         row = db.execute("SELECT * FROM image_originals WHERE task_id=? AND idx=?", (task.task_id, index)).fetchone()
@@ -303,7 +303,7 @@ def _upload_output(tasks, task, actor, index, data, mime, row, url, token, reche
             if correction:
                 body["output_id"] += ":corrected"
             upload_id = str(uuid.UUID(request("POST", path, json=body).raise_for_status().json()["upload_id"]))
-            with tasks._get_conn() as db:
+            with tasks.short_transaction() as db:
                 db.execute(f"UPDATE {table} SET upload_id=? WHERE task_id=? AND idx=?",
                            (upload_id, task.task_id, index))
         path = "/v2/artifacts/uploads/" + upload_id
@@ -316,7 +316,7 @@ def _upload_output(tasks, task, actor, index, data, mime, row, url, token, reche
             if reply.status_code != 409 or reply.json().get("code") != "CONTENT_NOT_READY":
                 committed = reply.raise_for_status()
         if state == "prepared" and committed is None:
-            with tasks._get_conn() as db:
+            with tasks.short_transaction() as db:
                 db.execute(f"UPDATE {table} SET put_started=1 WHERE task_id=? AND idx=?", (task.task_id, index))
             request("PUT", path+"/content", content=data, headers={"Content-Type": mime}).raise_for_status()
         version = (committed or request("POST", path+"/commit")).raise_for_status().json()
@@ -353,7 +353,7 @@ def preserve(tasks, task_id, call_id, index, total, data, mime):
         os.replace(temp, path)
     if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError("invalid_original")
-    with tasks._get_conn() as db:
+    with tasks.short_transaction() as db:
         db.execute("INSERT OR IGNORE INTO image_original_cache VALUES(?,?,?,?,?,?)",
                    (task_id, index, call_id, digest, mime, total))
         row = db.execute("SELECT * FROM image_original_cache WHERE task_id=? AND idx=?",
@@ -363,7 +363,7 @@ def preserve(tasks, task_id, call_id, index, total, data, mime):
 
 
 def cached(tasks, task_id, call_id, index=None):
-    with tasks._get_conn() as db:
+    with tasks.short_transaction() as db:
         rows = db.execute("SELECT * FROM image_original_cache WHERE task_id=? ORDER BY idx", (task_id,)).fetchall()
     if not rows or (index is None and len(rows) != rows[0]["total"]):
         return []
