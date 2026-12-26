@@ -76,7 +76,7 @@ func (s OperatorSpec) EffectiveTools() []ToolSpec {
 		return s.Tools
 	}
 	if strings.TrimSpace(s.Tool.Name) != "" {
-		return []ToolSpec{s.Tool}
+		return []ToolSpec{s.Tool, budgetSpec(s.Tool)}
 	}
 	return nil
 }
@@ -154,7 +154,7 @@ type Server struct {
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.5",
+		AppVersion:  "0.2.6",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -183,7 +183,7 @@ func ImageSRSpec() OperatorSpec {
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
-		AppVersion:  "0.2.13",
+		AppVersion:  "0.2.14",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,
@@ -218,7 +218,7 @@ func ImageMossSpec() OperatorSpec {
 func ImageFaceFusionSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-face-fusion",
-		AppVersion:  "0.2.9",
+		AppVersion:  "0.2.10",
 		DisplayName: "FaceFusion 3.9.0",
 		Subtitle:    "高精度身份替换与面部超分修复算子应用。",
 		GPUCount:    1,
@@ -603,11 +603,6 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeMCPToolError(w, http.StatusForbidden, rpc.ID, "PERMISSION_DENIED", "verified caller identity required")
 			return
 		}
-		if s.isStoppedFresh(r.Context()) {
-			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
-			writeMCPToolError(w, http.StatusConflict, rpc.ID, "APP_STOPPED", "application is stopped")
-			return
-		}
 		var call struct {
 			Name      string         `json:"name"`
 			Arguments map[string]any `json:"arguments"`
@@ -625,6 +620,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		if matched == nil {
 			writeMCPToolError(w, http.StatusNotFound, rpc.ID, "UNKNOWN_TOOL", "unknown tool")
+			return
+		}
+		if rejectControls(w, rpc.ID, call.Arguments) {
+			return
+		}
+		if strings.HasSuffix(call.Name, ".budget") {
+			s.quote(w, r, rpc.ID, userID, orgID, call.Arguments)
+			return
+		}
+		if s.isStoppedFresh(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
+			writeMCPToolError(w, http.StatusConflict, rpc.ID, "APP_STOPPED", "application is stopped")
 			return
 		}
 		for _, reqField := range matched.RequiredFields {

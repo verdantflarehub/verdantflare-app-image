@@ -12,6 +12,7 @@ func newImageFaceFusionServer() *operatorcontrol.Server {
 		spec.AppID = envID
 	}
 	srv := operatorcontrol.NewServer(spec)
+	srv.Projects = operatorcontrol.NewAppProjectClientFromEnv(os.Getenv)
 	srv.Runtime = operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID)
 	return srv
 }
