@@ -6,7 +6,7 @@ import re
 
 from jsonschema import Draft202012Validator
 
-from . import muse
+from . import muse, muse_budget
 
 from .media_input import TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
@@ -253,7 +253,7 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         return invalid("prompt")
     if personal:
         basis["reference_count"] = len(args.get("reference_artifact_ids") or args.get("reference_images") or [])
-        return muse.quote(result)
+        return muse_budget.quote(result, actor, project, args)
     sources = {"codex": ("chatgpt", None), "gemini": ("google", "USD"),
                "grok": ("grok", "USD"), "apimart": ("apimart", "USD"),
                "google-flow": ("google-flow", "credits"), "midjourney": ("midjourney", "gpu_minutes"),

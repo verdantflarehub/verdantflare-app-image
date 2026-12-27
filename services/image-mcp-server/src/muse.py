@@ -46,14 +46,6 @@ def unavailable():
                       "reason_code": "website_only", "retryable": False}}
 
 
-def quote(result):
-    """No pricing authority yet. Never imply free or query another adapter."""
-    result["basis"]["engine"] = "muse"
-    result.update(status="unknown", reason="estimate_unavailable", points=None,
-                  items=[{"source": "muse", "amount": None, "unit": None}])
-    return result
-
-
 def submit_intent(orders, *, task, key, account, model, operation, parameters):
     """Private host adapter only. No public MCP tool admits live Muse jobs."""
     if orders.media != "image" or operation not in ("generate", "edit"):
