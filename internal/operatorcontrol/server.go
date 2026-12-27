@@ -154,7 +154,7 @@ type Server struct {
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.15",
+		AppVersion:  "0.2.18",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -183,7 +183,7 @@ func ImageSRSpec() OperatorSpec {
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
-		AppVersion:  "0.2.14",
+		AppVersion:  "0.2.23",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,
@@ -218,7 +218,7 @@ func ImageMossSpec() OperatorSpec {
 func ImageFaceFusionSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-face-fusion",
-		AppVersion:  "0.2.10",
+		AppVersion:  "0.2.16",
 		DisplayName: "FaceFusion 3.9.0",
 		Subtitle:    "高精度身份替换与面部超分修复算子应用。",
 		GPUCount:    1,
@@ -493,14 +493,24 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/api/v1/tasks" && r.Method == http.MethodPost {
-		if s.isStoppedFresh(r.Context()) {
-			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
-			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
-			return
-		}
 		var raw map[string]any
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&raw); err != nil {
 			writeErr(w, http.StatusBadRequest, "INVALID_ARGUMENT", "invalid task payload")
+			return
+		}
+		params, _ := raw["params"].(map[string]any)
+		field := removedBudgetField(raw)
+		if key := removedBudgetField(params); field == "" && key != "" {
+			field = "params." + key
+		}
+		if field != "" {
+			const code = "unsupported_parameter"
+			writeJSON(w, http.StatusBadRequest, map[string]any{"code": code, "errorCode": code, "field": field, "message": "Remove this field and query the operator budget tool."})
+			return
+		}
+		if s.isStoppedFresh(r.Context()) {
+			s.FailQueuedTasks(r.Context(), "APP_STOPPED", "application is stopped")
+			writeErr(w, http.StatusConflict, "APP_STOPPED", "application is stopped")
 			return
 		}
 		if projectID == "" {
@@ -511,7 +521,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		idemKey, _ := raw["idempotencyKey"].(string)
-		params, _ := raw["params"].(map[string]any)
+
 		if params == nil {
 			params = cloneWithoutKeys(raw, "projectId", "idempotencyKey", "params")
 		}
