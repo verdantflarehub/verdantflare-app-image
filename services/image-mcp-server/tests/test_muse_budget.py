@@ -31,3 +31,19 @@ def test_private_budget_never_sends_material_or_crosses_domains():
         assert muse_budget.quote(result, actor, "p", args)["status"] == "unknown"
         assert client.post.call_count == 5
         assert all(call.args == (muse_budget.ENDPOINT,) for call in client.post.call_args_list)
+
+        for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+            denied = muse_budget.httpx.Response(status, text="private",
+                request=muse_budget.httpx.Request("POST", muse_budget.ENDPOINT))
+            for prefix in ([], [response(catalog)]):
+                client.post.reset_mock()
+                client.post.side_effect = [*prefix, denied]
+                assert muse_budget.quote(result, actor, "p", args) == {"error": {"code": code}}
+                assert client.post.call_count == len(prefix) + 1
+        for rows in ([row, row], [dict(row, reference_count=[True])]):
+            client.post.reset_mock()
+            client.post.side_effect = [response(dict(catalog, models=rows))]
+            assert muse_budget.quote(result, actor, "p", args)["reason"] == "estimate_unavailable"
+            client.post.assert_called_once()
+        client.post.side_effect = [response(catalog), response(dict(reply, items=[]))]
+        assert muse_budget.quote(result, actor, "p", args)["reason"] == "estimate_unavailable"

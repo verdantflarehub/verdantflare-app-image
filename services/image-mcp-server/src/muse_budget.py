@@ -39,6 +39,8 @@ def quote(result, actor, project, args):
 
     def read(action, **fields):
         response = client.post(ENDPOINT, json=dict(action=action, operation=operation, **fields))
+        if response.status_code in (401, 403):
+            response.raise_for_status()
         if response.status_code != 200:
             return {}
         value = response.json()
@@ -47,17 +49,28 @@ def quote(result, actor, project, args):
     try:
         with httpx.Client(headers=headers, timeout=3, follow_redirects=False, trust_env=False) as client:
             rows = read("list").get("models")
-            if not isinstance(rows, list) or not any(
-                    isinstance(row, dict) and row.get("operation") == operation and row.get("model_id") == model
-                    and row.get("unit", False) is None and all(k not in row or isinstance(row[k], list)
-                    and v in row[k] for k, v in spec.items()) for row in rows):
+            if not isinstance(rows, list):
                 return result
+            matches = [row for row in rows if isinstance(row, dict)
+                       and row.get("operation") == operation and row.get("model_id") == model]
+            if len(matches) != 1 or matches[0].get("unit", False) is not None:
+                return result
+            row = matches[0]
+            for key, value in spec.items():
+                if key in row and (not isinstance(row[key], list) or not any(
+                        type(v) is type(value) and v == value for v in row[key])):
+                    return result
             value = read("quote", model_id=model, count=count, spec=spec)
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (401, 403):
+            code = "authorization_required" if exc.response.status_code == 401 else "forbidden"
+            return {"error": {"code": code}}
+        return result
     except (httpx.HTTPError, ValueError, OSError):
         return result
     if (value.get("model_id") == model and value.get("operation") == operation
             and type(value.get("count")) is int and value["count"] == count
             and value.get("unit", False) is None and value.get("amount", False) is None
-            and value.get("status") == "unknown" and value.get("reason") == "rate_unknown"):
+            and "items" not in value and value.get("status") == "unknown" and value.get("reason") == "rate_unknown"):
         result["reason"] = "rate_unknown"
     return result
