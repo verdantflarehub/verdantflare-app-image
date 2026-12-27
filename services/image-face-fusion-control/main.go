@@ -8,11 +8,11 @@ import (
 
 func newImageFaceFusionServer() *operatorcontrol.Server {
 	spec := operatorcontrol.ImageFaceFusionSpec()
+	spec.AppVersion = "0.2.19"
 	if envID := os.Getenv("VF_APP_ID"); envID != "" {
 		spec.AppID = envID
 	}
 	srv := operatorcontrol.NewServer(spec)
-	srv.Projects = operatorcontrol.NewAppProjectClientFromEnv(os.Getenv)
 	srv.Runtime = operatorcontrol.NewDefaultRuntimeForwarder(spec.AppID)
 	return srv
 }
