@@ -792,7 +792,17 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       }
     }
     const picked = ({handle, thumbnail, sha256}) => ({input:{source:'picked', handle}, thumb:thumbnail, sha256})
-    const pick = args => take(async () => picked(await call({action:'pick', ...args})))
+    const pick = ({taskId, index}) => {
+      if (busy) return
+      if (selected.some(({videoSource}) => videoSource && videoSource.taskId === taskId && videoSource.index === index)) {
+        msg.textContent = '图片重复，本次未添加。'
+        return
+      }
+      return take(async () => {
+        const item = picked(await call({action:'pick', taskId, index}))
+        return {...item, videoSource:{taskId, index}}
+      })
+    }
     const uploadFiles = tickets => take(async () => (await readUploads(tickets)).map(picked))
     const addHistory = (taskId,o)=>take(async()=>{
       const file = await verifiedFile(o)
