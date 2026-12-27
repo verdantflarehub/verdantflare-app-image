@@ -72,6 +72,8 @@ class ImageChannel:
                 'Authorization': 'Bearer ' + self.token,
                 'X-Organization-ID': organization, 'X-Caller-ID': 'image-mcp',
             }, json=payload, timeout=timeout, follow_redirects=False) as response:
+                if path == "/v1/budget" and response.status_code in (401, 403):
+                    raise ChannelRejected("authorization_required" if response.status_code == 401 else "forbidden")
                 content = bytearray()
                 for chunk in response.iter_bytes():
                     content.extend(chunk)

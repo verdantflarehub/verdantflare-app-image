@@ -98,6 +98,24 @@ def rate_channel(channel, source, model, unit):
     channel._request.side_effect = reply
 
 
+def test_shared_budget_transport_stops_at_denial():
+    import httpx
+    from src.providers.channel import ImageChannel
+
+    for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+        def deny(req):
+            assert req.url.path == "/v1/budget"
+            assert json.loads(req.content)["action"] == "list"
+            return httpx.Response(status, text="private")
+
+        with httpx.Client(transport=httpx.MockTransport(deny)) as client:
+            channel = ImageChannel("https://gateway.invalid", "x" * 32, client)
+            with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+                  patch.object(server.queue_manager, "midjourney_channel", channel)):
+                assert call("image.create", engine="midjourney", project_id="p", prompt="secret",
+                            speed="fast") == {"error": {"code": code}}
+
+
 def test_read_only_midjourney_budget():
     channel = Mock()
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
