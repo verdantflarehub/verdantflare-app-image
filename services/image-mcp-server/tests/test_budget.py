@@ -152,17 +152,39 @@ def test_discovery():
         assert not set(LIMITS).intersection(tool.input_schema["properties"])
 
 
+def test_google_partial_keeps_unknown_input_cost():
+    from src.providers.gemini import DEFAULT_GEMINI_MODEL
+    channel = Mock()
+    quote = dict(source="google", model_id=DEFAULT_GEMINI_MODEL, operation="image.generate",
+                 status="partial", count=1, amount=None, unit="USD", reason="input_and_text_usage_unknown",
+                 items=[dict(unit="USD", amount="0.0504")])
+    channel._request.return_value = quote
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "google_channel", channel)):
+        args = dict(engine="gemini", model=DEFAULT_GEMINI_MODEL, project_id="p", prompt="secret")
+        result = call("image.create", **args)
+        assert result["status"] == "partial"
+        assert [item["amount"] for item in result["items"]] == ["0.0504", None]
+        quote["model_id"] = "incorrect"
+        assert call("image.create", **args)["status"] == "unknown"
+
+
 def test_image_rates_do_not_forward_media_or_prompt():
     for engine, name in [("gemini", "google_channel"), ("grok", "grok_channel")]:
         channel = Mock()
         channel._request.return_value = dict(amount=None, unit="USD", reason="rate_unknown", count=1)
+        if engine == "gemini":
+            channel._request.side_effect = lambda method, path, org, data, **kw: dict(
+                channel._request.return_value, source="google", operation=data["operation"],
+                model_id=data["model_id"], status="unknown")
         with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
               patch.object(server.queue_manager, name, channel)):
             result = call("image.create", engine=engine, project_id="p", prompt="secret")
             assert result["reason"] == "rate_unknown" and result["status"] == "unknown"
             payload = dict(model_id=result["basis"]["model"], capability="image")
             if engine == "gemini":
-                payload.update(count=1, resolution="2k", reference_count=0)
+                payload = dict(action="quote", operation="image.generate", model_id=result["basis"]["model"],
+                               count=1, spec=dict(resolution="2k", reference_count=0, aspect_ratio="16:9"))
             channel._request.assert_called_once_with("POST", "/v1/budget", "org", payload, timeout=3)
             channel.submit.assert_not_called()
 
@@ -228,6 +250,9 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
                                 ("codex", DEFAULT_IMAGE_MODEL, "chatgpt_channel")):
         channel = Mock()
         channel._request.return_value = dict(amount="0.02", unit="USD", count=1)
+        if engine == "gemini":
+            channel._request.return_value.update(source="google", operation="image.edit", model_id=model,
+                                                 status="estimated", reason=None)
         with (patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth,
               patch.object(server.queue_manager, attr, channel),
               patch.object(server.tasks, "create") as create,

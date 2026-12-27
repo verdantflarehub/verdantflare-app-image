@@ -233,9 +233,14 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         if engine == "codex":
             payload = {"model_id": model, "action": action, "count": basis["count"]}
         elif engine == "gemini":
-            payload.update(count=basis["count"], reference_count=reference_count)
-            if "resolution" in basis:
-                payload["resolution"] = basis["resolution"]
+            if action not in {"generate", "edit"}:
+                return result
+            spec = {"resolution": basis.get("resolution", "1k").lower(),
+                    "reference_count": reference_count + int(action == "edit")}
+            if "aspect_ratio" in basis:
+                spec["aspect_ratio"] = basis["aspect_ratio"]
+            payload = dict(action="quote", operation="image." + action, model_id=model,
+                           count=basis["count"], spec=spec)
         channel = channel_for(engine)
         if channel is None:
             return result
@@ -243,6 +248,28 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             quote = channel._request("POST", "/v1/budget", actor["organization_id"], payload, timeout=3)
         except ChannelUnavailable:
             return result
+        if engine == "gemini":
+            if (not isinstance(quote, dict) or quote.get("source") != source or quote.get("unit") != unit
+                    or type(quote.get("count")) is not int or "amount" not in quote or "reason" not in quote
+                    or any(quote.get(k) != payload[k] for k in ("model_id", "operation", "count"))):
+                return result
+            status, reason = quote.get("status"), quote["reason"]
+            if status in ("unknown", "partial"):
+                if quote["amount"] is not None or not isinstance(reason, str) or not re.fullmatch("[a-z][a-z0-9_]*", reason):
+                    return result
+                if status == "partial":
+                    parts = quote.get("items")
+                    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+                        return result
+                    subtotal = parts[0].get("amount")
+                    if parts[0].get("unit") != unit or not isinstance(subtotal, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", subtotal):
+                        return result
+                    result["items"].insert(0, dict(source=source, unit=unit, amount=subtotal))
+                    result["status"] = "partial"
+                result["reason"] = reason
+                return result
+            if status != "estimated" or reason is not None or "items" in quote:
+                return result
         if engine != "grok" and quote.get("count") != basis["count"]:
             return result
         if quote.get("reason") in ("membership_rate_unknown", "rate_unknown"):
