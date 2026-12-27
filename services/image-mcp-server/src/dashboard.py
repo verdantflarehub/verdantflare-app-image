@@ -27,6 +27,7 @@ from .outputs import (
     find_owning_task_for_artifact,
     list_task_output_ids,
 )
+from .muse import catalog_notices
 from .tasks import MAX_SQLITE_INT, TaskConflict, TaskNotFound, TaskStillExecuting, TaskStore, parse_sort_cursor
 
 STATIC_HTML_PATH = Path(__file__).parent / "static" / "index.html"
@@ -1105,12 +1106,13 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
                                   "model": rec.model or rec.request_params.get("model"),
                                   "engine": rec.engine, "status": rec.status, "phase": rec.phase})
             cleanup["cleanup_candidates"] = items
+        caps = _get_list_capabilities(queue_manager)
         return {
             **cleanup,
             "tasks": values,
             # Informational only. Never advertise website access as an executable engine.
-            "catalog_notices": [{"channel_id": "muse", "media": "image", "state": "website_only"}],
-            "capabilities": _get_list_capabilities(queue_manager),
+            "catalog_notices": catalog_notices(caps),
+            "capabilities": caps,
             "total": total,
             "limit": limit,
             "offset": offset,

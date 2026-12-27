@@ -69,3 +69,39 @@ def test_order_adapter_rejects_wrong_domain_and_route():
 def test_queue_rejects_muse_even_outside_mcp():
     with pytest.raises(ValueError, match="channel_unavailable"):
         server.queue_manager.prepare("codex", "p", {"model": "muse-image-2"})
+
+
+def test_capabilities_notice_is_not_an_engine():
+    caps = {"engines": [{"engine": "codex"}], "default_engine": "codex"}
+    with patch.object(server.queue_manager, "capabilities", return_value=caps):
+        body = call("image.capabilities", {}).structured_content
+    assert body["catalog_notices"] == [dict(channel_id="muse", media="image", state="website_only")]
+    assert "catalog_notices" not in caps and body["engines"] == caps["engines"]
+    assert body["default_engine"] == "codex"
+
+def test_http_capabilities_respects_visibility_and_registration():
+    request = Mock()
+    with patch("src.dashboard.check_auth", return_value=False), patch.object(server.queue_manager, "capabilities") as read:
+        assert asyncio.run(server.api_capabilities(request)).status_code == 401
+        read.assert_not_called()
+    for caps, visible in [
+        ({"engines": []}, True),
+        ({"engines": [], "catalog_notices": []}, False),
+        ({"engines": [{"engine": "muse", "supported_models": []}]}, True),
+        ({"engines": [{"engine": "muse", "model_catalog": [{"model_id": "photo"}]}]}, False),
+        ({"engines": [{"engine": "apimart", "model": "muse-image-2"}]}, True),
+    ]:
+        with patch("src.dashboard.check_auth", return_value=True), patch.object(
+                server.queue_manager, "capabilities", return_value=caps):
+            response = asyncio.run(server.api_capabilities(request))
+        assert response.status_code == 200
+        assert bool(json.loads(response.body)["catalog_notices"]) is visible
+
+def test_catalog_invalid_snapshot_and_stale_notice():
+    assert muse.catalog_notices(None) == []
+    assert muse.catalog_notices({"engines": 42}) == []
+    other = {"channel_id": "other", "media": "image"}
+    notices = [other, {"channel_id": "muse", "media": "image", "state": "website_only"}]
+    caps = {"catalog_notices": notices, "engines": [{"engine": "Muse", "model": "photo"}]}
+    assert muse.catalog_notices(caps) == [other]
+    assert len(notices) == 2

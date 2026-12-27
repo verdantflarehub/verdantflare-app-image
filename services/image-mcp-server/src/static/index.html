@@ -4575,14 +4575,16 @@
             ? eng.model_catalog.filter(item => item && item.model_id).map(item => [normalizeModelCode(item.model_id, eng.engine).toLowerCase(), item])
             : []
         );
+        const isMuse = targetId === 'muse';
         const declaredModels = (eName === 'comfyui' && Array.isArray(eng.model_catalog) && eng.model_catalog.length > 0)
           ? eng.model_catalog.filter(item => item && item.model_id).map(item => item.model_id)
           : (Array.isArray(eng.supported_models)
             ? eng.supported_models
+            : isMuse ? (catalogByModelId.size ? Array.from(catalogByModelId.values(), item => item.model_id) : [eng.model])
             : [eng.model || eng.engine]);
 
         for (const rawTitle of declaredModels) {
-          if (!rawTitle) continue;
+          if (!rawTitle || (isMuse && (typeof rawTitle !== 'string' || !rawTitle.trim()))) continue;
           const canonicalCode = normalizeModelCode(rawTitle, eng.engine);
           const lowerCode = canonicalCode.toLowerCase();
           // Old discovery snapshots may still include retired Google models.
@@ -4590,9 +4592,9 @@
               (targetId === 'google' && lowerCode !== 'gemini-nano-banana-3')) continue;
           const catalogItem = catalogByModelId.get(lowerCode);
           const itemStatusLabel = (catalogItem && catalogItem.available === false)
-            ? (catalogItem.reason === 'worker_image_digest_mismatch' ? '摘要不兼容（不可用）' : '摘要未知（不可用）')
-            : statusLabel;
-          if (catalogItem && catalogItem.display_name) {
+            ? isMuse ? '暂不可用' : (catalogItem.reason === 'worker_image_digest_mismatch' ? '摘要不兼容（不可用）' : '摘要未知（不可用）')
+            : isMuse && eng.configured !== false && eng.enabled !== false ? '仅目录' : statusLabel;
+          if (!isMuse && catalogItem && catalogItem.display_name) {
             MODEL_DISPLAY_MAP[lowerCode] = catalogItem.display_name;
           }
           const existing = grp.items.find(m =>
@@ -4602,7 +4604,7 @@
           );
           const deriveCapsFromOperations = (ops) => {
             if (!Array.isArray(ops) || ops.length === 0) {
-              return [['T2I', '文生图'], ['I2I', '图生图']];
+              return isMuse ? [] : [['T2I', '文生图'], ['I2I', '图生图']];
             }
             const outCaps = [];
             if (ops.includes('generate') || ops.includes('image.generate')) outCaps.push(['T2I', '文生图']);
@@ -4611,10 +4613,10 @@
             if (ops.includes('upscale') || ops.includes('image.upscale')) outCaps.push(['SR', '超分精修']);
             if (ops.includes('layout')) outCaps.push(['LAYOUT', '版式控制']);
             if (ops.includes('faceswap')) outCaps.push(['FACESWAP', '人脸融合']);
-            return outCaps.length > 0 ? outCaps : [['I2I', '图生图']];
+            return (isMuse || outCaps.length > 0) ? outCaps : [['I2I', '图生图']];
           };
           const isComfyUIDynamic = lowerCode.startsWith('comfyui:') || String(eng.engine || '').toLowerCase() === 'comfyui';
-          const resolvedOps = (catalogItem && Array.isArray(catalogItem.operations) && catalogItem.operations.length > 0)
+          const resolvedOps = (catalogItem && Array.isArray(catalogItem.operations) && (isMuse || catalogItem.operations.length > 0))
             ? catalogItem.operations
             : (Array.isArray(eng.supported_operations) && eng.supported_operations.length > 0 ? eng.supported_operations : null);
           if (existing) {
@@ -4633,7 +4635,7 @@
             }
           } else {
             grp.items.push({
-              displayName: (catalogItem && catalogItem.display_name) || modelDisplayName(canonicalCode, eng.engine),
+              displayName: (catalogItem && catalogItem.display_name) || (isMuse ? canonicalCode : modelDisplayName(canonicalCode, eng.engine)),
               modelId: canonicalCode,
               engine: eng.engine,
               operatorAppId: (catalogItem && catalogItem.operator_app_id) || eng.operator_app_id || '',
@@ -4641,13 +4643,13 @@
               pricingLine: (catalogItem && catalogItem.pricing_line) || '',
               releaseMeta: (catalogItem && catalogItem.release_meta) || '',
               title: canonicalCode,
-              biz: `${(catalogItem && catalogItem.biz) || '图像生成'} · ${itemStatusLabel}`,
-              res: (catalogItem && catalogItem.res) || (targetId === 'google-flow' ? '按实际输出' : (lowerCode.includes('lite') || lowerCode.includes('2.5')) ? '1K' : ((targetId === 'google' || lowerCode.includes('sunburst') || lowerCode.includes('imagesr') || lowerCode === 'image-sr') ? '4K' : '2K')),
-              fps: (catalogItem && catalogItem.output_format) || (targetId === 'google-flow' ? 'PNG/JPEG/WebP' : 'PNG'),
-              maxSize: (catalogItem && catalogItem.max_size) || (targetId === 'google-flow' ? '48 MiB' : targetId === 'google' ? '24MB' : targetId === 'local' ? '50MB' : '10MB'),
+              biz: `${(catalogItem && catalogItem.biz) || (isMuse ? '图片' : '图像生成')} · ${itemStatusLabel}`,
+              res: (catalogItem && catalogItem.res) || (isMuse ? '未声明' : targetId === 'google-flow' ? '按实际输出' : (lowerCode.includes('lite') || lowerCode.includes('2.5')) ? '1K' : ((targetId === 'google' || lowerCode.includes('sunburst') || lowerCode.includes('imagesr') || lowerCode === 'image-sr') ? '4K' : '2K')),
+              fps: (catalogItem && catalogItem.output_format) || (isMuse ? '未声明' : targetId === 'google-flow' ? 'PNG/JPEG/WebP' : 'PNG'),
+              maxSize: (catalogItem && catalogItem.max_size) || (isMuse ? '未声明' : targetId === 'google-flow' ? '48 MiB' : targetId === 'google' ? '24MB' : targetId === 'local' ? '50MB' : '10MB'),
               caps: deriveCapsFromOperations(resolvedOps),
-              refQuota: (catalogItem && catalogItem.input_summary) || (targetId === 'google-flow' ? '最多 3 张参考图 · 0 张蒙版' : targetId === 'google' ? '最多 6张参考图 · 0张蒙版' : '最多 1张参考底图 (I2I)'),
-              desc: String((catalogItem && catalogItem.desc) || '服务端实时声明可用图像生成与编辑底座，产物尺寸与耗时以实际执行结果为准。').replace(/（\$[0-9.]+\/张）/g, '')
+              refQuota: (catalogItem && catalogItem.input_summary) || (isMuse ? '未声明' : targetId === 'google-flow' ? '最多 3 张参考图 · 0 张蒙版' : targetId === 'google' ? '最多 6张参考图 · 0张蒙版' : '最多 1张参考底图 (I2I)'),
+              desc: String((catalogItem && catalogItem.desc) || (isMuse ? '' : '服务端实时声明可用图像生成与编辑底座，产物尺寸与耗时以实际执行结果为准。')).replace(/（\$[0-9.]+\/张）/g, '')
             });
           }
         }
@@ -4729,7 +4731,7 @@
                 </div>
                 <div class="model-quota-strip" aria-label="参考配额与单任务最大容量">
                   <div>参考配额：<strong>${escapeHtml(m.refQuota)}</strong></div>
-                  <div>单任务最大容量：<strong>${m.maxSize === '—' ? '纯文本（无附件上限）' : '≤ ' + escapeHtml(m.maxSize)}</strong></div>
+                  <div>单任务最大容量：<strong>${m.maxSize === '未声明' ? '未声明' : m.maxSize === '—' ? '纯文本（无附件上限）' : '≤ ' + escapeHtml(m.maxSize)}</strong></div>
                 </div>
                 <p>${escapeHtml(m.desc)}</p>
                 <div class="model-foot">
@@ -4773,6 +4775,24 @@
           deck.querySelector('button').onclick = () => document.getElementById('modelClear').click();
         } else deck.innerHTML = '<p class="service-note">当前未收录模型。</p>';
       }
+    }
+
+    function catalogLoadFailed(error, append) {
+      // Studio SDK errors can arrive as plain Error messages across the iframe boundary.
+      const fatal = ['DASHBOARD_DENIED', 'DASHBOARD_SESSION_EXPIRED', 'SESSION_EXPIRED',
+        'UNAUTHENTICATED', 'APP_STOPPED', 'INVALID_DASHBOARD_BINDING', 'DASHBOARD_UNSUPPORTED'];
+      const denied = [401, 403].includes(error?.status) ||
+        fatal.includes(error?.code) || fatal.includes(error?.message);
+      if (append && !denied) return;
+      const retry = document.getElementById('catalogRetry');
+      if (retry) retry.hidden = false;
+      if (denied) {
+        latestRuntimeEngines = [];
+        showMuseImage = false;
+        renderChannelCatalog();
+      }
+      if (retry) retry.querySelector('span').textContent = latestRuntimeEngines.length || showMuseImage
+        ? '目录刷新失败，当前显示上次结果。' : '模型目录暂时不可用。';
     }
 
     function loadCapabilities(data, notices) {
@@ -5962,17 +5982,7 @@
       } catch (e) {
         if (disposed || queryEpoch !== taskQueryEpoch) return;
         lastTaskSyncFailed = true;
-        const retry = document.getElementById('catalogRetry');
-        const denied = [401,403].includes(e?.status) || e?.code === 'DASHBOARD_DENIED';
-        if (retry && (!append || denied)) {
-          retry.hidden = false;
-          if (denied) {
-            latestRuntimeEngines = [];
-            showMuseImage = false;
-            renderChannelCatalog();
-          }
-          retry.querySelector('span').textContent = latestRuntimeEngines.length ? '目录刷新失败，当前显示上次结果。' : '模型目录暂时不可用。';
-        }
+        catalogLoadFailed(e, append);
         if (append) { taskPageError = e.message || '请重试'; return; }
         document.getElementById('connText').textContent = '连接异常';
         document.getElementById('embedStatusPill').dataset.state = 'error';

@@ -850,7 +850,8 @@ async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolRe
 def image_capabilities() -> types.CallToolResult:
     caps = queue_manager.capabilities(allow_stale=True)
     from .tryon_inputs import configured
-    return _result({**caps, "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION,
+    from .muse import catalog_notices
+    return _result({**caps, "catalog_notices": catalog_notices(caps), "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION,
                     "tryon_private_photo": configured()})
 
 
@@ -930,7 +931,9 @@ async def api_capabilities(request: Request) -> JSONResponse:
     if not check_auth(request):
         return JSONResponse({"code": "UNAUTHORIZED", "error": "unauthorized"}, status_code=401)
     caps = await asyncio.to_thread(queue_manager.capabilities, allow_stale=True)
-    return JSONResponse({**caps, "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
+    from .muse import catalog_notices
+    return JSONResponse({**caps, "catalog_notices": catalog_notices(caps),
+                         "import": IMPORT_LIMITS, "service_version": SERVICE_VERSION})
 
 
 @mcp.tool(name="image.generate")
