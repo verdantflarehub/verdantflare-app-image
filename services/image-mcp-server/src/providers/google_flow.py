@@ -76,18 +76,13 @@ class FlowChannel(ImageChannel):
         return {"Authorization":"Bearer "+self.token,"X-User-Id":actor["user_id"],
                 "X-Organization-Id":actor["organization_id"],"X-Project-Id":project,"X-Project-Write":"true"}
 
-    def budget(self, project, actor, params):
-        # Pricing is model-based. Never stage references or send user text to /cost.
-        args = dict(prompt="budget", aspect=params["aspect_ratio"])
-        if params.get("upscale"):
-            args["upscale"] = params["upscale"]
-        payload = dict(model=params["model"], capability="image", parameters=args)
+    def budget_request(self, project, actor, data):
         try:
-            reply = self.client.post(self.endpoint + "/v1/cost", headers=self.headers(project, actor),
-                                     json=payload, timeout=3).raise_for_status().json()
+            reply = self.client.post(self.endpoint + "/v1/budget", headers=self.headers(project, actor),
+                                     json=data, timeout=3, follow_redirects=False)
+            return reply.raise_for_status().json()
         except (httpx.HTTPError, ValueError):
             raise ChannelUnavailable("channel_unavailable") from None
-        return reply.get("credits") if isinstance(reply, dict) else None
 
     def check(self, project, actor, params):
         headers = self.headers(project,actor)

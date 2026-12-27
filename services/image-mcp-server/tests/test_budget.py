@@ -230,16 +230,27 @@ def test_flow_quotes_without_staging_references():
     with (patch.object(server, "authorize", return_value=actor),
           patch.object(server.queue_manager, "flow_channel", channel)):
         for credits in (0, 17, None):
-            client.post.return_value.raise_for_status.return_value.json.return_value = dict(credits=credits)
+            row = dict(model_id="nano3", operation="image.edit", unit="credits")
+            listing = dict(source="google-flow", models=[dict(row, reference_count=[1], aspect_ratio=["16:9"])])
+            quote = dict(row, source="google-flow", count=1, status="unknown" if credits is None else "estimated",
+                         amount=None if credits is None else str(credits), reason="rate_unknown" if credits is None else None)
+            client.post.return_value.raise_for_status.return_value.json.side_effect = [listing, quote]
             result = call("image.create", engine="google-flow", project_id="p", prompt="secret",
                           reference_artifact_ids=["vfa1_01234567-89ab-7def-8123-456789abcdef"])
             assert result["basis"]["reference_count"] == 1
             assert result["items"] == [dict(source="google-flow", unit="credits",
                                             amount=None if credits is None else str(credits))]
             assert result["status"] == ("unknown" if credits is None else "estimated")
-            assert client.post.call_args.args[0] == "https://flow.invalid/v1/cost"
-            assert client.post.call_args.kwargs["json"] == dict(
-                capability="image", model="nano3", parameters=dict(prompt="budget", aspect="16:9"))
+            first, second = client.post.call_args_list[-2:]
+            assert first.args == second.args == ("https://flow.invalid/v1/budget",)
+            assert first.kwargs["json"] == dict(action="list", operation="image.edit")
+            assert second.kwargs["json"] == dict(action="quote", operation="image.edit", model_id="nano3",
+                                                  count=1, spec=dict(reference_count=1, aspect_ratio="16:9"))
+        client.post.reset_mock()
+        client.post.return_value.raise_for_status.return_value.json.side_effect = [dict(source="google-flow", models=[])]
+        assert call("image.create", engine="google-flow", project_id="p", prompt="secret")["status"] == "unknown"
+        assert client.post.call_count == 1
+        assert client.post.call_args.kwargs["json"] == dict(action="list", operation="image.generate")
         client.put.assert_not_called()
 
 

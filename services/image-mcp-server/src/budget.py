@@ -116,7 +116,7 @@ def internal_gpu(engine, queue):
     return origin in (f"http://{app}:{port}", f"http://{app}.verdantflare-app.svc.cluster.local:{port}")
 
 
-def channel_quote(result, channel, actor, model, operation, spec):
+def channel_quote(result, channel, actor, model, operation, spec, *, flow_project=None):
     """Read a scoped catalog, then accept only a matching whole-order receipt."""
     if channel is None:
         return result
@@ -127,6 +127,8 @@ def channel_quote(result, channel, actor, model, operation, spec):
                    count=result["basis"]["count"], spec=spec)
 
     def read(data):
+        if source == "google-flow":
+            return channel.budget_request(flow_project, actor, data)
         return channel._request("POST", "/v1/budget", actor["organization_id"], data, timeout=3)
 
     try:
@@ -139,7 +141,10 @@ def channel_quote(result, channel, actor, model, operation, spec):
             return result
         row = rows[0]
         for key, value in spec.items():
-            if key in row and (not isinstance(row[key], list) or value not in row[key]):
+            if source == "google-flow" and key not in row:
+                return result
+            if key in row and (not isinstance(row[key], list)
+                               or not any(type(v) is type(value) and v == value for v in row[key])):
                 return result
         quote = read(request)
     except ChannelUnavailable:
@@ -353,18 +358,12 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
                      reference_count=count)
         if "upscale" in spec:
             basis["upscale"] = spec["upscale"]
-        channel = channel_for(engine)
-        if channel is None:
-            return result
-        try:
-            credits = channel.budget(project, actor, spec)
-        except ChannelUnavailable:
-            return result
-        if type(credits) is int and credits >= 0:
-            item.update(amount=str(credits))
-            result.update(status="estimated", reason=None)
-        elif credits is None:
-            result.update(reason="rate_unknown")
+        dimensions = dict(aspect_ratio=spec["aspect_ratio"], reference_count=count)
+        if "upscale" in spec:
+            dimensions["upscale"] = spec["upscale"]
+        operation = "image.edit" if count or action == "edit" else "image.generate"
+        return channel_quote(result, channel_for(engine), actor, spec["model"], operation,
+                             dimensions, flow_project=project)
     if engine in {"midjourney", "apimart"}:
         channel = channel_for(engine)
         params = {k: v for k, v in args.items() if k not in {
