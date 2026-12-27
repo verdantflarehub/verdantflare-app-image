@@ -31,7 +31,8 @@ class PendingBudgetTests(TestCase):
     def test_pending_rejects_retired_fields_in_either_copy(self):
         for job in self.jobs():
             for field in ("budget_limit", "budget_unit", "price_ceiling", "budget_per_call",
-                          "total_budget", "points", "platform_points"):
+                          "total_budget", "points", "platform_points", "budget", "quote_id",
+                          "approval", "approved", "approval_id", "budget_approved"):
                 for source, params in (("job", job.params), ("stored", self.tasks.get.return_value.request_params)):
                     with self.subTest(engine=job.engine, field=field, source=source):
                         params[field] = None
