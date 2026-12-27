@@ -181,19 +181,25 @@ def test_image_rates_do_not_forward_media_or_prompt():
     for engine, name in [("gemini", "google_channel"), ("grok", "grok_channel")]:
         channel = Mock()
         channel._request.return_value = dict(amount=None, unit="USD", reason="rate_unknown", count=1)
-        if engine == "gemini":
-            channel._request.side_effect = lambda method, path, org, data, **kw: dict(
-                channel._request.return_value, source="google", operation=data["operation"],
-                model_id=data["model_id"], status="unknown")
+        def reply(method, path, org, data, **kw):
+            if data["action"] == "list":
+                return dict(source="grok", models=[dict(model_id=channel.model,
+                            operation=data["operation"], unit="USD")])
+            return dict(channel._request.return_value, source="google" if engine == "gemini" else "grok",
+                        operation=data["operation"], model_id=data["model_id"], status="unknown")
+        channel.model = "grok-imagine-image-2.0"
+        channel._request.side_effect = reply
         with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
               patch.object(server.queue_manager, name, channel)):
             result = call("image.create", engine=engine, project_id="p", prompt="secret")
             assert result["reason"] == "rate_unknown" and result["status"] == "unknown"
-            payload = dict(model_id=result["basis"]["model"], capability="image")
+            spec = dict(resolution="2k", aspect_ratio="16:9")
             if engine == "gemini":
-                payload = dict(action="quote", operation="image.generate", model_id=result["basis"]["model"],
-                               count=1, spec=dict(resolution="2k", reference_count=0, aspect_ratio="16:9"))
-            channel._request.assert_called_once_with("POST", "/v1/budget", "org", payload, timeout=3)
+                spec["reference_count"] = 0
+            payload = dict(action="quote", operation="image.generate", model_id=result["basis"]["model"],
+                           count=1, spec=spec)
+            assert channel._request.call_count == (2 if engine == "grok" else 1)
+            channel._request.assert_called_with("POST", "/v1/budget", "org", payload, timeout=3)
             channel.submit.assert_not_called()
 
 

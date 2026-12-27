@@ -257,7 +257,6 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             return invalid("parameters")
         return workflow_quote(result, workflow, quote)
     if engine in {"codex", "gemini", "grok"}:
-        payload = {"model_id": model, "capability": "image"}
         if engine == "codex":
             payload = {"model_id": model, "action": action, "count": basis["count"]}
         elif engine == "gemini":
@@ -269,14 +268,30 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
                 spec["aspect_ratio"] = basis["aspect_ratio"]
             payload = dict(action="quote", operation="image." + action, model_id=model,
                            count=basis["count"], spec=spec)
+        else:
+            if action not in {"generate", "edit"} or reference_count:
+                return invalid("reference_artifact_ids")
+            spec = {"resolution": basis.get("resolution", "2k")}
+            if action == "generate":
+                spec["aspect_ratio"] = basis["aspect_ratio"]
+            payload = dict(action="quote", operation="image." + action, model_id=model,
+                           count=basis["count"], spec=spec)
         channel = channel_for(engine)
         if channel is None:
             return result
         try:
+            if engine == "grok":
+                catalog = channel._request("POST", "/v1/budget", actor["organization_id"],
+                                           dict(action="list", operation=payload["operation"]), timeout=3)
+                rows = catalog.get("models") if isinstance(catalog, dict) else None
+                if (not isinstance(rows, list) or catalog.get("source") != source or not any(
+                        isinstance(row, dict) and row.get("model_id") == model and row.get("unit") == unit
+                        and row.get("operation") == payload["operation"] for row in rows)):
+                    return result
             quote = channel._request("POST", "/v1/budget", actor["organization_id"], payload, timeout=3)
         except ChannelUnavailable:
             return result
-        if engine == "gemini":
+        if engine in {"gemini", "grok"}:
             if (not isinstance(quote, dict) or quote.get("source") != source or quote.get("unit") != unit
                     or type(quote.get("count")) is not int or "amount" not in quote or "reason" not in quote
                     or any(quote.get(k) != payload[k] for k in ("model_id", "operation", "count"))):
@@ -298,7 +313,7 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
                 return result
             if status != "estimated" or reason is not None or "items" in quote:
                 return result
-        if engine != "grok" and quote.get("count") != basis["count"]:
+        if quote.get("count") != basis["count"]:
             return result
         if quote.get("reason") in ("membership_rate_unknown", "rate_unknown"):
             result["reason"] = quote["reason"]
