@@ -127,6 +127,15 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         problem = next(validator.iter_errors(args), None)
         if problem:
             return invalid(str(next(iter(problem.path), "parameters")))
+    # A lookup key identifies an existing submission, even for a read-only quote.
+    if tool == "image.status" and "idempotency_key" in args:
+        if not (args.get("project_id") or "").strip():
+            return invalid("project_id")
+        if not (args["idempotency_key"] or "").strip():
+            return invalid("idempotency_key")
+    elif tool in {"image.status", "image.result", "image.wait", "image.cancel"}:
+        if not args.get("task_id", "").strip():
+            return invalid("task_id")
     project = args.get("project_id")
     if tool in TOOLS and not (project or "").strip():
         return invalid("project_id")

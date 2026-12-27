@@ -255,3 +255,23 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
             channel.submit.assert_not_called()
     edit = next(t for t in server.IMAGE_TOOLS_SCHEMA if t["name"] == "image.edit")
     assert "reference_count" not in edit["inputSchema"]["properties"]
+
+
+def test_lookup_quote_requires_one_locator_without_querying_tasks():
+    with patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth, patch.object(server, "tasks") as tasks:
+        for op in ("status", "result", "cancel", "wait"):
+            tool = "image." + op
+            assert call(tool)["error"]["code"] == "invalid_argument"
+            assert call(tool, task_id="  ")["error"]["field"] == "arguments.task_id"
+            assert call(tool, task_id="task")["status"] == "free"
+        for args in ({"project_id": "p"}, {"idempotency_key": "key"},
+                     {"project_id": "p", "idempotency_key": " "},
+                     {"project_id": " ", "idempotency_key": "key"},
+                     {"project_id": "p", "idempotency_key": "key", "task_id": "task"}):
+            assert call("image.status", **args)["error"]["code"] == "invalid_argument"
+        auth.assert_not_called()
+        receipt = call("image.status", project_id="p", idempotency_key="private-key")
+        assert receipt["status"] == "free" and "private-key" not in json.dumps(receipt)
+        auth.assert_called_once()
+        assert auth.call_args.kwargs["require_write"] is False
+        assert not tasks.mock_calls
