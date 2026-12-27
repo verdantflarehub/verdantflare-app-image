@@ -7,6 +7,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import UnexpectedToolError
 import json
 import os
+import re
 import uuid
 
 from mcp import types
@@ -180,6 +181,15 @@ class ImageServer(MCPServer):
                 return reply
             raw = reply.structured_content or {}
             data = public_result(raw)
+            # Only the caller recovering its own submission may see this key.
+            # Keep it out of task reads, lists, nested results and errors.
+            if name == "image.status" and not reply.is_error and isinstance(arguments, dict):
+                key = raw.get("idempotency_key")
+                if (data.get("task_id") and data.get("project_id") == arguments.get("project_id")
+                        and isinstance(key, str) and key == arguments.get("idempotency_key")
+                        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", key)
+                        and not key.lower().startswith(("art-", "art_", "data:", "file:"))):
+                    data["idempotency_key"] = key
             if name == "image.result" and data.get("status") == "completed":
                 slots = data.get("outputs") or []
                 missing = (raw.get("artifact_id") and not data.get("artifact_id")

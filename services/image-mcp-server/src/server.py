@@ -2223,7 +2223,9 @@ def image_status(task_id: str = "", project_id: str | None = None,
         if (not task or any(saved.get(k) != actor[k] for k in ("organization_id", "user_id"))
                 or _is_task_nsfw(task.task_id, task.artifact_id, task=task)):
             raise TaskNotFound("submission_not_found")
-        return _result(dict(project_id=project_id, idempotency_key=idempotency_key,
+        if task.project_id != project_id or task.idempotency_key != idempotency_key:
+            raise TaskNotFound("submission_not_found")
+        return _result(dict(project_id=task.project_id, idempotency_key=task.idempotency_key,
                             task_id=task.task_id, status=task.status))
     if not task_id:
         raise ValueError("task_id_required")
