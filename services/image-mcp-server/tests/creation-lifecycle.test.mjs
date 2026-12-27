@@ -12,7 +12,7 @@ test('cached Image route waits for SDK activation before restoring the original'
   }
   let notify
   const ctx = vm.createContext({
-    wujieHidden:false, detailEpoch:0, pendingDetailId:'', location:{hash:''}, isEmbedded:true,
+    wujieHidden:false, detailEpoch:0, pendingDetailId:'', activeTask:null, location:{hash:''}, isEmbedded:true,
     window:{}, document:{
       body:{ classList:{contains:()=>false} },
       getElementById:id=>id===view.id ? view : null,

@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import {test} from 'node:test';
 
 const html = await readFile(new URL('../src/static/index.html', import.meta.url), 'utf8');
-const source = html.slice(html.indexOf('    function mergeTaskPage('), html.indexOf("    applyImageRoute('/dashboard#"));
+const source = html.slice(html.indexOf('    function mergeTaskPage('), html.lastIndexOf('    if (isWujie) {', html.indexOf('      const initialRoute = wujieSDK.navigation')));
 const ratingSource = html.slice(html.indexOf('    const pendingRatingTasks'), html.indexOf('    async function handleTaskCardAction'));
 
 function setup(extra = {}) {
@@ -25,6 +25,7 @@ function setup(extra = {}) {
         checked: true,
         classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
         focus() {},
+        querySelector: () => ({textContent:''}),
         setAttribute(k, v) { this[k] = v; },
         addEventListener(type, fn) { this[`on_${type}`] = fn; },
         showModal() { this.open = true; },
@@ -71,6 +72,8 @@ function setup(extra = {}) {
     galleryTaskKeys: new Map(),
     lastTaskStructure: '',
     detailEpoch: 0,
+    latestRuntimeEngines: [], hasWorkTotal:false,
+    isWujie: false, isLegacyIframe: true, wujieHidden: false,
     dialogCandidates: [],
     cleanupCandidates: [],
     taskSearchQuery: '',
@@ -97,6 +100,8 @@ function setup(extra = {}) {
     },
     loadCapabilities() {},
     actionModeCode: () => 'T2I',
+    parseEpochMs: value => value ? Date.parse(value) : null,
+    formatTaskDurationSlot: () => ({text:''}),
     channelDisplayName: () => 'channel',
     outputMediaLabels: () => ({}),
     updateTaskFilters() {},
@@ -345,6 +350,8 @@ test('syncBackendTasks populates artifactMediaMap from server-measured specs and
   const order = [];
   const gates = [];
   const thumbCtx = vm.createContext({
+    activeTask: null,
+    document: {getElementById: () => null, querySelectorAll: () => []},
     disposed: false,
     allTasks: Array.from({ length: 6 }, (_, i) => ({ id: `t-${i}`, title: `T${i}`, artifactId: `art-${i}` })),
     artifactBlobMap: new Map(),
@@ -411,6 +418,7 @@ test('typing debounces, resets query pages, and empty search restores normal bro
   const listeners = {}, timers = new Map(); let next = 0; const calls = [];
   const c = vm.createContext({
     inputSearch: { value: '', addEventListener: (name, fn) => { listeners[name] = fn; } },
+    document: {getElementById: () => ({textContent:''})},
     dialogCandidates: [],
     cleanupCandidates: [],
     taskSearchQuery: '', taskQueryEpoch: 0, taskSearchTimer: null, allTasks: [{ id: 'old' }], taskNextOffset: 100, taskTotal: 100,

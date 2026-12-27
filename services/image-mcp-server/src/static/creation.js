@@ -1,5 +1,16 @@
 // Application-local Wujie panel. All authority and task IDs come from the
 // scoped Studio SDK. No URL, account, project or MCP tool is provided by a form.
+async function readFixedImage(call, taskId, artifactId, index, sha256) {
+  if (!/^vfa1_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(artifactId)) throw Error('INVALID_REFERENCE')
+  const {url} = await call({action:'imageOriginal',taskId,artifactId,index,sha256})
+  if (typeof url !== 'string' || !url.startsWith('blob:'+location.origin+'/')) throw Error('INVALID_REFERENCE')
+  try {
+    const response = await fetch(url,{mode:'same-origin',redirect:'error',cache:'no-store'})
+    if (response.status !== 200) throw Error('REFERENCE_UNAVAILABLE')
+    return await response.blob()
+  } finally { URL.revokeObjectURL(url) }
+}
+
 function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   const video = false
   function setupWriting(input, counter) {
@@ -970,14 +981,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     if (/^art-[a-f0-9]{16}$/.test(artifactId)) {
       file = await blob(artifactId)
     } else {
-      if (!/^vfa1_[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(artifactId)) throw Error('INVALID_REFERENCE')
-      const {url} = await call({action:'imageOriginal',taskId,artifactId,index,sha256})
-      if (typeof url !== 'string' || !url.startsWith('blob:'+location.origin+'/')) throw Error('INVALID_REFERENCE')
-      try {
-        const response = await fetch(url,{mode:'same-origin',redirect:'error',cache:'no-store'})
-        if (response.status !== 200) throw Error('REFERENCE_UNAVAILABLE')
-        file = await response.blob()
-      } finally { URL.revokeObjectURL(url) }
+      file = await readFixedImage(call,taskId,artifactId,index,sha256)
     }
     if (!file.size || file.size !== output.bytes) throw Error('SIZE')
     const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())

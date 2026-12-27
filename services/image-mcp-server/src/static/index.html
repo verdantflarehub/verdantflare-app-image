@@ -2124,7 +2124,7 @@
               <div id="detailOutputs" aria-label="选择输出图片" hidden></div>
               <div class="result-controls">
                 <span id="inspResultStatusText">输出 01 · 已登记项目 Artifact（点击画面可滚轮无极缩放）</span>
-                <a class="btn primary" id="btnDownloadResult" download>下载原图 ↓</a>
+                <button class="btn primary" id="btnDownloadResult" type="button" disabled>下载原图 ↓</button>
               </div>
               <div class="output-meta" id="inspOutputMeta"></div>
             </div>
@@ -2963,7 +2963,7 @@
     }
 
     async function getArtifactBlobUrl(artifactId) {
-      if (!artifactId) return '';
+      if (!artifactId || artifactId.startsWith('vfa1_')) return '';
       if (artifactBlobMap.has(artifactId)) {
         return artifactBlobMap.get(artifactId);
       }
@@ -3183,7 +3183,7 @@
     }
 
     async function getArtifactThumbnailUrl(artifactId, edge = 320, priority = 'p1') {
-      if (!artifactId || disposed) return '';
+      if (!artifactId || disposed || artifactId.startsWith('vfa1_')) return '';
       const cacheKey = `${artifactId}:${edge}`;
       if (artifactThumbMap.has(cacheKey)) {
         return artifactThumbMap.get(cacheKey);
@@ -3206,6 +3206,7 @@
           previewBlobs.set(url, blob);
           return url;
         } catch (err) {
+          if (activeTask?.outputCandidates.includes(artifactId)) return '';
           console.warn(`Thumbnail ${cacheKey} load failed, falling back to content:`, err);
           return getArtifactBlobUrl(artifactId);
         }
@@ -4013,11 +4014,111 @@
       `).join('')}</div>`;
     }
 
+    // Full outputs are scoped to one inspector. Never promote a gallery thumbnail or reference cache.
+    const inspectorFiles = new Map(), inspectorReads = new Map();
+    let selectionRevision = 0;
+    function releaseInspectorFiles() {
+      selectionRevision++;
+      const dialog = document.getElementById('zoomDialog');
+      if (dialog?.open) dialog.close();
+      for (const {url} of inspectorFiles.values()) {
+        previewBlobs.delete(url);
+        URL.revokeObjectURL(url);
+      }
+      inspectorFiles.clear();
+      inspectorReads.clear();
+      const image = document.getElementById('inspResultImg');
+      image.removeAttribute('src');
+      image.hidden = true;
+      delete image.dataset.zoomImg;
+      const zoom = document.getElementById('btnZoomMain');
+      if (zoom) {
+        delete zoom.dataset.zoomImg;
+        zoom.disabled = true;
+      }
+      document.getElementById('btnDownloadResult').disabled = true;
+    }
+
+    async function visibleOutput(task, id, initial) {
+      const detail = initial || await requestApi('/api/tasks/' + encodeURIComponent(task.id));
+      if (detail.task_id !== task.id || !detail.project_id || detail.project_id !== task.project ||
+          !(detail.status === 'completed' || (detail.status === 'failed' && detail.error_code === 'partial_persistence')) ||
+          !Array.isArray(detail.outputs)) throw Error('OUTPUT_UNAVAILABLE');
+      const matches = detail.outputs.filter(o => o.artifact_id === id);
+      const slot = matches[0];
+      if (matches.length !== 1 || !Number.isSafeInteger(slot.index) || slot.index < 0 ||
+          detail.outputs.filter(o => o.index === slot.index).length !== 1 ||
+          !Number.isSafeInteger(slot.size_bytes) || slot.size_bytes < 1 || !/^[a-f0-9]{64}$/.test(slot.sha256) ||
+          !slot.media_type?.startsWith('image/')) throw Error('OUTPUT_MISMATCH');
+      return slot;
+    }
+
+    function showingOutput(task, id, epoch) {
+      return !disposed && !wujieHidden && !document.hidden && epoch === detailEpoch && activeTask?.id === task.id &&
+        activeTask.project === task.project && activeTask.outputCandidates.includes(id);
+    }
+
+    async function loadInspectorOutput(task, id, initial) {
+      const epoch = detailEpoch;
+      if (!id || !showingOutput(task, id, epoch) || inspectorFiles.has(id)) return;
+      if (inspectorReads.has(id)) return inspectorReads.get(id);
+      const read = scheduleMediaLoad(async () => {
+        if (!showingOutput(task,id,epoch)) return;
+        const slot = await visibleOutput(task,id,initial);
+        if (!showingOutput(task,id,epoch)) return;
+        const file = /^art-[a-f0-9]{16}$/.test(id)
+          ? await requestApi('/artifacts/' + id + '/content', {blob:true})
+          : await readFixedImage(body => wujieSDK.capabilities.call('image.creation',body),task.id,id,slot.index,slot.sha256);
+        if (file.size !== slot.size_bytes || file.type !== slot.media_type) throw Error('OUTPUT_MISMATCH');
+        const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+        if (Array.from(hash, b => b.toString(16).padStart(2,'0')).join('') !== slot.sha256) throw Error('OUTPUT_MISMATCH');
+        const media = await measureOutputBlob(file);
+        if (!showingOutput(task,id,epoch)) return;
+        const url = URL.createObjectURL(file);
+        inspectorFiles.set(id,{url,slot,media});
+        previewBlobs.set(url,file);
+        updateInspectorImages(activeTask);
+      }, 'p0').catch(() => {
+        if (showingOutput(task,id,epoch) && document.getElementById('detailOutputs').dataset.selected === id)
+          document.getElementById('inspStagePlaceholderText').textContent = '原图不可用，请重新打开作品。';
+      }).finally(() => {
+        if (inspectorReads.get(id) === read) inspectorReads.delete(id);
+      });
+      inspectorReads.set(id,read);
+      return read;
+    }
+
+    async function saveInspectorOutput() {
+      const task = activeTask, epoch = detailEpoch, revision = selectionRevision;
+      const id = document.getElementById('detailOutputs').dataset.selected;
+      const item = inspectorFiles.get(id);
+      if (!item || item.busy || !task || !showingOutput(task,id,epoch)) return;
+      item.busy = true;
+      const current = () => showingOutput(task,id,epoch) && selectionRevision === revision && inspectorFiles.get(id) === item;
+      try {
+        const slot = await visibleOutput(task,id);
+        if (!current()) return;
+        if (['index','sha256','size_bytes','media_type'].some(k => item.slot[k] !== slot[k])) throw Error('OUTPUT_CHANGED');
+        const link = document.createElement('a');
+        link.href = item.url;
+        link.download = task.id + (slot.index ? '-' + (slot.index + 1) : '') + '.' + (item.media.format || 'png').toLowerCase();
+        link.click();
+      } catch {
+        if (!current()) return;
+        detailEpoch++;
+        closeHostPreview();
+        releaseInspectorFiles();
+        updateInspectorImages(task);
+        document.getElementById('inspStagePlaceholderText').textContent = '无法确认原图权限或版本，未下载。';
+      } finally { item.busy = false; }
+    }
+
     function updateInspectorImages(task) {
       if (!task) return;
       const outputs = task.outputCandidates || [];
       const strip = document.getElementById('detailOutputs');
       if (strip.dataset.task !== task.id || strip.dataset.ids !== outputs.join(',')) {
+        selectionRevision++;
         strip.dataset.task = task.id;
         strip.dataset.ids = outputs.join(',');
         strip.dataset.selected = task.artifactId || outputs[0] || '';
@@ -4037,21 +4138,18 @@
             const img = new Image(); img.alt = ''; img.src = url; button.prepend(img);
           });
           button.onclick = async () => {
+            selectionRevision++;
             strip.dataset.selected = id;
             updateInspectorImages(activeTask);
-            const url = await getArtifactBlobUrl(id);
-            if (activeTask?.id !== task.id || strip.dataset.selected !== id) return;
-            updateInspectorImages(activeTask);
-            if (!url) document.getElementById('inspStagePlaceholderText').textContent = '图片读取失败，点击缩略图重试';
+            await loadInspectorOutput(activeTask,id);
           };
         });
       }
       const selected = strip.dataset.selected;
       const index = Math.max(0, outputs.indexOf(selected));
       for (const button of strip.children) button.setAttribute('aria-pressed', String(button.dataset.artifact === selected));
-      if (selected && selected !== task.artifactId) {
-        task = {...task, ...outputMediaLabels(artifactMediaMap.get(selected) || {}), img: artifactBlobMap.get(selected) || ''};
-      }
+      const loaded = inspectorFiles.get(selected);
+      task = {...task, ...outputMediaLabels(loaded?.media || artifactMediaMap.get(selected) || {}), img: loaded?.url || ''};
       renderOutputMetadata(task);
 
       const resultImg = document.getElementById("inspResultImg");
@@ -4085,10 +4183,8 @@
         resultImg.dataset.zoomLabel = `${task.title} · 输出画面`;
         if (stagePlaceholder) stagePlaceholder.hidden = true;
         if (btnDownload) {
-          btnDownload.href = task.img;
-          btnDownload.download = `${task.id}${index ? "-" + (index + 1) : ""}.${(task.formatLabel || 'png').toLowerCase()}`;
-          btnDownload.style.pointerEvents = '';
-          btnDownload.style.opacity = '';
+          btnDownload.disabled = false;
+          btnDownload.onclick = saveInspectorOutput;
         }
         if (btnZoomMain) {
           btnZoomMain.dataset.zoomImg = task.img;
@@ -4107,9 +4203,7 @@
           stagePlaceholderText.textContent = selected ? '加载画作中…' : task.phase === 'channel_queued' ? '渠道排队中…' : task.status === 'running' ? '图像生成中…' : done ? '任务未提供图像产物' : fail ? '生成失败' : '排队调度中…';
         }
         if (btnDownload) {
-          btnDownload.removeAttribute('href');
-          btnDownload.style.pointerEvents = 'none';
-          btnDownload.style.opacity = '0.5';
+          btnDownload.disabled = true;
         }
         if (btnZoomMain) {
           delete btnZoomMain.dataset.zoomImg;
@@ -4227,8 +4321,10 @@
     }
     const openInspector = async function(id, notifyStudio = true) {
       closeHostPreview();
+      if (activeTask) releaseInspectorFiles();
       const epoch = ++detailEpoch;
       const openQueryEpoch = taskQueryEpoch;
+      let initialDetail;
       let task = allTasks.find(t => t.id === id);
       if ((!task || task.receivedCount > task.outputCandidates.length) && typeof mapBackendTask === 'function') {
         if (typeof locallyHiddenTaskIds !== 'undefined' && locallyHiddenTaskIds.has(id)) return;
@@ -4244,6 +4340,7 @@
               task = existingInList;
             } else {
               const mapped = mapBackendTask(singleRes);
+              initialDetail = singleRes;
               const ov = typeof localTaskOverrides !== 'undefined' ? localTaskOverrides.get(id) : null;
               if (ov && ov.seq > reqSeq) Object.assign(mapped, ov.patch);
               if (typeof recordTaskAppliedSeq === 'function' && reqSeq > 0) recordTaskAppliedSeq(id, reqSeq);
@@ -4281,17 +4378,8 @@
 
       updateInspectorImages(task);
 
-      if (task.artifactId && !task.img) {
-        scheduleMediaLoad(() => getArtifactBlobUrl(task.artifactId), 'p0').then(url => {
-          if (url) {
-            task.img = url;
-            if (activeTask && activeTask.id === task.id) {
-              updateInspectorImages(activeTask);
-            }
-            updateCardThumb(task.id, url, task.title);
-          }
-        });
-      }
+      const selected = document.getElementById('detailOutputs').dataset.selected;
+      if (selected) void loadInspectorOutput(task,selected,initialDetail);
       // Load any reference/mask/face artifacts as 640px thumbnails at P0 priority
       const extraArtifactIds = [
         ...(task.refImageIds || []),
@@ -4323,6 +4411,7 @@
 
     const closeInspector = async function(restorePosition = true, notifyStudio = true) {
       closeHostPreview();
+      releaseInspectorFiles();
       pendingDetailId = '';
       const epoch = ++detailEpoch;
       const taskId = activeTask?.id;
@@ -5152,6 +5241,11 @@
 
     function refreshOpenInspectorTask(nextTask) {
       if (!nextTask || activeTask?.id !== nextTask.id) return;
+      if (nextTask.project !== activeTask.project || nextTask.outputCandidates?.join() !== activeTask.outputCandidates?.join()) {
+        detailEpoch++;
+        closeHostPreview();
+        releaseInspectorFiles();
+      }
       activeTask = nextTask;
       const statusLabel = { succeeded: '已完成', running: '生成中', queued: '排队中', failed: '已失败' }[nextTask.status] || nextTask.status;
       const statusEl = document.getElementById('inspStatus');
@@ -5159,15 +5253,7 @@
       const titleEl = document.getElementById('inspTitle');
       if (titleEl && nextTask.title) titleEl.textContent = nextTask.title;
       if (typeof updateInspectorImages === 'function') updateInspectorImages(activeTask);
-      if (nextTask.artifactId && !nextTask.img && typeof scheduleMediaLoad === 'function' && typeof getArtifactBlobUrl === 'function') {
-        scheduleMediaLoad(() => getArtifactBlobUrl(nextTask.artifactId), 'p0').then(url => {
-          if (url && !disposed && activeTask?.id === nextTask.id) {
-            nextTask.img = url;
-            if (typeof updateInspectorImages === 'function') updateInspectorImages(activeTask);
-            if (typeof updateCardThumb === 'function') updateCardThumb(nextTask.id, url, nextTask.title);
-          }
-        });
-      }
+      if (nextTask.artifactId) void loadInspectorOutput(nextTask,document.getElementById('detailOutputs').dataset.selected);
     }
 
     async function runSingleTaskReconcile(id) {
@@ -5929,6 +6015,7 @@
         const nextNsfw = Boolean(prefs?.includeNsfw);
         if (nextNsfw !== hostIncludeNsfw) {
           hostIncludeNsfw = nextNsfw;
+          if (activeTask) void openInspector(activeTask.id,false);
           void syncBackendTasks(false, true, true);
         }
       });
@@ -5947,6 +6034,7 @@
     }, 5000);
     function disposeDashboardResources() {
       if (disposed) return;
+      releaseInspectorFiles();
       closeHostPreview(); previewFocus.clear(); previewBlobs.clear();
       creator?.hide(true);
       disposed = true; resetTaskQueryTransientState(); clearTimeout(taskActionStatusTimer); clearTimeout(taskSearchTimer); taskPageObserver?.disconnect(); cardThumbObserver?.disconnect(); clearInterval(taskPoll); if (liveDurationTimer) { clearInterval(liveDurationTimer); liveDurationTimer = null; } hostResizeObserver?.disconnect();
@@ -5966,11 +6054,15 @@
       stopWujieLife = wujieSDK.lifecycle?.subscribe?.(ev => {
         if (ev === 'hidden') {
           wujieHidden = true;
+          detailEpoch++;
+          if (activeTask) releaseInspectorFiles();
           syncLiveDurationTimer();
           creator?.hide(true);
           closeHostPreview();
         } else if (ev === 'active') {
+          const resumeDetail = wujieHidden && (pendingDetailId || activeTask?.id);
           wujieHidden = false;
+          if (resumeDetail && !document.hidden) void openInspector(resumeDetail,false);
           syncLiveDurationTimer();
           if (document.getElementById('view-studio').classList.contains('active')) creator?.show();
           window.notifyHostHeight?.();
@@ -5982,7 +6074,14 @@
     }
     document.addEventListener('visibilitychange', () => {
       syncLiveDurationTimer();
-      if (!document.hidden && !wujieHidden) syncBackendTasks();
+      if (document.hidden) {
+        detailEpoch++;
+        if (activeTask) releaseInspectorFiles();
+      } else if (!wujieHidden && !disposed) {
+        const resumeDetail = pendingDetailId || activeTask?.id;
+        if (resumeDetail) void openInspector(resumeDetail,false);
+        syncBackendTasks();
+      }
     });
     window.addEventListener('pagehide', disposeDashboardResources);
   </script>
