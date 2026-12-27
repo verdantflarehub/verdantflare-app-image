@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from unittest.mock import Mock, patch
 
 from src import server
@@ -42,9 +43,16 @@ def test_local_operator_budget_specs():
           patch.object(server.queue_manager, "enqueue") as enqueue):
         def check(tool, source, expected, **args):
             quote = call(tool, project_id="p", **args)
-            assert quote["status"] == "unknown" and quote["reason"] == "rate_unknown"
+            assert quote["status"] == "free" and quote["reason"] is None and quote["items"] == []
+            env = {"image-moss": "IMAGEMOSS_OPERATOR_MCP_URL", "image-sr": "IMAGESR_OPERATOR_MCP_URL",
+                   "image-face-fusion": "FACEFUSION_OPERATOR_MCP_URL"}[source]
+            with patch.dict(os.environ, {env: "https://outside.invalid/mcp"}):
+                external = call(tool, project_id="p", **args)
+                assert external["status"] == "unknown" and external["reason"] == "rate_unknown"
+                assert external["items"] == [dict(source=source, amount=None, unit=None)]
+            with patch.dict(os.environ, {env: f"http://{source}-control.verdantflare-app.svc.cluster.local:8080/mcp"}):
+                assert call(tool, project_id="p", **args)["status"] == "free"
             assert quote["points"] is None and quote["basis"]["count"] == 1
-            assert quote["items"] == [dict(source=source, amount=None, unit=None)]
             assert expected.items() <= quote["basis"].items()
             assert all(s not in json.dumps(quote) for s in (src, target, "private"))
             return quote["basis"]

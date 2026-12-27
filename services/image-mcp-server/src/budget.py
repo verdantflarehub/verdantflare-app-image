@@ -1,6 +1,7 @@
 """Read-only Image cost estimates. Never download or upload media for pricing."""
 from datetime import datetime, timezone
 import json
+import os
 import re
 
 from jsonschema import Draft202012Validator
@@ -90,7 +91,26 @@ def input_pixels(root, project, source):
     return None
 
 
-def estimate(tool, args, schema, authorize, infer, default_model, channel_for, comfyui_quote=None, *, artifact_root=None):
+def internal_gpu(engine, queue):
+    # An operator URL takes precedence over a direct worker, just as in submission.
+    app, key, port = {
+        "moss-image": ("image-moss", "IMAGEMOSS_OPERATOR_MCP_URL", 8000),
+        "image-sr": ("image-sr", "IMAGESR_OPERATOR_MCP_URL", 8080),
+        "faceswap": ("image-face-fusion", "FACEFUSION_OPERATOR_MCP_URL", 8000),
+    }[engine]
+    operator = os.environ.get(key, "").strip()
+    if operator:
+        return operator in (f"http://{app}-control:8080/mcp",
+                            f"http://{app}-control.verdantflare-app.svc.cluster.local:8080/mcp")
+    if engine == "faceswap":
+        origin = os.environ.get("IMAGE_FACE_FUSION_API_URL", "http://image-face-fusion:8000").rstrip("/")
+    else:
+        provider = getattr(queue, "sr_provider" if engine == "image-sr" else "moss_provider", None)
+        origin = getattr(provider, "base_url", None)
+    return origin in (f"http://{app}:{port}", f"http://{app}.verdantflare-app.svc.cluster.local:{port}")
+
+
+def estimate(tool, args, schema, authorize, infer, default_model, channel_for, comfyui_quote=None, *, artifact_root=None, queue=None):
     if not schema or tool == "image.budget":
         return {"error": {"code": "tool_not_found"}}
     error = obsolete(args)
@@ -217,6 +237,8 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             if "width" in args or "height" in args:
                 basis.pop("aspect_ratio", None)
                 basis.pop("resolution", None)
+        if internal_gpu(engine, queue):
+            result.update(status="free", items=[], reason=None)
         return result
     if engine == "comfyui" and comfyui_quote:
         try:

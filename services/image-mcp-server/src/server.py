@@ -842,7 +842,7 @@ async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolRe
         _infer_engine_from_model, _default_model, _channel_for_engine,
         lambda params, project: queue_manager.comfyui_provider.quote(
             params, project, queue_manager.artifacts, quote_access),
-        artifact_root=artifacts.root_dir)
+        artifact_root=artifacts.root_dir, queue=queue_manager)
     return _result(result, is_error="error" in result)
 
 
