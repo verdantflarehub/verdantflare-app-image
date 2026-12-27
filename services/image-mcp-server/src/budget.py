@@ -149,10 +149,8 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
             return result
         row = rows[0]
         for key, value in spec.items():
-            if source == "google-flow" and key not in row:
-                return result
-            if key in row and (not isinstance(row[key], list)
-                               or not any(type(v) is type(value) and v == value for v in row[key])):
+            choices = row.get(key)
+            if not isinstance(choices, list) or not any(type(x) is type(value) and x == value for x in choices):
                 return result
         quote = read(request)
     except ChannelUnavailable:
@@ -330,14 +328,23 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             return invalid("parameters")
         return workflow_quote(result, workflow, quote)
     if engine in {"codex", "gemini", "grok"}:
-        if engine == "codex":
-            # Masked edits use the same channel action as other edits.
-            if action == "inpaint":
+        if engine in {"codex", "gemini"}:
+            # The channel submission deduplicates the source and all reference aliases.
+            if spec_only:
+                image_count = reference_count + 1
+            else:
+                ids = [args.get("source_artifact_id"), *(args.get("reference_artifact_ids") or []),
+                       *(args.get("reference_images") or [])]
+                image_count = len({value for value in ids if value})
+            if image_count or action == "inpaint":
                 action = "edit"
-            spec = dict(quality=basis["quality"], reference_count=reference_count + int(action == "edit"))
+            basis["channel_operation"] = "image." + action
+            basis["reference_count"] = image_count - int(tool in {"image.edit", "image.inpaint"})
+        if engine == "codex":
+            spec = dict(quality=basis["quality"], reference_count=image_count)
         elif engine == "gemini":
-            spec = dict(resolution=basis.get("resolution", "1k").lower(),
-                        reference_count=reference_count + int(action == "edit"))
+            basis.setdefault("resolution", "2k")
+            spec = dict(resolution=basis["resolution"].lower(), reference_count=image_count)
             if "aspect_ratio" in basis:
                 spec["aspect_ratio"] = basis["aspect_ratio"]
         else:

@@ -81,7 +81,16 @@ def test_local_operator_budget_specs():
 def rate_channel(channel, source, model, unit):
     def reply(method, path, org, data, **kw):
         if data["action"] == "list":
-            return dict(source=source, models=[dict(model_id=model, operation=data["operation"], unit=unit)])
+            row = dict(model_id=model, operation=data["operation"], unit=unit)
+            if source in ("chatgpt", "google"):
+                row["reference_count"] = [0] if data["operation"] == "image.generate" else list(range(1, 13))
+            if source == "chatgpt":
+                row["quality"] = ["high", "auto"]
+            if source in ("google", "grok"):
+                row.update(resolution=["1k", "2k"], aspect_ratio=["16:9"])
+            if source in ("midjourney", "apimart"):
+                row.update(speed=["relax", "fast", "turbo"], stealth=[False, True])
+            return dict(source=source, models=[row])
         result = dict(source=source, model_id=model, operation=data["operation"], count=data["count"],
                       status="estimated", reason=None, unit=unit)
         result.update(channel._request.return_value)
@@ -147,6 +156,32 @@ def test_member_group_uses_number_of_calls_without_assuming_dollars():
         channel._request.return_value = dict(unit="USD", amount="1", count=1)
         assert call("image.create_set", project_id="p", prompts=["abc", "def"])["status"] == "unknown"
         channel.submit.assert_not_called()
+
+
+def test_reference_creation_uses_edit_price_and_counts_each_input_once():
+    from src.providers.gemini import DEFAULT_GEMINI_MODEL
+    ref = "vfa1_01990000-0000-7000-8000-000000000001"
+    for engine, source, model in [("codex", "chatgpt", server.DEFAULT_IMAGE_MODEL),
+                                  ("gemini", "google", DEFAULT_GEMINI_MODEL)]:
+        channel = Mock()
+        rate_channel(channel, source, model, "USD")
+        channel._request.return_value = dict(amount="0.002")
+        with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+              patch.object(server.queue_manager, source + "_channel", channel),
+              patch.object(server.artifacts, "get", side_effect=AssertionError("media read"))):
+            args = dict(engine=engine, project_id="p", prompt="private", reference_artifact_ids=[ref, ref])
+            for tool, extra in [("image.create", {}), ("image.edit", {"source_artifact_id": ref})]:
+                channel._request.reset_mock()
+                result = call(tool, **args, **extra)
+                requests = [c.args[3] for c in channel._request.call_args_list]
+                assert [q["action"] for q in requests] == ["list", "quote"]
+                assert all(q["operation"] == "image.edit" for q in requests)
+                assert requests[1]["spec"]["reference_count"] == 1
+                if source == "google":
+                    assert requests[1]["spec"]["resolution"] == "2k"
+                assert result["items"][0]["amount"] == "0.002"
+                assert ref not in str(requests) and "private" not in str(requests)
+            channel.submit.assert_not_called()
 
 
 def test_proxy_usd_by_speed():
