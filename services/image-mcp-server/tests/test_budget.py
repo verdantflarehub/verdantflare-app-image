@@ -78,6 +78,17 @@ def test_local_operator_budget_specs():
         enqueue.assert_not_called()
 
 
+def rate_channel(channel, source, model, unit):
+    def reply(method, path, org, data, **kw):
+        if data["action"] == "list":
+            return dict(source=source, models=[dict(model_id=model, operation=data["operation"], unit=unit)])
+        result = dict(source=source, model_id=model, operation=data["operation"], count=data["count"],
+                      status="estimated", reason=None, unit=unit)
+        result.update(channel._request.return_value)
+        return result
+    channel._request.side_effect = reply
+
+
 def test_read_only_midjourney_budget():
     channel = Mock()
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
@@ -85,14 +96,16 @@ def test_read_only_midjourney_budget():
           patch.object(server.tasks, "create") as create,
           patch.object(server.queue_manager, "enqueue") as enqueue):
         for speed, amount in [("relax", "0"), ("fast", None), ("turbo", "2.75")]:
-            channel._request.return_value = dict(unit="gpu_minutes", speed=speed, amount=amount)
+            rate_channel(channel, "midjourney", "midjourney-v9", "gpu_minutes")
+            channel._request.return_value = dict(amount=amount, status="unknown" if amount is None else "estimated",
+                                                 reason="estimate_unavailable" if amount is None else None)
             result = call("image.create", engine="midjourney", project_id="p", prompt="secret", speed=speed)
             assert result["status"] == ("estimated" if amount is not None else "unknown")
             assert result["points"] is None
             assert result["items"] == [dict(source="midjourney", unit="gpu_minutes", amount=amount)]
             assert "secret" not in json.dumps(result)
             channel._request.assert_called_with("POST", "/v1/budget", "org", {
-                "model_id": "midjourney-v9", "capability_id": "mj.v9.generate", "speed": speed}, timeout=3)
+                "model_id": "midjourney-v9", "operation": "image.generate", "action": "quote", "count": 1, "spec": {"speed": speed}}, timeout=3)
         channel._request.side_effect = ChannelUnavailable("offline")
         result = call("image.create", engine="midjourney", project_id="p", prompt="secret")
         assert result["status"] == "unknown"
@@ -116,26 +129,36 @@ def test_proxy_set_and_free():
 
 def test_member_group_uses_number_of_calls_without_assuming_dollars():
     channel = Mock()
-    channel._request.return_value = dict(count=2, unit=None, amount=None, reason="membership_rate_unknown")
+    rate_channel(channel, "chatgpt", server.DEFAULT_IMAGE_MODEL, None)
+    channel._request.return_value = dict(status="unknown", count=2, unit=None, amount=None,
+                                         reason="membership_rate_unknown")
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
           patch.object(server.queue_manager, "chatgpt_channel", channel)):
         result = call("image.create_set", project_id="p", prompts=["abc", "def"])
         assert result["items"] == [dict(source="chatgpt", unit=None, amount=None)]
         assert result["reason"] == "membership_rate_unknown"
-        channel._request.assert_called_once_with("POST", "/v1/budget", "org", {
-            "model_id": server.DEFAULT_IMAGE_MODEL, "count": 2, "action": "generate"}, timeout=3)
+        channel._request.assert_called_with("POST", "/v1/budget", "org", {
+            "model_id": server.DEFAULT_IMAGE_MODEL, "count": 2, "action": "quote",
+            "operation": "image.generate", "spec": {"quality": "high", "reference_count": 0}}, timeout=3)
+        for unit in ("requests", "credits", "USD"):
+            channel._request.return_value = dict(unit=unit, amount="1.25")
+            priced = call("image.create_set", project_id="p", prompts=["abc", "def"])
+            assert priced["items"] == [dict(source="chatgpt", unit=unit, amount="1.25")]
+        channel._request.return_value = dict(unit="USD", amount="1", count=1)
+        assert call("image.create_set", project_id="p", prompts=["abc", "def"])["status"] == "unknown"
         channel.submit.assert_not_called()
 
 
 def test_proxy_usd_by_speed():
     channel = Mock()
-    channel._request.return_value = dict(unit="USD", amount="0.112", count=1, speed="turbo")
+    rate_channel(channel, "apimart", "midjourney-v9", "USD")
+    channel._request.return_value = dict(amount="0.112")
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
           patch.object(server.queue_manager, "apimart_channel", channel)):
         result = call("image.create", model="midjourney-v9", project_id="p", prompt="secret", speed="turbo")
         assert result["items"] == [dict(source="apimart", unit="USD", amount="0.112")]
-        channel._request.assert_called_once_with("POST", "/v1/budget", "org", {
-            "model_id": "midjourney-v9", "count": 1, "speed": "turbo", "action": "generate"}, timeout=3)
+        channel._request.assert_called_with("POST", "/v1/budget", "org", {
+            "model_id": "midjourney-v9", "count": 1, "spec": {"speed": "turbo"}, "operation": "image.generate", "action": "quote"}, timeout=3)
 
 
 def test_budget_failures():
@@ -167,6 +190,7 @@ def test_google_partial_keeps_unknown_input_cost():
                  status="partial", count=1, amount=None, unit="USD", reason="input_and_text_usage_unknown",
                  items=[dict(unit="USD", amount="0.0504")])
     channel._request.return_value = quote
+    rate_channel(channel, "google", DEFAULT_GEMINI_MODEL, "USD")
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
           patch.object(server.queue_manager, "google_channel", channel)):
         args = dict(engine="gemini", model=DEFAULT_GEMINI_MODEL, project_id="p", prompt="secret")
@@ -180,15 +204,10 @@ def test_google_partial_keeps_unknown_input_cost():
 def test_image_rates_do_not_forward_media_or_prompt():
     for engine, name in [("gemini", "google_channel"), ("grok", "grok_channel")]:
         channel = Mock()
-        channel._request.return_value = dict(amount=None, unit="USD", reason="rate_unknown", count=1)
-        def reply(method, path, org, data, **kw):
-            if data["action"] == "list":
-                return dict(source="grok", models=[dict(model_id=channel.model,
-                            operation=data["operation"], unit="USD")])
-            return dict(channel._request.return_value, source="google" if engine == "gemini" else "grok",
-                        operation=data["operation"], model_id=data["model_id"], status="unknown")
-        channel.model = "grok-imagine-image-2.0"
-        channel._request.side_effect = reply
+        from src.providers.gemini import DEFAULT_GEMINI_MODEL
+        rate_channel(channel, "google" if engine == "gemini" else "grok",
+                     DEFAULT_GEMINI_MODEL if engine == "gemini" else "grok-imagine-image-2.0", "USD")
+        channel._request.return_value = dict(amount=None, reason="rate_unknown", status="unknown")
         with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
               patch.object(server.queue_manager, name, channel)):
             result = call("image.create", engine=engine, project_id="p", prompt="secret")
@@ -198,7 +217,7 @@ def test_image_rates_do_not_forward_media_or_prompt():
                 spec["reference_count"] = 0
             payload = dict(action="quote", operation="image.generate", model_id=result["basis"]["model"],
                            count=1, spec=spec)
-            assert channel._request.call_count == (2 if engine == "grok" else 1)
+            assert channel._request.call_count == 2
             channel._request.assert_called_with("POST", "/v1/budget", "org", payload, timeout=3)
             channel.submit.assert_not_called()
 
@@ -269,10 +288,8 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
     for engine, model, attr in (("gemini", DEFAULT_GEMINI_MODEL, "google_channel"),
                                 ("codex", DEFAULT_IMAGE_MODEL, "chatgpt_channel")):
         channel = Mock()
-        channel._request.return_value = dict(amount="0.02", unit="USD", count=1)
-        if engine == "gemini":
-            channel._request.return_value.update(source="google", operation="image.edit", model_id=model,
-                                                 status="estimated", reason=None)
+        rate_channel(channel, "google" if engine == "gemini" else "chatgpt", model, "USD")
+        channel._request.return_value = dict(amount="0.02")
         with (patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth,
               patch.object(server.queue_manager, attr, channel),
               patch.object(server.tasks, "create") as create,
@@ -286,7 +303,7 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
                 assert result["basis"] == full["basis"]
                 assert result["status"] == "estimated" and result["items"] == full["items"]
                 assert channel._request.call_args == expected
-            assert channel._request.call_count == 8
+            assert channel._request.call_count == 16
             auth.assert_called_with(server.authority_client, "p", None, require_write=True, quote=True)
             for bad in [True, 0, 5, None, 2.0, "1"]:
                 assert "error" in call("image.edit", **args, reference_count=bad)
@@ -295,7 +312,7 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
                 assert "error" in call("image.edit", **(args | change), reference_count=1)
             auth.side_effect = ValueError("denied")
             assert call("image.edit", **args, reference_count=1)["error"]["code"] == "project_access_denied"
-            assert channel._request.call_count == 8
+            assert channel._request.call_count == 16
             create.assert_not_called()
             channel.submit.assert_not_called()
     edit = next(t for t in server.IMAGE_TOOLS_SCHEMA if t["name"] == "image.edit")

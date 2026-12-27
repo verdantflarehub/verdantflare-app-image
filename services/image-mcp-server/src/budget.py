@@ -116,6 +116,66 @@ def internal_gpu(engine, queue):
     return origin in (f"http://{app}:{port}", f"http://{app}.verdantflare-app.svc.cluster.local:{port}")
 
 
+def channel_quote(result, channel, actor, model, operation, spec):
+    """Read a scoped catalog, then accept only a matching whole-order receipt."""
+    if channel is None:
+        return result
+    item = result["items"][0]
+    source = item["source"]
+    allowed = ("requests", "credits", "USD", None) if source == "chatgpt" else (item["unit"],)
+    request = dict(action="quote", operation=operation, model_id=model,
+                   count=result["basis"]["count"], spec=spec)
+
+    def read(data):
+        return channel._request("POST", "/v1/budget", actor["organization_id"], data, timeout=3)
+
+    try:
+        catalog = read(dict(action="list", operation=operation))
+        if not isinstance(catalog, dict) or catalog.get("source") != source or not isinstance(catalog.get("models"), list):
+            return result
+        rows = [row for row in catalog["models"] if isinstance(row, dict)
+                and row.get("model_id") == model and row.get("operation") == operation]
+        if len(rows) != 1 or "unit" not in rows[0] or rows[0]["unit"] not in allowed:
+            return result
+        row = rows[0]
+        for key, value in spec.items():
+            if key in row and (not isinstance(row[key], list) or value not in row[key]):
+                return result
+        quote = read(request)
+    except ChannelUnavailable:
+        return result
+    if (not isinstance(quote, dict) or quote.get("source") != source or type(quote.get("count")) is not int
+            or any(quote.get(key) != request[key] for key in ("model_id", "operation", "count"))
+            or not {"unit", "amount", "reason"} <= quote.keys() or quote["unit"] not in allowed
+            or row["unit"] is not None and quote["unit"] != row["unit"]):
+        return result
+    unit, status, reason = quote["unit"], quote.get("status"), quote["reason"]
+
+    def valid_amount(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value)
+
+    if status == "estimated":
+        if unit and reason is None and "items" not in quote and valid_amount(quote["amount"]):
+            item.update(unit=unit, amount=quote["amount"])
+            result.update(status=status, reason=None)
+    elif (status in ("unknown", "partial") and quote["amount"] is None
+          and isinstance(reason, str) and re.fullmatch("[a-z][a-z0-9_]*", reason)):
+        if status == "partial":
+            parts = quote.get("items")
+            if (not isinstance(parts, list) or not parts or any(
+                    not isinstance(part, dict) or not part.get("unit") or part["unit"] not in allowed
+                    or not valid_amount(part.get("amount")) for part in parts)):
+                return result
+            if len({part["unit"] for part in parts}) != len(parts):
+                return result
+            result["items"][:0] = [dict(source=source, unit=part["unit"], amount=part["amount"]) for part in parts]
+        elif "items" in quote:
+            return result
+        item.update(unit=unit)
+        result.update(status=status, reason=reason)
+    return result
+
+
 def estimate(tool, args, schema, authorize, infer, default_model, channel_for, comfyui_quote=None, *, artifact_root=None, queue=None):
     if not schema or tool == "image.budget":
         return {"error": {"code": "tool_not_found"}}
@@ -258,71 +318,24 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         return workflow_quote(result, workflow, quote)
     if engine in {"codex", "gemini", "grok"}:
         if engine == "codex":
-            payload = {"model_id": model, "action": action, "count": basis["count"]}
+            # Masked edits use the same channel action as other edits.
+            if action == "inpaint":
+                action = "edit"
+            spec = dict(quality=basis["quality"], reference_count=reference_count + int(action == "edit"))
         elif engine == "gemini":
-            if action not in {"generate", "edit"}:
-                return result
-            spec = {"resolution": basis.get("resolution", "1k").lower(),
-                    "reference_count": reference_count + int(action == "edit")}
+            spec = dict(resolution=basis.get("resolution", "1k").lower(),
+                        reference_count=reference_count + int(action == "edit"))
             if "aspect_ratio" in basis:
                 spec["aspect_ratio"] = basis["aspect_ratio"]
-            payload = dict(action="quote", operation="image." + action, model_id=model,
-                           count=basis["count"], spec=spec)
         else:
-            if action not in {"generate", "edit"} or reference_count:
+            if reference_count:
                 return invalid("reference_artifact_ids")
             spec = {"resolution": basis.get("resolution", "2k")}
             if action == "generate":
                 spec["aspect_ratio"] = basis["aspect_ratio"]
-            payload = dict(action="quote", operation="image." + action, model_id=model,
-                           count=basis["count"], spec=spec)
-        channel = channel_for(engine)
-        if channel is None:
+        if action not in {"generate", "edit"}:
             return result
-        try:
-            if engine == "grok":
-                catalog = channel._request("POST", "/v1/budget", actor["organization_id"],
-                                           dict(action="list", operation=payload["operation"]), timeout=3)
-                rows = catalog.get("models") if isinstance(catalog, dict) else None
-                if (not isinstance(rows, list) or catalog.get("source") != source or not any(
-                        isinstance(row, dict) and row.get("model_id") == model and row.get("unit") == unit
-                        and row.get("operation") == payload["operation"] for row in rows)):
-                    return result
-            quote = channel._request("POST", "/v1/budget", actor["organization_id"], payload, timeout=3)
-        except ChannelUnavailable:
-            return result
-        if engine in {"gemini", "grok"}:
-            if (not isinstance(quote, dict) or quote.get("source") != source or quote.get("unit") != unit
-                    or type(quote.get("count")) is not int or "amount" not in quote or "reason" not in quote
-                    or any(quote.get(k) != payload[k] for k in ("model_id", "operation", "count"))):
-                return result
-            status, reason = quote.get("status"), quote["reason"]
-            if status in ("unknown", "partial"):
-                if quote["amount"] is not None or not isinstance(reason, str) or not re.fullmatch("[a-z][a-z0-9_]*", reason):
-                    return result
-                if status == "partial":
-                    parts = quote.get("items")
-                    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
-                        return result
-                    subtotal = parts[0].get("amount")
-                    if parts[0].get("unit") != unit or not isinstance(subtotal, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", subtotal):
-                        return result
-                    result["items"].insert(0, dict(source=source, unit=unit, amount=subtotal))
-                    result["status"] = "partial"
-                result["reason"] = reason
-                return result
-            if status != "estimated" or reason is not None or "items" in quote:
-                return result
-        if quote.get("count") != basis["count"]:
-            return result
-        if quote.get("reason") in ("membership_rate_unknown", "rate_unknown"):
-            result["reason"] = quote["reason"]
-        amount = quote.get("amount")
-        allowed_units = ("requests", "credits", "USD") if engine == "codex" else ("USD",)
-        if (quote.get("unit") in allowed_units and isinstance(amount, str)
-                and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount)):
-            item.update(unit=quote["unit"], amount=amount)
-            result.update(status="estimated", reason=None)
+        return channel_quote(result, channel_for(engine), actor, model, "image." + action, spec)
     if engine == "google-flow":
         params = {k: v for k, v in args.items() if k not in {
             "project_id", "idempotency_key", "engine", "wait_seconds"}}
@@ -362,30 +375,8 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         except ValueError:
             return invalid("parameters")
         basis["model"] = spec["model"]
-        payload = {"model_id": spec["model"]}
-        if engine == "midjourney":
-            payload["capability_id"] = spec["capability_id"]
-        else:
-            payload.update(count=basis["count"], action=action)
-        for key in (("speed", "stealth") if engine == "midjourney" else ("speed",)):
-            if key in spec:
-                payload[key] = basis[key] = spec[key]
-        if channel is None:
-            return result
-        try:
-            quote = channel._request("POST", "/v1/budget", actor["organization_id"], payload, timeout=3)
-        except ChannelUnavailable:
-            return result
-        if engine == "apimart" and quote.get("count") != basis["count"]:
-            return result
-        speed = quote.get("speed")
-        if quote.get("unit") != unit or speed not in ("relax", "fast", "turbo"):
-            return result
-        if "speed" in payload and speed != payload["speed"]:
-            return result
-        basis["speed"] = speed
-        amount = quote.get("amount")
-        if isinstance(amount, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount):
-            item["amount"] = amount
-            result.update(status="estimated", reason=None)
+        fields = ("speed", "stealth") if engine == "midjourney" else ("speed",)
+        pricing = {key: spec[key] for key in fields if key in spec}
+        basis.update(pricing)
+        return channel_quote(result, channel, actor, spec["model"], "image." + action, pricing)
     return result
