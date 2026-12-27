@@ -976,7 +976,12 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   }
   async function showResults(serial, entry, expectedSha) {
     const taskId = current.taskId
-    const read = () => call(intent ? {action:'result',intentId:intent} : {action:'imageResult',taskId})
+    const intentId = intent
+    const read = async () => {
+      const result = await call(intentId ? {action:'result',intentId} : {action:'imageResult',taskId})
+      if (result.taskId !== taskId || !Array.isArray(result.outputs)) throw Error('RESULT_MISMATCH')
+      return result
+    }
     const meta = entry || preview?.(taskId)
     heading('作品 · '+taskId.slice(-8))
     meta?.then(row=>{
@@ -1023,6 +1028,34 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     await collect(data.outputs)
     if (serial !== seq || !active) return
     if (!files.length) throw Error('EMPTY_RESULT')
+    function downloadButton(label, item, dialog) {
+      const currentSelection = () => active && serial === seq && original === item &&
+        button.isConnected && (!dialog || dialog.open)
+      const button = btn(label, async () => {
+        if (button.disabled || !currentSelection()) return
+        button.disabled = true
+        try {
+          const latest = await read()
+          if (!currentSelection()) return
+          const expected = item.output
+          const matching = latest.outputs.filter(o => o.index === expected.index || o.artifactId === expected.artifactId)
+          const output = matching[0]
+          if (matching.length !== 1 || output.index !== expected.index || output.artifactId !== expected.artifactId ||
+              output.sha256 !== expected.sha256 || output.bytes !== item.file.size) throw Error('RESULT_CHANGED')
+          const link = node('a')
+          link.href = item.url
+          link.download = output.artifactId + '.' + (item.file.type.split('/')[1] || 'png')
+          link.click()
+        } catch {
+          if (!currentSelection()) return
+          dialog?.close()
+          clear()
+          message('未下载','无法确认原图权限或版本，请重新打开作品。')
+          check()
+        } finally { button.disabled = false }
+      })
+      return button
+    }
     const select = index => {
       original = files[index]
       const media = node('img')
@@ -1032,9 +1065,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       media.src = original.url
       stage.replaceChildren(media)
       stage.classList.remove('cr-live')
-      const link = node('a','下载原图')
-      link.href = original.url
-      link.download = original.output.artifactId + '.' + (original.file.type.split('/')[1] || 'png')
+      const link = downloadButton('下载原图',original)
       bar.replaceChildren(status,link,btn('查看详情',()=>detail(taskId)))
       if (missing.size) {
         const b = btn('重读 #'+Array.from(missing,n=>n+1).join('、#'),retry)
@@ -1076,8 +1107,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         if (info?.path==='moss-image' && data.outputs.length===1) {
           dialog.append(node('p','在 Video MCP 添加参考图时，打开「图片历史」，选择「图片 · '+taskId.slice(-8)+'」。历史仅显示最近的 MOSS 单图。'))
         }
-        const download=link.cloneNode(false)
-        download.textContent='下载原图 #'+number(index)
+        const download=downloadButton('下载原图 #'+number(index),item,dialog)
         const row=node('div','','cr-row')
         row.append(download,btn('返回',()=>dialog.close()))
         dialog.append(node('p','当前不能自动带图。也可下载这张原图，在 Video MCP 的「添加参考图 → 本地上传」中使用。'),row)

@@ -5,6 +5,7 @@ test('global preview sends authorized bytes and closes on navigation; stale read
  const focus={isConnected:true,focus(){focused++}};
  const parent={postMessage(data){message=data}};
  const context={isEmbedded:true,parent,viewEpoch:'1',hostOrigin:'https://studio.example',disposed:false,activeTask:{id:'task'},previewBlobs:new Map(),setTimeout,clearTimeout,document:{activeElement:focus,hidden:false,addEventListener(){},getElementById(){return {addEventListener(){}}}},window:{addEventListener(type,fn){if(type==='message')listener=fn}}};
+ Object.assign(context,{isLegacyIframe:true,isWujie:false,wujieHidden:false});
  vm.createContext(context);vm.runInContext(html.slice(html.indexOf('    let previewRevision ='),html.indexOf('    /* Cursor-Invariant Affine Zoom Lightbox')),context);
  context.previewBlobs.set('blob:img',new Blob(['image'],{type:'image/png'}));const pending=context.openHostPreview('blob:img','Result');await new Promise(setImmediate);
  assert.equal(message.type,'media-preview');assert.equal(new TextDecoder().decode(message.bytes),'image');
