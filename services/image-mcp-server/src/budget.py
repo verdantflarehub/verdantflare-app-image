@@ -33,6 +33,8 @@ def workflow_quote(result, workflow, quote):
     """Accept only a single pinned invocation. Never copy raw provider metadata."""
     basis = quote.get("basis") if isinstance(quote, dict) else None
     if (not isinstance(basis, dict) or quote.get("tool") != "api.invoke"
+            or basis.get("operation") != "api.invoke"
+            or type(basis.get("count")) is not int or basis["count"] != 1
             or basis.get("output_modality") != "image"
             or any(basis.get(k) != workflow[k] for k in ("endpoint_slug", "version"))):
         return result
@@ -47,27 +49,33 @@ def workflow_quote(result, workflow, quote):
         if type(basis.get(key)) is int:
             details[key] = basis[key]
     result["basis"]["workflow"] = details
-    if (basis.get("local_only") is True and basis.get("operation") == "api.invoke"
-            and basis.get("count") == 1 and type(basis["count"]) is int
-            and quote.get("status") == "free" and quote.get("items") == []
-            and quote.get("points", False) is None and quote.get("reason", False) is None):
-        result.update(status="free", items=[], points=None, reason=None)
+    items = quote.get("items")
+    if basis.get("local_only") is True:
+        if (quote.get("status") == "free" and items == []
+                and quote.get("points", False) is None and quote.get("reason", False) is None):
+            result.update(status="free", items=[], points=None, reason=None)
         return result
-    items, points = quote.get("items"), quote.get("points")
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
         return result
     item = items[0]
     amount, unit = item.get("amount"), item.get("unit")
     if (item.get("source") != "comfyui" or "amount" not in item
-            or any(x is not None and (not isinstance(x, str) or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", x))
-                   for x in (amount, points))
+            or (amount is not None and (not isinstance(amount, str)
+                                        or not re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", amount)))
             or (unit is not None and (not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,40}", unit)))
             or (amount is not None and not unit)):
         return result
     status = "estimated" if amount is not None else "unknown"
-    if quote.get("status") == status:
-        result.update(status=status, items=[dict(source="comfyui", amount=amount, unit=unit)],
-                      points=points, reason=None if amount is not None else "rate_unknown")
+    reason = quote.get("reason")
+    if quote.get("status") != status or (amount is not None and reason is not None):
+        return result
+    if status == "unknown" and reason not in (
+        "worker_image_digest_unknown", "worker_image_digest_mismatch", "workflow_source_unverified",
+    ):
+        reason = "rate_unknown"
+    # Only platform pricing can assign points. Keep the provider's native unit.
+    result.update(status=status, items=[dict(source="comfyui", amount=amount, unit=unit)],
+                  points=None, reason=reason)
     return result
 
 

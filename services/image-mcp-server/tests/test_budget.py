@@ -259,7 +259,8 @@ def test_pinned_workflow_budget():
     params = dict(prompt="private")
     quote = dict(tool="api.invoke", status="unknown", points=None,
                  items=[dict(source="comfyui", unit=None, amount=None)],
-                 basis=dict(**entry, output_modality="image", specifications=[dict(steps=12, prompt="private")]))
+                 basis=dict(**entry, operation="api.invoke", count=1,
+                            output_modality="image", specifications=[dict(steps=12, prompt="private")]))
     adapter = server.queue_manager.comfyui_provider
     normalized = dict(comfyui_authority=dict(organization_id="org", user_id="u", caller_verified=True),
                       comfyui_workflow=dict(**entry, resolved_params=params))
@@ -277,6 +278,11 @@ def test_pinned_workflow_budget():
         assert result["basis"]["workflow"]["specifications"] == [{"steps": 12}]
         assert result["status"] == "unknown" and len(result["items"]) == 1
         assert "private" not in json.dumps(result)
+        for reason in ("worker_image_digest_unknown", "worker_image_digest_mismatch", "workflow_source_unverified"):
+            quote.update(reason=reason)
+            assert read()["reason"] == reason
+        quote.update(reason="private")
+        assert read()["reason"] == "rate_unknown"
         quote.update(status="free", items=[], reason=None)
         assert read()["status"] != "free"
         quote["basis"].update(local_only=True, count=1, operation="api.invoke")
@@ -285,7 +291,15 @@ def test_pinned_workflow_budget():
         quote["basis"].pop("local_only")
         quote.update(status="estimated", points="1.25", items=[dict(source="comfyui", unit="credits", amount="0")])
         result = read()
-        assert result["items"] == quote["items"] and result["points"] == "1.25"
+        assert result["items"] == quote["items"] and result["points"] is None
+        for key, bad in (("operation", "other"), ("count", True), ("count", 2)):
+            original = quote["basis"][key]
+            quote["basis"][key] = bad
+            assert read()["status"] == "unknown"
+            quote["basis"][key] = original
+        quote.update(reason="worker_image_digest_mismatch")
+        assert read()["status"] == "unknown"
+        quote.update(reason=None)
         quote["basis"]["version"] = "2.0.0"
         assert read()["status"] == "unknown"
         downstream.side_effect = PermissionError()
