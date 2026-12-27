@@ -275,6 +275,33 @@ def test_image_rates_do_not_forward_media_or_prompt():
             channel.submit.assert_not_called()
 
 
+def test_budget_rejects_unsupported_image_specs_before_channel_lookup():
+    channel = Mock()
+    src = "vfa1_01990000-0000-7000-8000-000000000001"
+    edit = dict(source_artifact_id=src, mask_artifact_id=src[:-1] + "2")
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "google_channel", channel),
+          patch.object(server.queue_manager, "grok_channel", channel),
+          patch.object(server.artifacts, "get", side_effect=AssertionError("media probe"))):
+        for engine in ("gemini", "grok"):
+            args = dict(engine=engine, project_id="p", prompt="secret")
+            for tool in ("image.inpaint", "image.edit"):
+                assert call(tool, **args, **edit)["error"]["field"] == "arguments.mask_artifact_id"
+            assert call("image.create", **args, model="unsupported")["error"]["field"] == "arguments.model"
+        args = dict(engine="grok", project_id="p", prompt="secret")
+        for field, value in dict(resolution="4k", quality="high", background="opaque",
+                                 instructions="test", aspect_ratio="13:1").items():
+            assert call("image.create", **args, **{field: value})["error"]["field"] == "arguments." + field
+        assert call("image.edit", **args, source_artifact_id=src, size="512x512")["error"]["code"] == "invalid_argument"
+        channel._request.assert_not_called()
+        rate_channel(channel, "grok", "grok-imagine-image-2.0", "USD")
+        channel._request.return_value = dict(amount="0.05")
+        result = call("image.edit", **args, source_artifact_id=src, aspect_ratio="1:1")
+        assert result["status"] == "estimated" and "aspect_ratio" not in result["basis"]
+        assert channel._request.call_args.args[3]["spec"] == {"resolution": "2k"}
+        channel.submit.assert_not_called()
+
+
 def test_flow_budget_stops_at_gateway_denial():
     import httpx
     from src.providers.google_flow import FlowChannel

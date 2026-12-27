@@ -44,6 +44,23 @@ def image_info(data: bytes, *, source: bool = False) -> dict:
         raise GrokError("image_integrity_failed") from exc
 
 
+def unsupported_image_field(p: dict) -> str | None:
+    if p.get("quality") is not None:
+        return "quality"
+    if p.get("background") not in {None, "auto"}:
+        return "background"
+    for field in ("instructions", "size", "mask_artifact_id", "reference_artifact_ids"):
+        if p.get(field):
+            return field
+    if p.get("action") not in {"generate", "edit"}:
+        return "action"
+    if (p.get("resolution") or "2k") not in {"1k", "2k"}:
+        return "resolution"
+    if p["action"] == "generate" and (p.get("aspect_ratio") or "16:9") not in ASPECT_RATIOS:
+        return "aspect_ratio"
+    return None
+
+
 class GrokImageProvider:
     def __init__(self, client: httpx.Client | None = None):
         self.base = os.getenv("XAI_BASE_URL", "https://api.x.ai/v1").rstrip("/")
@@ -77,17 +94,12 @@ class GrokImageProvider:
             raise GrokError("model_route_mismatch")
         if not isinstance(p.get("prompt"), str) or not p["prompt"].strip():
             raise GrokError("invalid_prompt")
-        if (p.get("quality") is not None or p.get("background") not in {None, "auto"}
-                or p.get("instructions") or p.get("size") or p.get("mask_artifact_id")
-                or p.get("reference_artifact_ids") or p.get("action") not in {"generate", "edit"}):
-            raise GrokError("unsupported_parameter")
+        field = unsupported_image_field(p)
+        if field:
+            raise GrokError("unsupported_" + field if field in {"resolution", "aspect_ratio"} else "unsupported_parameter")
         p["resolution"] = p.get("resolution") or "2k"
-        if p["resolution"] not in {"1k", "2k"}:
-            raise GrokError("unsupported_resolution")
         if p["action"] == "generate":
             p["aspect_ratio"] = p.get("aspect_ratio") or "16:9"
-            if p["aspect_ratio"] not in ASPECT_RATIOS:
-                raise GrokError("unsupported_aspect_ratio")
         else:
             source = artifacts.get(p.get("source_artifact_id", ""), project_id)
             data = artifacts.content_path(source).read_bytes()

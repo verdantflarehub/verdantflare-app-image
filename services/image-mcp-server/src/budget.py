@@ -10,7 +10,7 @@ from . import muse, muse_budget
 
 from .media_input import TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
-from .providers import apimart, google_flow, midjourney
+from .providers import apimart, gemini, google_flow, grok, midjourney
 from .providers.channel import ChannelRejected, ChannelUnavailable
 from .providers.codex import DEFAULT_IMAGE_MODEL
 from .providers.gemini import DEFAULT_GEMINI_MODEL
@@ -336,6 +336,11 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             return invalid("parameters")
         return workflow_quote(result, workflow, quote)
     if engine in {"codex", "gemini", "grok"}:
+        if engine == "gemini":
+            field = gemini.unsupported_image_field(dict(args, action=action, model=model))
+            if field:
+                return invalid(field)
+            model = basis["model"] = DEFAULT_GEMINI_MODEL
         if engine in {"codex", "gemini"}:
             # The channel submission deduplicates the source and all reference aliases.
             if spec_only:
@@ -358,9 +363,18 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         else:
             if reference_count:
                 return invalid("reference_artifact_ids")
-            spec = {"resolution": basis.get("resolution", "2k")}
+            if model not in grok.IMAGE_MODELS:
+                return invalid("model")
+            field = grok.unsupported_image_field(dict(args, action=action,
+                                                      instructions=(args.get("instructions") or "").strip()))
+            if field:
+                return invalid(field)
+            basis["resolution"] = args.get("resolution") or "2k"
+            spec = {"resolution": basis["resolution"]}
             if action == "generate":
                 spec["aspect_ratio"] = basis["aspect_ratio"]
+            else:
+                basis.pop("aspect_ratio", None)
         if action not in {"generate", "edit"}:
             return result
         return channel_quote(result, channel_for(engine), actor, model, "image." + action, spec)

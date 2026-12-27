@@ -16,6 +16,16 @@ UNIVERSAL_CONSTRAINTS = (
 FIX_TEXT = "The image is purely visual artwork with absolutely NO text, labels, words, or letters."
 DEFAULT_GEMINI_MODEL = "gemini-nano-banana-3"
 ADVERTISED_GEMINI_MODELS = (DEFAULT_GEMINI_MODEL,)
+
+
+def unsupported_image_field(params: dict) -> str | None:
+    if params.get("action") == "inpaint" or params.get("mask_artifact_id") is not None or params.get("mask") is not None:
+        return "mask_artifact_id"
+    if params.get("model") not in (None, "", *ADVERTISED_GEMINI_MODELS):
+        return "model"
+    return None
+
+
 GEMINI_MODEL_CATALOG = (
     {
         "model_id": "gemini-nano-banana-3",

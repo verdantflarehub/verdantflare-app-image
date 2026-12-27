@@ -27,6 +27,7 @@ from .providers.gemini import (
     DEFAULT_GEMINI_MODEL,
     GEMINI_MODEL_CATALOG,
     GeminiProvider,
+    unsupported_image_field as unsupported_gemini_field,
 )
 from .providers.moss import DEFAULT_MOSS_MODEL, MossProvider
 from .providers.comfyui import ComfyUICancelResult, ComfyUIProviderError, ComfyUIWorkflowProvider
@@ -456,10 +457,9 @@ class TaskQueueManager:
             params = normalize_apimart_params(params)
             params.update(selected_model=params["model"], executed_model=params["model"])
         if engine == 'gemini':
-            if params.get('action') == 'inpaint' or params.get('mask_artifact_id') is not None or params.get('mask') is not None:
-                raise ValueError('unsupported_parameter')
-            if params.get('model') not in (None, '', *ADVERTISED_GEMINI_MODELS):
-                raise ValueError('capability_not_supported')
+            field = unsupported_gemini_field(params)
+            if field:
+                raise ValueError('capability_not_supported' if field == 'model' else 'unsupported_parameter')
             params['model'] = DEFAULT_GEMINI_MODEL
         channel = {'gemini': self.google_channel, 'grok': self.grok_channel, 'codex': self.chatgpt_channel, 'apimart': self.apimart_channel}.get(engine)
         if self.channel_directory is not None and channel is None:
