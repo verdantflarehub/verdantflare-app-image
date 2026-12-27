@@ -11,7 +11,7 @@ from . import muse, muse_budget
 from .media_input import TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
 from .providers import apimart, google_flow, midjourney
-from .providers.channel import ChannelUnavailable
+from .providers.channel import ChannelRejected, ChannelUnavailable
 from .providers.codex import DEFAULT_IMAGE_MODEL
 from .providers.gemini import DEFAULT_GEMINI_MODEL
 from .providers.moss import MossProvider
@@ -153,6 +153,10 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
             if not isinstance(choices, list) or not any(type(x) is type(value) and x == value for x in choices):
                 return result
         quote = read(request)
+    except ChannelRejected as exc:
+        if exc.code in {"authorization_required", "forbidden", "project_access_denied"}:
+            return {"error": {"code": exc.code}}
+        return result
     except ChannelUnavailable:
         return result
     if (not isinstance(quote, dict) or quote.get("source") != source or type(quote.get("count")) is not int

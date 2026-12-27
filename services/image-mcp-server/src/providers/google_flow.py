@@ -8,7 +8,7 @@ from uuid import UUID
 import httpx
 from PIL import Image
 from ..execution_fields import check_pending
-from .channel import ImageChannel, ChannelUnavailable
+from .channel import ImageChannel, ChannelRejected, ChannelUnavailable
 from .comfyui import new_uuid7
 
 DEFAULT_FLOW_MODEL = "nano3"
@@ -80,6 +80,8 @@ class FlowChannel(ImageChannel):
         try:
             reply = self.client.post(self.endpoint + "/v1/budget", headers=self.headers(project, actor),
                                      json=data, timeout=3, follow_redirects=False)
+            if reply.status_code in (401, 403):
+                raise ChannelRejected("authorization_required" if reply.status_code == 401 else "forbidden")
             return reply.raise_for_status().json()
         except (httpx.HTTPError, ValueError):
             raise ChannelUnavailable("channel_unavailable") from None

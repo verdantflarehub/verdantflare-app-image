@@ -257,6 +257,31 @@ def test_image_rates_do_not_forward_media_or_prompt():
             channel.submit.assert_not_called()
 
 
+def test_flow_budget_stops_at_gateway_denial():
+    import httpx
+    from src.providers.google_flow import FlowChannel
+    actor = dict(organization_id="org", user_id="user")
+    row = dict(model_id="nano3", operation="image.generate", unit="credits",
+               reference_count=[0], aspect_ratio=["16:9"])
+    for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+        for phase in ("list", "quote"):
+            calls = []
+
+            def reply(req):
+                calls.append(json.loads(req.content)["action"])
+                if calls[-1] == phase:
+                    return httpx.Response(status, json={"error": {"code": "private"}})
+                return httpx.Response(200, json=dict(source="google-flow", models=[row]))
+
+            with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+                channel = FlowChannel("https://flow.invalid", "x" * 32, client)
+                with (patch.object(server, "authorize", return_value=actor),
+                      patch.object(server.queue_manager, "flow_channel", channel)):
+                    assert call("image.create", engine="google-flow", project_id="p", prompt="secret",
+                                aspect_ratio="16:9") == {"error": {"code": code}}
+                    assert calls == (["list"] if phase == "list" else ["list", "quote"])
+
+
 def test_flow_quotes_without_staging_references():
     from src.providers.google_flow import FlowChannel
     client = Mock()
