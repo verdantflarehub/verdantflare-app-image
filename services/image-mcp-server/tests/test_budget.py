@@ -332,6 +332,26 @@ def test_flow_quotes_without_staging_references():
         client.put.assert_not_called()
 
 
+def test_workflow_quote_propagates_catalog_denial():
+    import httpx
+    from src.providers.comfyui import _Principal
+    project = "01990000-0000-7000-8000-000000000001"
+    principal = _Principal(project, project, True)
+    provider = server.queue_manager.comfyui_provider
+    with (patch.object(server, "authorize", return_value=dict(organization_id=project, user_id=project)),
+          patch.object(provider, "is_configured", return_value=True),
+          patch.object(provider, "_resolve_execution_principal", return_value=principal),
+          patch.object(provider, "_resolved_origin_and_token", return_value=("https://channel.invalid", "x" * 32)),
+          patch.object(provider, "_call_headless_tool") as measure):
+        for status, code in [(401, "authorization_required"), (403, "forbidden")]:
+            with patch.object(provider._client, "post", return_value=httpx.Response(status, text="private")):
+                reply = call("image.create", project_id=project, engine="comfyui", model="comfyui:demo@1.0.0",
+                             prompt="private")
+                assert reply == {"error": {"code": code}}
+                assert provider.discover_models(project) == []
+        measure.assert_not_called()
+
+
 def test_pinned_workflow_budget():
     entry = dict(endpoint_slug="demo", version="1.0.0")
     params = dict(prompt="private")

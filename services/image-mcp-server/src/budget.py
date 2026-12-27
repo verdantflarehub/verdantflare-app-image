@@ -324,6 +324,10 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
     if engine == "comfyui" and comfyui_quote:
         try:
             workflow, quote = comfyui_quote(args, project)
+        except ChannelRejected as exc:
+            if exc.code in {"authorization_required", "forbidden"}:
+                return {"error": {"code": exc.code}}
+            return result
         except PermissionError:
             return {"error": {"code": "project_access_denied"}}
         except ValueError as exc:

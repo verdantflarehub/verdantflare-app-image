@@ -18,6 +18,7 @@ import httpx
 
 from ..artifacts import ArtifactError, ArtifactNotFound, ArtifactStore
 from ..channel_authority import CALLER
+from .channel import ChannelRejected
 
 _UUID7_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -425,7 +426,7 @@ class ComfyUIWorkflowProvider:
             "user_id": principal.user_id,
         }
 
-    def discover_models(self, organization_id: str | None = None) -> list[dict[str, Any]]:
+    def discover_models(self, organization_id: str | None = None, *, quote_only=False) -> list[dict[str, Any]]:
         """Return active org-scoped ComfyUI workflows published to mount_channel='image'."""
         try:
             origin, token = self._resolved_origin_and_token()
@@ -447,9 +448,13 @@ class ComfyUIWorkflowProvider:
                 },
                 timeout=3.0,
             )
+            if quote_only and resp.status_code in (401, 403):
+                raise ChannelRejected("authorization_required" if resp.status_code == 401 else "forbidden")
             if resp.status_code != 200:
                 return []
             payload = resp.json()
+        except ChannelRejected:
+            raise
         except Exception:
             return []
 
@@ -756,7 +761,7 @@ class ComfyUIWorkflowProvider:
         slug, version = parse_comfyui_model_id(model_id)
         principal = self._resolve_execution_principal(project_id, authorize_fn)
 
-        discovered = self.discover_models(organization_id=principal.organization_id)
+        discovered = self.discover_models(organization_id=principal.organization_id, quote_only=_quote_only)
         matched = next(
             (
                 item
