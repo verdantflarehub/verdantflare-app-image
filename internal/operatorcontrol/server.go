@@ -154,7 +154,7 @@ type Server struct {
 func ImageSRSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-sr",
-		AppVersion:  "0.2.18",
+		AppVersion:  "0.2.19",
 		DisplayName: "Kandinsky ImageSR 2.0",
 		Subtitle:    "双模式图像超分（2x/4x）与原生分辨率细节增强（1x）算子应用，支持分屏对比卷轴与引擎监控。",
 		GPUCount:    1,
@@ -183,7 +183,7 @@ func ImageSRSpec() OperatorSpec {
 func ImageMossSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-moss",
-		AppVersion:  "0.2.23",
+		AppVersion:  "0.2.24",
 		DisplayName: "MOSS Image",
 		Subtitle:    "中英双语版式与高保真文字海报生成算子应用。",
 		GPUCount:    1,
@@ -218,7 +218,7 @@ func ImageMossSpec() OperatorSpec {
 func ImageFaceFusionSpec() OperatorSpec {
 	return OperatorSpec{
 		AppID:       "image-face-fusion",
-		AppVersion:  "0.2.16",
+		AppVersion:  "0.2.17",
 		DisplayName: "FaceFusion 3.9.0",
 		Subtitle:    "高精度身份替换与面部超分修复算子应用。",
 		GPUCount:    1,
