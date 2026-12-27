@@ -1025,6 +1025,18 @@ class TaskStore:
             if not row or tuple(row) != values:
                 raise ValueError("image_archive_mismatch")
 
+    def output_is_archived(self, task, artifact):
+        """An existing receipt retires raw legacy reads, regardless of the current caller."""
+        self.ensure_ready()
+        with self.short_transaction() as db:
+            return db.execute(
+                "SELECT 1 FROM image_station_outputs WHERE task_id=? AND project_id=? AND sha256=? "
+                "UNION ALL SELECT 1 FROM moss_video_archives WHERE task_id=? AND project_id=? "
+                "AND artifact_id=? AND content_ref IS NOT NULL LIMIT 1",
+                (task.task_id, task.project_id, artifact.sha256,
+                 task.task_id, task.project_id, artifact.artifact_id),
+            ).fetchone() is not None
+
     def station_output(self, task, actor, index):
         self.ensure_ready()
         with self.short_transaction() as db:

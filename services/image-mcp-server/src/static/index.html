@@ -4050,7 +4050,11 @@
           detail.outputs.filter(o => o.index === slot.index).length !== 1 ||
           !Number.isSafeInteger(slot.size_bytes) || slot.size_bytes < 1 || !/^[a-f0-9]{64}$/.test(slot.sha256) ||
           !slot.media_type?.startsWith('image/')) throw Error('OUTPUT_MISMATCH');
-      return slot;
+      const receipt = slot.station_receipt;
+      if (receipt !== undefined && (!receipt?.artifact_id?.startsWith('vfa1_') ||
+          receipt.sha256 !== slot.sha256 || receipt.size !== slot.size_bytes ||
+          (id.startsWith('vfa1_') && receipt.artifact_id !== id))) throw Error('OUTPUT_MISMATCH');
+      return {...slot, version:receipt?.artifact_id || id};
     }
 
     function showingOutput(task, id, epoch) {
@@ -4066,9 +4070,10 @@
         if (!showingOutput(task,id,epoch)) return;
         const slot = await visibleOutput(task,id,initial);
         if (!showingOutput(task,id,epoch)) return;
-        const file = /^art-[a-f0-9]{16}$/.test(id)
+        const file = /^art-[a-f0-9]{16}$/.test(slot.version)
           ? await requestApi('/artifacts/' + id + '/content', {blob:true})
-          : await readFixedImage(body => wujieSDK.capabilities.call('image.creation',body),task.id,id,slot.index,slot.sha256);
+          : await readFixedImage(body => wujieSDK.capabilities.call('image.creation',{...body,action:'imageTaskOriginal'}),
+              task.id,slot.version,slot.index,slot.sha256);
         if (file.size !== slot.size_bytes || file.type !== slot.media_type) throw Error('OUTPUT_MISMATCH');
         const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
         if (Array.from(hash, b => b.toString(16).padStart(2,'0')).join('') !== slot.sha256) throw Error('OUTPUT_MISMATCH');
@@ -4098,7 +4103,7 @@
       try {
         const slot = await visibleOutput(task,id);
         if (!current()) return;
-        if (['index','sha256','size_bytes','media_type'].some(k => item.slot[k] !== slot[k])) throw Error('OUTPUT_CHANGED');
+        if (['index','version','sha256','size_bytes','media_type'].some(k => item.slot[k] !== slot[k])) throw Error('OUTPUT_CHANGED');
         const link = document.createElement('a');
         link.href = item.url;
         link.download = task.id + (slot.index ? '-' + (slot.index + 1) : '') + '.' + (item.media.format || 'png').toLowerCase();

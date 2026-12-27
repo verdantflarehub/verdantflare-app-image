@@ -1142,6 +1142,28 @@ async def api_query_tasks(request: Request) -> Response:
     return await _list_tasks_from_params(request, body)
 
 
+def _attach_output_receipts(tasks: TaskStore, record, actor, outputs) -> None:
+    """Project only already pinned versions for visible slots. Never archive on a detail read."""
+    from .providers.comfyui import is_uuid7
+    for slot in outputs:
+        index = slot["index"]
+        pinned = tasks.station_output(record, actor, index)
+        ref = None
+        if pinned:
+            if ((slot["sha256"], slot["size_bytes"], slot["media_type"]) !=
+                    (pinned["sha256"], pinned["size"], pinned["mime"])):
+                raise ValueError("image_archive_mismatch")
+            ref = pinned["content_ref"]
+        elif record.engine == "moss-image" and index == 0 and slot["artifact_id"] == record.artifact_id:
+            ref = tasks.archived_moss_ref(actor, record, slot["sha256"])
+        if ref is None and not pinned:
+            continue
+        if not isinstance(ref, dict) or not is_uuid7(ref.get("version_id")):
+            raise ValueError("image_archive_mismatch")
+        slot["station_receipt"] = {"artifact_id": "vfa1_" + ref["version_id"],
+                                   "sha256": slot["sha256"], "size": slot["size_bytes"]}
+
+
 async def api_get_task(request: Request) -> Response:
     if not check_auth(request):
         return _unauthorized_json()
@@ -1183,6 +1205,13 @@ async def api_get_task(request: Request) -> Response:
             include_outputs=True,
             include_nsfw=include_nsfw,
         )
+        if _is_project_auth_active() and record.status == "completed" and value.get("outputs"):
+            try:
+                await asyncio.to_thread(_attach_output_receipts, tasks_store, record,
+                                        _extract_verified_caller(request), value["outputs"])
+            except ValueError:
+                return JSONResponse({"code": "OUTPUT_UNAVAILABLE"}, status_code=403,
+                                    headers={"Cache-Control": "no-store"})
         if (
             not include_nsfw
             and ratings_store is not None
@@ -1484,6 +1513,8 @@ async def api_mark_content_rating(request: Request) -> Response:
 async def _resolve_and_authorize_artifact(
     request: Request,
     artifact_id: str,
+    *,
+    original: bool = False,
 ) -> tuple[Any | None, JSONResponse | None]:
     no_store = {"Cache-Control": "no-store"}
     if not check_auth(request):
@@ -1531,6 +1562,10 @@ async def _resolve_and_authorize_artifact(
         ):
             return None, JSONResponse({"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"}, status_code=404, headers=no_store)
 
+    if original and matched_task is not None and await asyncio.to_thread(
+        tasks_store.output_is_archived, matched_task, rec
+    ):
+        return None, JSONResponse({"code": "FIXED_ARTIFACT_REQUIRED"}, status_code=410, headers=no_store)
     return rec, None
 
 
@@ -1543,7 +1578,7 @@ def _artifact_cache_headers(etag: str) -> dict[str, str]:
 async def api_artifact_content(request: Request) -> Response:
     try:
         artifact_id = request.path_params.get("artifact_id") or ""
-        rec, err_resp = await _resolve_and_authorize_artifact(request, artifact_id)
+        rec, err_resp = await _resolve_and_authorize_artifact(request, artifact_id, original=True)
         if err_resp is not None or rec is None:
             return err_resp or JSONResponse({"error": "artifact_not_found"}, status_code=404, headers={"Cache-Control": "no-store"})
         artifacts_store: ArtifactStore = request.app.state.artifacts
@@ -1653,7 +1688,7 @@ async def api_artifact_chunk_json(request: Request) -> Response:
             headers={"Cache-Control": "no-store"},
         )
     try:
-        rec, err_resp = await _resolve_and_authorize_artifact(request, artifact_id)
+        rec, err_resp = await _resolve_and_authorize_artifact(request, artifact_id, original=True)
         if err_resp is not None or rec is None:
             return err_resp or JSONResponse(
                 {"code": "ARTIFACT_NOT_FOUND", "error": "artifact_not_found"},
