@@ -141,7 +141,8 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
 
     try:
         catalog = read(dict(action="list", operation=operation))
-        if not isinstance(catalog, dict) or catalog.get("source") != source or not isinstance(catalog.get("models"), list):
+        if (not isinstance(catalog, dict) or catalog.keys() != {"source", "models"}
+                or catalog["source"] != source or not isinstance(catalog["models"], list)):
             return result
         rows = [row for row in catalog["models"] if isinstance(row, dict)
                 and row.get("model_id") == model and row.get("operation") == operation]
@@ -159,9 +160,14 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         return result
     except ChannelUnavailable:
         return result
-    if (not isinstance(quote, dict) or quote.get("source") != source or type(quote.get("count")) is not int
-            or any(quote.get(key) != request[key] for key in ("model_id", "operation", "count"))
-            or not {"unit", "amount", "reason"} <= quote.keys() or quote["unit"] not in allowed
+    if not isinstance(quote, dict):
+        return result
+    fields = {"source", "model_id", "operation", "count", "status", "unit", "amount", "reason"}
+    if quote.get("status") == "partial":
+        fields.add("items")
+    if (quote.keys() != fields or quote["source"] != source or type(quote["count"]) is not int
+            or any(quote[key] != request[key] for key in ("model_id", "operation", "count"))
+            or quote["unit"] not in allowed
             or row["unit"] is not None and quote["unit"] != row["unit"]):
         return result
     unit, status, reason = quote["unit"], quote.get("status"), quote["reason"]
@@ -170,7 +176,7 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         return isinstance(value, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", value)
 
     if status == "estimated":
-        if unit and reason is None and "items" not in quote and valid_amount(quote["amount"]):
+        if unit and reason is None and valid_amount(quote["amount"]):
             item.update(unit=unit, amount=quote["amount"])
             result.update(status=status, reason=None)
     elif (status in ("unknown", "partial") and quote["amount"] is None
@@ -178,14 +184,12 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         if status == "partial":
             parts = quote.get("items")
             if (not isinstance(parts, list) or not parts or any(
-                    not isinstance(part, dict) or not part.get("unit") or part["unit"] not in allowed
-                    or not valid_amount(part.get("amount")) for part in parts)):
+                    not isinstance(part, dict) or part.keys() != {"unit", "amount"}
+                    or not part["unit"] or part["unit"] not in allowed or not valid_amount(part["amount"]) for part in parts)):
                 return result
             if len({part["unit"] for part in parts}) != len(parts):
                 return result
             result["items"][:0] = [dict(source=source, unit=part["unit"], amount=part["amount"]) for part in parts]
-        elif "items" in quote:
-            return result
         item.update(unit=unit)
         result.update(status=status, reason=reason)
     return result

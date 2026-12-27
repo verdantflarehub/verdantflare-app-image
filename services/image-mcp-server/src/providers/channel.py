@@ -18,6 +18,25 @@ class ChannelUnavailable(Exception):
     pass
 
 
+def decode_budget(content):
+    """Never resolve ambiguous prices by accepting the last duplicate field."""
+    import json
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate budget field")
+        return obj
+
+    try:
+        value = json.loads(content, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise ChannelUnavailable("channel_response_unavailable") from None
+    if not isinstance(value, dict):
+        raise ChannelUnavailable("channel_response_unavailable")
+    return value
+
+
 class ChannelRejected(ChannelUnavailable):
     """The authenticated channel answered with a structured refusal that is
     raised before any provider request (verified for apimart, chatgpt, google,
@@ -85,6 +104,8 @@ class ImageChannel:
                     if code:
                         raise ChannelRejected(code)
                     raise ChannelUnavailable('channel_response_unavailable')
+            if path == "/v1/budget":
+                return decode_budget(content)
             import json
             value = json.loads(content)
             if not isinstance(value, dict):

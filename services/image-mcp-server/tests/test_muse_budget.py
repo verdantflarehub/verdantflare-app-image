@@ -15,9 +15,7 @@ def test_private_budget_never_sends_material_or_crosses_domains():
             muse_budget.httpx, "Client") as constructor:
         client = constructor.return_value.__enter__.return_value
         def response(value):
-            r = Mock(status_code=200)
-            r.json.return_value = value
-            return r
+            return muse_budget.httpx.Response(200, json=value)
         catalog = dict(source="muse", models=[row])
         client.post.side_effect = [response(x) for x in (catalog, reply, catalog, dict(reply, source="apimart"),
                                                         dict(catalog, models=[]))]
@@ -45,5 +43,9 @@ def test_private_budget_never_sends_material_or_crosses_domains():
             client.post.side_effect = [response(dict(catalog, models=rows))]
             assert muse_budget.quote(result, actor, "p", args)["reason"] == "estimate_unavailable"
             client.post.assert_called_once()
-        client.post.side_effect = [response(catalog), response(dict(reply, items=[]))]
+        for extra in (dict(items=[]), dict(points=0), dict(balance=9)):
+            client.post.side_effect = [response(catalog), response(dict(reply, **extra))]
+            assert muse_budget.quote(result, actor, "p", args)["reason"] == "estimate_unavailable"
+        duplicate = response(reply).content.replace(b'"amount":', b'"amount":"5","amount":')
+        client.post.side_effect = [response(catalog), muse_budget.httpx.Response(200, content=duplicate)]
         assert muse_budget.quote(result, actor, "p", args)["reason"] == "estimate_unavailable"

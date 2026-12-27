@@ -4,6 +4,8 @@ import re
 
 import httpx
 
+from .providers.channel import ChannelUnavailable, decode_budget
+
 ENDPOINT = "http://muse-channel.verdantflare-app.svc.cluster.local:8000/v1/budget"
 
 
@@ -43,8 +45,10 @@ def quote(result, actor, project, args):
             response.raise_for_status()
         if response.status_code != 200:
             return {}
-        value = response.json()
-        return value if isinstance(value, dict) and value.get("source") == "muse" else {}
+        value = decode_budget(response.content)
+        expected = ({"source", "models"} if action == "list" else
+                    {"source", "model_id", "operation", "count", "status", "unit", "amount", "reason"})
+        return value if value.keys() == expected and value["source"] == "muse" else {}
 
     try:
         with httpx.Client(headers=headers, timeout=3, follow_redirects=False, trust_env=False) as client:
@@ -66,7 +70,7 @@ def quote(result, actor, project, args):
             code = "authorization_required" if exc.response.status_code == 401 else "forbidden"
             return {"error": {"code": code}}
         return result
-    except (httpx.HTTPError, ValueError, OSError):
+    except (ChannelUnavailable, httpx.HTTPError, ValueError, OSError):
         return result
     if (value.get("model_id") == model and value.get("operation") == operation
             and type(value.get("count")) is int and value["count"] == count

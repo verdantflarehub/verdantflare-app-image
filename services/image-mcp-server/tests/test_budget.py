@@ -327,7 +327,47 @@ def test_flow_budget_stops_at_gateway_denial():
                     assert calls == (["list"] if phase == "list" else ["list", "quote"])
 
 
+def test_untrusted_budget_replies_never_set_a_price():
+    import httpx
+    from src.providers.channel import ImageChannel
+    from src.providers.google_flow import FlowChannel
+    from src.providers.gemini import DEFAULT_GEMINI_MODEL
+
+    actor = dict(organization_id="org", user_id="user")
+    for engine, attr, cls, source, model, unit in (
+            ("google-flow", "flow_channel", FlowChannel, "google-flow", "nano3", "credits"),
+            ("gemini", "google_channel", ImageChannel, "google", DEFAULT_GEMINI_MODEL, "USD")):
+        row = dict(model_id=model, operation="image.generate", unit=unit)
+        listing = dict(source=source, models=[dict(row, reference_count=[0], aspect_ratio=["16:9"], resolution=["2k"])])
+        quote = dict(row, source=source, count=1, status="estimated", amount="0", reason=None)
+        part = dict(unit=unit, amount="0.01", source="other")
+        for phase, bad in [
+                ("list", httpx.Response(200, json=dict(listing, balance=1))),
+                ("quote", httpx.Response(202, json=quote)),
+                ("quote", httpx.Response(200, content=json.dumps(quote).replace('"amount":', '"amount":"1","amount":'))),
+                ("quote", httpx.Response(200, json=dict(quote, points=0))),
+                ("quote", httpx.Response(200, json=dict(quote, amount=None, status="partial",
+                                                      reason="rate_unknown", items=[part])))]:
+            calls = []
+
+            def reply(req):
+                assert req.url.path == "/v1/budget"
+                calls.append(json.loads(req.content)["action"])
+                return bad if calls[-1] == phase else httpx.Response(200, json=listing)
+
+            with httpx.Client(transport=httpx.MockTransport(reply)) as client:
+                channel = cls("https://test.invalid", "x" * 32, client)
+                with (patch.object(server, "authorize", return_value=actor),
+                      patch.object(server.queue_manager, attr, channel)):
+                    result = call("image.create", engine=engine, project_id="p", prompt="secret")
+                    assert result["status"] == "unknown" and result["reason"] == "estimate_unavailable"
+                    assert result["items"] == [dict(source=source, unit=unit, amount=None)]
+                    assert result["points"] is None
+                    assert calls == (["list"] if phase == "list" else ["list", "quote"])
+
+
 def test_flow_quotes_without_staging_references():
+    import httpx
     from src.providers.google_flow import FlowChannel
     client = Mock()
     channel = FlowChannel("https://flow.invalid", "x" * 32, client)
@@ -339,7 +379,7 @@ def test_flow_quotes_without_staging_references():
             listing = dict(source="google-flow", models=[dict(row, reference_count=[1], aspect_ratio=["16:9"])])
             quote = dict(row, source="google-flow", count=1, status="unknown" if credits is None else "estimated",
                          amount=None if credits is None else str(credits), reason="rate_unknown" if credits is None else None)
-            client.post.return_value.raise_for_status.return_value.json.side_effect = [listing, quote]
+            client.post.side_effect = [httpx.Response(200, json=value) for value in (listing, quote)]
             result = call("image.create", engine="google-flow", project_id="p", prompt="secret",
                           reference_artifact_ids=["vfa1_01234567-89ab-7def-8123-456789abcdef"])
             assert result["basis"]["reference_count"] == 1
@@ -352,7 +392,7 @@ def test_flow_quotes_without_staging_references():
             assert second.kwargs["json"] == dict(action="quote", operation="image.edit", model_id="nano3",
                                                   count=1, spec=dict(reference_count=1, aspect_ratio="16:9"))
         client.post.reset_mock()
-        client.post.return_value.raise_for_status.return_value.json.side_effect = [dict(source="google-flow", models=[])]
+        client.post.side_effect = [httpx.Response(200, json=dict(source="google-flow", models=[]))]
         assert call("image.create", engine="google-flow", project_id="p", prompt="secret")["status"] == "unknown"
         assert client.post.call_count == 1
         assert client.post.call_args.kwargs["json"] == dict(action="list", operation="image.generate")
