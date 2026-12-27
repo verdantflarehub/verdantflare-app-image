@@ -918,10 +918,9 @@ class ComfyUIWorkflowProvider:
             raise PermissionError()
         workflow = normalized["comfyui_workflow"]
         try:
-            response = self._call_headless_tool(principal, "comfyui.budget", {
-                "tool": "api.invoke", "arguments": {
+            response = self._call_headless_tool(principal, "measure", {
                     "project_id": project_id, "endpoint_slug": workflow["endpoint_slug"],
-                    "version": workflow["version"], "params": workflow["resolved_params"]}})
+                    "version": workflow["version"], "params": workflow["resolved_params"]})
         except ComfyUIProviderError as exc:
             if exc.code in {"comfyui_forbidden", "comfyui_unauthorized", "comfyui_project_access_denied"}:
                 raise PermissionError() from exc
@@ -950,9 +949,9 @@ class ComfyUIWorkflowProvider:
         }
         try:
             resp = self._client.post(
-                f"{origin}/internal/apps/comfyui-api/call",
+                f"{origin}/internal/apps/comfyui-api/{'measure' if tool_name == 'measure' else 'call'}",
                 headers=headers,
-                json={"name": tool_name, "arguments": arguments},
+                json=arguments if tool_name == "measure" else {"name": tool_name, "arguments": arguments},
                 timeout=max(30.0, self._timeout_seconds),
             )
         except httpx.HTTPError as exc:
@@ -976,7 +975,7 @@ class ComfyUIWorkflowProvider:
                     err_code = f"comfyui_{body['code'].strip().lower()}"
                 elif isinstance(body.get("error"), str) and body["error"].strip():
                     err_code = f"comfyui_{body['error'].strip().lower()}"
-            if tool_name == "comfyui.budget" and resp.status_code in (401, 403):
+            if tool_name == "measure" and resp.status_code in (401, 403):
                 raise PermissionError()
             uncertain = tool_name == "api.invoke" and (
                 resp.status_code >= 500

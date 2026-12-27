@@ -47,6 +47,12 @@ def workflow_quote(result, workflow, quote):
         if type(basis.get(key)) is int:
             details[key] = basis[key]
     result["basis"]["workflow"] = details
+    if (basis.get("local_only") is True and basis.get("operation") == "api.invoke"
+            and basis.get("count") == 1 and type(basis["count"]) is int
+            and quote.get("status") == "free" and quote.get("items") == []
+            and quote.get("points", False) is None and quote.get("reason", False) is None):
+        result.update(status="free", items=[], points=None, reason=None)
+        return result
     items, points = quote.get("items"), quote.get("points")
     if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
         return result

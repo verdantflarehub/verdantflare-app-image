@@ -235,12 +235,18 @@ def test_pinned_workflow_budget():
 
         result = read()
         downstream.assert_called_once()
-        assert downstream.call_args.args[1] == "comfyui.budget"
+        assert downstream.call_args.args[1] == "measure"
         envelope = downstream.call_args.args[2]
-        assert envelope == {"tool": "api.invoke", "arguments": dict(**entry, project_id="p", params=params)}
+        assert envelope == dict(**entry, project_id="p", params=params)
         assert result["basis"]["workflow"]["specifications"] == [{"steps": 12}]
         assert result["status"] == "unknown" and len(result["items"]) == 1
         assert "private" not in json.dumps(result)
+        quote.update(status="free", items=[], reason=None)
+        assert read()["status"] != "free"
+        quote["basis"].update(local_only=True, count=1, operation="api.invoke")
+        free = read()
+        assert free["status"] == "free" and free["items"] == [] and free["points"] is None
+        quote["basis"].pop("local_only")
         quote.update(status="estimated", points="1.25", items=[dict(source="comfyui", unit="credits", amount="0")])
         result = read()
         assert result["items"] == quote["items"] and result["points"] == "1.25"

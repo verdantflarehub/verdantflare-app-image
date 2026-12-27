@@ -997,8 +997,8 @@ class ComfyUILocalChannelTests(unittest.TestCase):
                         if bad_exec_digest is None:
                             read_quote()
                             call.assert_called_once()
-                            self.assertEqual(call.call_args.args[1], "comfyui.budget")
-                            self.assertEqual(call.call_args.args[2]["arguments"]["version"], "1.0.8")
+                            self.assertEqual(call.call_args.args[1], "measure")
+                            self.assertEqual(call.call_args.args[2]["version"], "1.0.8")
                         else:
                             with self.assertRaisesRegex(ValueError, "^comfyui_worker_image_digest_unknown$"):
                                 read_quote()
