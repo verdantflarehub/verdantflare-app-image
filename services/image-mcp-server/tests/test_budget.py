@@ -176,6 +176,41 @@ def test_member_group_uses_number_of_calls_without_assuming_dollars():
         channel.submit.assert_not_called()
 
 
+def test_reference_set_prices_first_edit_then_remaining_generations():
+    channel = Mock()
+    rate_channel(channel, "chatgpt", server.DEFAULT_IMAGE_MODEL, None)
+    reply = channel._request.side_effect
+    edit = dict(amount="0.00000000000000000000000000001", unit="USD")
+    rest = dict(amount="2.35", unit="USD")
+
+    def grouped(method, path, org, data, **kw):
+        channel._request.return_value = edit if data["operation"] == "image.edit" else rest
+        return reply(method, path, org, data, **kw)
+
+    channel._request.side_effect = grouped
+    ref = "vfa1_01990000-0000-7000-8000-000000000001"
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "chatgpt_channel", channel)):
+        def query():
+            return call("image.create_set", project_id="p", prompts=["a", "b", "c"],
+                        reference_artifact_ids=[ref])
+        result = query()
+        assert result["basis"]["count"] == 3
+        requests = [c.args[3] for c in channel._request.call_args_list if c.args[3]["action"] == "quote"]
+        assert [(r["operation"], r["count"], r["spec"]["reference_count"]) for r in requests] == [
+            ("image.edit", 1, 1), ("image.generate", 2, 0)]
+        assert ref not in str(requests)
+        assert result["items"] == [dict(source="chatgpt", unit="USD", amount="2.35000000000000000000000000001")]
+        rest.update(status="unknown", amount=None, unit=None, reason="membership_rate_unknown")
+        partial = query()
+        assert partial["status"] == "partial" and [i["amount"] for i in partial["items"]] == [edit["amount"], None]
+        edit.update(rest)
+        unknown = query()
+        assert unknown["status"] == "unknown" and unknown["reason"] == "membership_rate_unknown"
+        assert unknown["items"] == [dict(source="chatgpt", unit=None, amount=None)]
+        channel.submit.assert_not_called()
+
+
 def test_reference_creation_uses_edit_price_and_counts_each_input_once():
     from src.providers.gemini import DEFAULT_GEMINI_MODEL
     ref = "vfa1_01990000-0000-7000-8000-000000000001"
