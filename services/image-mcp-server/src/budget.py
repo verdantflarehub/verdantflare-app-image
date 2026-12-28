@@ -12,7 +12,8 @@ from . import muse, muse_budget
 from .media_input import TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
 from .providers import apimart, gemini, google_flow, grok, midjourney
-from .providers.channel import ChannelRejected, ChannelUnavailable
+from .providers.channel import ChannelRejected, ChannelUnavailable, ImageChannel
+from .providers.quote_identity import budget_token
 from .providers.codex import DEFAULT_IMAGE_MODEL
 from .providers.gemini import DEFAULT_GEMINI_MODEL
 from .providers.moss import MossProvider
@@ -141,6 +142,12 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         return channel._request("POST", "/v1/budget", actor["organization_id"], data, timeout=3)
 
     try:
+        if source in {"google", "grok"} and os.getenv(source.upper() + "_BUDGET_MODE", "shared") != "shared":
+            if not isinstance(channel, ImageChannel):
+                raise ChannelRejected("authorization_required")
+            token = budget_token(source, channel.token)
+            if token != channel.token:
+                channel = ImageChannel(channel.endpoint, token, channel.client)
         catalog = read(dict(action="list", operation=operation))
         if (not isinstance(catalog, dict) or catalog.keys() != {"source", "models"}
                 or catalog["source"] != source or not isinstance(catalog["models"], list)):

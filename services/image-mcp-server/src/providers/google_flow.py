@@ -8,6 +8,7 @@ from uuid import UUID
 import httpx
 from PIL import Image
 from ..execution_fields import check_pending
+from .quote_identity import budget_token
 from .channel import ImageChannel, ChannelRejected, ChannelUnavailable, decode_receipt
 from .comfyui import new_uuid7
 
@@ -90,7 +91,10 @@ class FlowChannel(ImageChannel):
 
     def budget_request(self, project, actor, data):
         try:
-            reply = self.client.post(self.endpoint + "/v1/budget", headers=self.headers(project, actor),
+            headers = self.headers(project, actor)
+            headers["Authorization"] = "Bearer " + budget_token("google-flow", self.token)
+            headers["X-Caller-Id"] = "image-mcp"
+            reply = self.client.post(self.endpoint + "/v1/budget", headers=headers,
                                      json=data, timeout=3, follow_redirects=False)
             if reply.status_code in (401, 403):
                 raise ChannelRejected("authorization_required" if reply.status_code == 401 else "forbidden")
