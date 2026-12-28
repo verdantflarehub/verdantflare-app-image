@@ -4,6 +4,7 @@ from decimal import Decimal, localcontext
 import json
 import os
 import re
+from uuid import UUID
 
 from jsonschema import Draft202012Validator
 
@@ -338,6 +339,15 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         value = args.get(key)
         if type(value) is int or isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", value):
             basis[key] = value
+    if args.get("upscale") is not None and engine not in {"google-flow", "apimart"}:
+        return invalid("upscale")
+    account = args.get("channel_account_id")
+    if account is not None and engine in {"codex", "gemini", "grok", "apimart"}:
+        # Match the queue's UUID check locally. Rates never need an account identifier.
+        try:
+            UUID(account)
+        except ValueError:
+            return invalid("channel_account_id")
     item = {"source": source, "unit": unit, "amount": None}
     result.update(items=[item], status="unknown", reason="estimate_unavailable")
     if engine in {"moss-image", "image-sr", "faceswap"}:
@@ -434,7 +444,9 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         try:
             spec = google_flow.normalize(dict(params, model=model, action=action,
                                               aspect_ratio=basis.get("aspect_ratio")))
-        except ValueError:
+        except ValueError as exc:
+            if str(exc) == "invalid_channel_account_id":
+                return invalid("channel_account_id")
             return invalid("parameters")
         basis.update(model=spec["model"], aspect_ratio=spec["aspect_ratio"],
                      reference_count=count)
@@ -449,11 +461,13 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
     if engine in {"midjourney", "apimart"}:
         channel = channel_for(engine)
         params = {k: v for k, v in args.items() if k not in {
-            "project_id", "idempotency_key", "engine", "channel_account_id", "wait_seconds"}}
+            "project_id", "idempotency_key", "engine", "wait_seconds"}}
         try:
             normalize = midjourney.normalize if engine == "midjourney" else apimart.normalize_apimart_params
             spec = normalize(dict(params, model=model, action=action))
-        except ValueError:
+        except ValueError as exc:
+            if str(exc) == "invalid_channel_account_id":
+                return invalid("channel_account_id")
             return invalid("parameters")
         basis["model"] = spec["model"]
         fields = ("speed", "stealth") if engine == "midjourney" else ("speed",)

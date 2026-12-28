@@ -237,6 +237,34 @@ def test_reference_creation_uses_edit_price_and_counts_each_input_once():
             channel.submit.assert_not_called()
 
 
+def test_channel_account_and_upscale_are_checked_before_pricing():
+    channel = Mock()
+    args = dict(project_id="p", prompt="secret")
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "chatgpt_channel", channel),
+          patch.object(server.queue_manager, "apimart_channel", channel),
+          patch.object(server.queue_manager, "midjourney_channel", channel),
+          patch.object(server.queue_manager, "flow_channel", channel),
+          patch.object(server.queue_manager, "google_channel", channel),
+          patch.object(server.queue_manager, "grok_channel", channel)):
+        for engine in ("codex", "gemini", "grok", "apimart", "midjourney", "google-flow"):
+            result = call("image.create", **args, engine=engine, channel_account_id="bad account")
+            assert result == {"error": {"code": "invalid_argument", "field": "arguments.channel_account_id"}}, (engine, result)
+        for engine in ("codex", "gemini", "grok", "midjourney"):
+            result = call("image.create", **args, engine=engine, upscale="2k")
+            assert result == {"error": {"code": "invalid_argument", "field": "arguments.upscale"}}, (engine, result)
+        assert not channel.mock_calls
+        for engine, source, unit, account in (
+                ("midjourney", "midjourney", "gpu_minutes", "acct_12345678"),
+                ("apimart", "apimart", "USD", "11111111-1111-4111-8111-111111111111")):
+            rate_channel(channel, source, "midjourney-v9", unit)
+            channel._request.return_value = dict(amount="0.1")
+            result = call("image.create", **args, engine=engine, model="midjourney-v9", speed="fast", channel_account_id=account)
+            assert result["items"] == [dict(source=source, unit=unit, amount="0.1")]
+            assert account not in json.dumps(result) and account not in str(channel.mock_calls)
+        channel.submit.assert_not_called()
+
+
 def test_proxy_usd_by_speed():
     channel = Mock()
     rate_channel(channel, "apimart", "midjourney-v9", "USD")
