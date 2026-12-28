@@ -610,3 +610,39 @@ def test_lookup_quote_requires_one_locator_without_querying_tasks():
         auth.assert_called_once()
         assert auth.call_args.kwargs["require_write"] is False
         assert not tasks.mock_calls
+
+
+def test_flow_budget_model_absence_requires_valid_catalog_or_explicit_denial():
+    import httpx
+    from src.providers.google_flow import FlowChannel
+    client = Mock()
+    channel = FlowChannel("https://flow.invalid", "x" * 32, client)
+    row = dict(operation="image.generate", model_id="other", unit="credits", aspect_ratio=["16:9"],
+               reference_count=[0], upscale=["2k"])
+    target = "nano3"
+
+    def check():
+        return call("image.create", engine="google-flow", model=target, project_id="p", prompt="private")
+
+    binding = patch.object(server.queue_manager, "flow_channel", channel)
+
+    def listing(*rows):
+        return httpx.Response(200, json=dict(source="google-flow", models=rows))
+
+    error = {"error": {"code": "capability_not_supported"}}
+    expected = {"error": dict(error["error"], field="arguments.model")}
+    with binding, patch.object(server, "authorize", return_value=dict(organization_id="org", user_id="user")):
+        client.post.side_effect = [listing(row)]
+        assert check() == expected
+        for rows in ([], [row, row], [dict(row, unit="USD")], [dict(row, reference_count=[False])]):
+            client.post.side_effect = [listing(*rows)]
+            assert check()["status"] == "unknown"
+        current = listing(dict(row, model_id=target))
+        client.post.side_effect = [current, httpx.Response(422, json=error)]
+        assert check() == expected
+        client.post.side_effect = [current, httpx.Response(422, json=dict(error, extra=True))]
+        assert check()["status"] == "unknown"
+        client.post.side_effect = [httpx.Response(403, json=error)]
+        assert check() == {"error": {"code": "forbidden"}}
+        assert all(c.args == ("https://flow.invalid/v1/budget",) for c in client.post.call_args_list)
+        client.put.assert_not_called()

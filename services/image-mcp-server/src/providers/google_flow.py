@@ -84,6 +84,29 @@ def image_info(data, mime, digest):
         return image.size
 
 
+def catalog_excludes(rows, operation, model):
+    """Only a complete, unambiguous Flow listing can establish absence."""
+    dimensions = dict(aspect_ratio=str, reference_count=int, upscale=str)
+    seen = set()
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("operation") != operation
+                or row.get("unit") != "credits"):
+            return False
+        name = row.get("model_id")
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,159}", name)
+                or name in seen):
+            return False
+        seen.add(name)
+        for key, kind in dimensions.items():
+            values = row.get(key)
+            if (not isinstance(values, list) or (not values and key != "upscale")
+                    or any(type(v) is not kind for v in values)
+                    or (kind is str and not all(values))
+                    or (kind is int and min(values) < 0)):
+                return False
+    return bool(seen) and model not in seen
+
+
 class FlowChannel(ImageChannel):
     def headers(self, project, actor):
         return {"Authorization":"Bearer "+self.token,"X-User-Id":actor["user_id"],
@@ -98,6 +121,9 @@ class FlowChannel(ImageChannel):
                                      json=data, timeout=3, follow_redirects=False)
             if reply.status_code in (401, 403):
                 raise ChannelRejected("authorization_required" if reply.status_code == 401 else "forbidden")
+            if (data["action"] == "quote" and reply.status_code == 422
+                    and decode_receipt(reply.content) == {"error": {"code": "capability_not_supported"}}):
+                raise ChannelRejected("capability_not_supported")
             if reply.status_code != 200:
                 raise ChannelUnavailable("channel_unavailable")
             return decode_receipt(reply.content)
