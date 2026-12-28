@@ -18,7 +18,7 @@ import httpx
 
 from ..artifacts import ArtifactError, ArtifactNotFound, ArtifactStore
 from ..channel_authority import CALLER
-from .channel import ChannelRejected
+from .channel import ChannelRejected, decode_budget
 
 _UUID7_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
@@ -452,7 +452,7 @@ class ComfyUIWorkflowProvider:
                 raise ChannelRejected("authorization_required" if resp.status_code == 401 else "forbidden")
             if resp.status_code != 200:
                 return []
-            payload = resp.json()
+            payload = decode_budget(resp.content) if quote_only else resp.json()
         except ChannelRejected:
             raise
         except Exception:
@@ -966,7 +966,7 @@ class ComfyUIWorkflowProvider:
             ) from exc
 
         try:
-            body = resp.json()
+            body = decode_budget(resp.content) if tool_name == "measure" else resp.json()
         except Exception:
             body = {}
 

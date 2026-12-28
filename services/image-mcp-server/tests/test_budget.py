@@ -419,6 +419,32 @@ def test_workflow_quote_propagates_catalog_denial():
         measure.assert_not_called()
 
 
+def test_workflow_duplicate_fields_do_not_prove_free():
+    import httpx
+    entry = dict(endpoint_slug="demo", version="1.0.0")
+    quote = dict(tool="api.invoke", status="free", points=None, reason=None, items=[],
+                 basis=dict(**entry, operation="api.invoke", count=1, local_only=True, output_modality="image"))
+    raw = httpx.Response(200, json={"structuredContent": quote}).content
+    adapter = server.queue_manager.comfyui_provider
+    normalized = dict(comfyui_authority=dict(organization_id="org", user_id="u", caller_verified=True),
+                      comfyui_workflow=dict(**entry, resolved_params={}))
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(adapter, "normalize", return_value=normalized),
+          patch.object(adapter, "_resolved_origin_and_token", return_value=("https://channel.invalid", "x" * 32)),
+          patch.object(adapter._client, "post") as post):
+        def read():
+            return call("image.create", engine="comfyui", project_id="p", prompt="private", model="comfyui:demo@1.0.0")
+
+        post.return_value = httpx.Response(200, content=raw)
+        assert read()["status"] == "free"
+        for key, first in ((b'"local_only":', b'false'), (b'"status":', b'"unknown"'), (b'"items":', b'[{}]')):
+            ambiguous = raw.replace(key, key + first + b',' + key, 1)
+            post.return_value = httpx.Response(200, content=ambiguous)
+            assert read()["status"] == "unknown"
+        assert post.call_count == 4
+        assert all(c.args[0].endswith("/measure") for c in post.call_args_list)
+
+
 def test_pinned_workflow_budget():
     entry = dict(endpoint_slug="demo", version="1.0.0")
     params = dict(prompt="private")
