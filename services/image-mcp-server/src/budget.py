@@ -9,7 +9,7 @@ from jsonschema import Draft202012Validator
 
 from . import muse, muse_budget
 
-from .media_input import TOOLS, bind_inputs
+from .media_input import FIXED, TOOLS, bind_inputs
 from .execution_fields import LIMITS as LIMITS, obsolete
 from .providers import apimart, gemini, google_flow, grok, midjourney
 from .providers.channel import ChannelRejected, ChannelUnavailable, ImageChannel
@@ -441,7 +441,8 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             "project_id", "idempotency_key", "engine", "wait_seconds"}}
         try:
             normalize = midjourney.normalize if engine == "midjourney" else apimart.normalize_apimart_params
-            spec = normalize(dict(params, model=model, action=action))
+            # Quotes validate pinned references without resolving or staging local media.
+            spec = normalize(dict(params, model=model, action=action), style_id_pattern=FIXED)
         except ValueError as exc:
             if str(exc) == "invalid_channel_account_id":
                 return invalid("channel_account_id")

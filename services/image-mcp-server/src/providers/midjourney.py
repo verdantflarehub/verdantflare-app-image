@@ -14,7 +14,7 @@ import httpx
 from ..execution_fields import check_pending
 from .channel import ImageChannel, ChannelUnavailable, decode_receipt
 from .google_flow import image_info
-from .apimart import normalize_apimart_params
+from .apimart import LOCAL_STYLE_ID, normalize_apimart_params
 
 RUNTIME = "midjourney-channel-v1"
 # Only reasons returned before the channel inserts a call (drain or account selection).
@@ -108,7 +108,7 @@ def image_weight_schema(cap):
     return (cap.get("parameter_schema") or {}).get("properties", {}).get("iw")
 
 
-def normalize(params):
+def normalize(params, *, style_id_pattern=LOCAL_STYLE_ID):
     p = dict(params)
     if p.get("action") not in ("generate", "edit", "inpaint") or p.get("upscale") is not None:
         raise ValueError("capability_not_supported")
@@ -174,7 +174,7 @@ def normalize(params):
                               or not p.get("source_artifact_id") or len(input_ids) != 2
                               or len(p.get("reference_artifact_ids", [])) != 1 or p.get("style_references")):
         raise ValueError("invalid_edit_reference")
-    p = normalize_apimart_params(p)
+    p = normalize_apimart_params(p, style_id_pattern=style_id_pattern)
     if select:
         p.update(action="inpaint", mask_artifact_id=mask)
         p["mask_artifact_id"] = selection_ids(p)[1]

@@ -116,6 +116,42 @@ def test_shared_budget_transport_stops_at_denial():
                             speed="fast") == {"error": {"code": code}}
 
 
+def test_fixed_style_references_only_validate_quote_dimensions():
+    from src.providers import apimart, midjourney
+    import pytest
+
+    ref = dict(artifact_id="vfa1_01990000-0000-7000-8000-000000000001", weight=50)
+    for engine, unit, amount, normalize in [
+        ("midjourney", "gpu_minutes", "0", midjourney.normalize),
+        ("apimart", "USD", "0.041", apimart.normalize_apimart_params),
+    ]:
+        channel = Mock()
+        rate_channel(channel, engine, "midjourney-v9", unit)
+        channel._request.return_value = dict(amount=amount)
+        args = dict(model="midjourney-v9", prompt="private", speed="relax")
+        with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+              patch.object(server.queue_manager, engine + "_channel", channel),
+              patch.object(server.queue_manager, "enqueue") as enqueue):
+            def quote(refs):
+                return call("image.create", engine=engine, project_id="p", style_references=refs, **args)
+
+            result = quote([ref])
+            assert result["items"] == [dict(source=engine, unit=unit, amount=amount)]
+            assert ref["artifact_id"] not in json.dumps(result)
+            requests = [c.args[3] for c in channel._request.call_args_list]
+            assert requests == [
+                dict(action="list", operation="image.generate"),
+                dict(action="quote", operation="image.generate", model_id=args["model"],
+                     count=1, spec={"speed": "relax"}),
+            ]
+            for invalid in ([ref, ref], [dict(ref, weight=0)], [dict(ref, artifact_id="art-" + "a" * 16)]):
+                assert quote(invalid)["error"]["code"] == "invalid_argument"
+            assert channel._request.call_count == 2
+            enqueue.assert_not_called()
+        with pytest.raises(ValueError, match="invalid_style_references"):
+            normalize(dict(args, action="generate", style_references=[ref]))
+
+
 def test_read_only_midjourney_budget():
     channel = Mock()
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),

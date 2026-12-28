@@ -12,9 +12,10 @@ _INLINE_DRAFT = re.compile(r"(?:^|\s)--draft(?:\s|$)", re.IGNORECASE)
 _INLINE_STYLE_RAW = re.compile(r"(?:^|\s)--style\s+raw(?:\s|$)", re.IGNORECASE)
 _INLINE_THINKING = re.compile(r"(?:^|\s)--thinking(?:\s|$)", re.IGNORECASE)
 _SREF_TOKEN = re.compile(r"^(?:\d+|random)$", re.IGNORECASE)
+LOCAL_STYLE_ID = r"art-[0-9a-f]{16}"
 
 
-def normalize_apimart_params(params: dict) -> dict:
+def normalize_apimart_params(params: dict, *, style_id_pattern=LOCAL_STYLE_ID) -> dict:
     p = dict(params)
     if p.get("action") == "inpaint" or p.get("mask_artifact_id") is not None or p.get("mask") is not None:
         raise ValueError("unsupported_parameter")
@@ -74,7 +75,7 @@ def normalize_apimart_params(params: dict) -> dict:
         for ref in refs:
             if (not isinstance(ref, dict) or set(ref) != {"artifact_id", "weight"}
                     or not isinstance(ref["artifact_id"], str)
-                    or not re.fullmatch(r"art-[0-9a-f]{16}", ref["artifact_id"])
+                    or not re.fullmatch(style_id_pattern, ref["artifact_id"])
                     or ref["artifact_id"] in seen
                     or type(ref["weight"]) is not int or not 1 <= ref["weight"] <= 100):
                 raise ValueError("invalid_style_references")
