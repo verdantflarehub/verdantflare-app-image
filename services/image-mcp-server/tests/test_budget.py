@@ -256,6 +256,29 @@ def test_budget_failures():
         assert reply.is_error and reply.structured_content["error"]["field"] == key
 
 
+def test_workflow_controls_rejected_before_quotation_and_submission():
+    from unittest.mock import AsyncMock
+    from src import dashboard
+
+    with (patch.object(server, "authorize") as auth,
+          patch.object(dashboard, "check_auth", return_value=True),
+          patch.object(server.queue_manager.comfyui_provider, "normalize") as normalize):
+        for key in LIMITS:
+            args = dict(project_id="project", prompt="private", engine="comfyui",
+                        model="comfyui:demo@1.0.0", workflow_params={key: None})
+            result = call("image.create", **args)
+            assert result["error"]["code"] == "unsupported_parameter" and result["error"]["field"] == key
+            for tool in ("image.create", "image.generate", "image.edit"):
+                reply = asyncio.run(server.mcp.call_tool(tool, args))
+                assert reply.is_error and reply.structured_content["error"]["field"] == key
+            request = Mock(json=AsyncMock(return_value=args))
+            response = asyncio.run(dashboard.api_create_task(request))
+            assert response.status_code == 400 and json.loads(response.body)["field"] == key
+            assert b"private" not in response.body
+        auth.assert_not_called()
+        normalize.assert_not_called()
+
+
 def test_discovery():
     for entry in server.IMAGE_TOOLS_SCHEMA:
         assert not set(LIMITS).intersection(entry["inputSchema"]["properties"])

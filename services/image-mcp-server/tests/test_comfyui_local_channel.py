@@ -264,6 +264,62 @@ class ComfyUILocalChannelTests(unittest.TestCase):
         self.http_client.close()
         self.tmp.cleanup()
 
+    def test_workflow_auto_binding_cannot_create_a_control_field(self):
+        model = "comfyui:demo@1.0.0"
+        entry = dict(catalog_model_id=model, endpoint_slug="demo", version="1.0.0", available=True,
+                     spec={"exposed_inputs": [{"name": "approval_id", "param_type": "artifact_image"}]})
+        with (patch.object(self.comfyui, "_resolve_execution_principal"),
+              patch.object(self.comfyui, "discover_models", return_value=[entry]),
+              patch.object(self.comfyui, "_coerce_and_validate_slot_value") as read_input,
+              patch.object(self.comfyui, "_call_headless_tool") as remote):
+            for quote in (False, True):
+                with self.assertRaisesRegex(ValueError, "unsupported_parameter"):
+                    self.comfyui.normalize(dict(model=model, source_artifact_id="original"),
+                                           PROJECT_A, self.artifacts, _quote_only=quote)
+            read_input.assert_not_called()
+            remote.assert_not_called()
+
+    def test_workflow_controls_block_invoke_but_allow_original_lookup(self):
+        from src.providers.comfyui import ComfyUIProviderError
+
+        journal = self.root / "original.json"
+        params = dict(comfyui_authority=dict(organization_id=ORG_A, user_id=USER_A),
+                      comfyui_workflow=dict(endpoint_slug="demo", version="1.0.0",
+                                            resolved_params={"points": "1", "ref_image": "original"},
+                                            media_slot_types={"ref_image": "artifact_image"}))
+
+        def recover():
+            self.comfyui.execute_or_recover(task_id="original", project_id=PROJECT_A, params=params,
+                                           artifacts=self.artifacts, journal_path=journal)
+
+        with (patch.object(self.comfyui, "_bridge_local_input_to_studio") as bridge,
+              patch.object(self.comfyui, "_call_headless_tool", side_effect=LookupError) as remote):
+            for submitted in (False, True):
+                if submitted:
+                    journal.write_text('{"submitted":true}', encoding="utf-8")
+                with self.assertRaises(ComfyUIProviderError) as caught:
+                    recover()
+                self.assertEqual(caught.exception.code, "unsupported_parameter")
+                self.assertEqual(caught.exception.uncertain, submitted)
+                self.assertEqual(journal.exists(), submitted)
+                if submitted:
+                    self.assertEqual(journal.read_text(encoding="utf-8"), '{"submitted":true}')
+            cancel_journal = self.root / "cancel.json"
+            cancel_journal.write_bytes(journal.read_bytes())
+            outcome = self.comfyui.cancel_remote_task(task_id="cancel", project_id=PROJECT_A, params=params,
+                                                      artifacts=self.artifacts, journal_path=cancel_journal)
+            self.assertFalse(outcome.confirmed_terminal)
+            self.assertEqual(outcome.reason, "unsupported_parameter")
+            self.assertEqual(cancel_journal.read_bytes(), journal.read_bytes())
+            remote.assert_not_called()
+            bridge.assert_not_called()
+            journal.write_text(json.dumps(dict(submitted=True, remote_task_id=REMOTE_TASK_ID)), encoding="utf-8")
+            with self.assertRaises(LookupError):
+                recover()
+            remote.assert_called_once()
+            self.assertEqual(remote.call_args.args[1:], ("task.get", {"project_id": PROJECT_A, "task_id": REMOTE_TASK_ID}))
+            bridge.assert_not_called()
+
     def test_image_binding_rejects_unmanaged_and_mismatched_input(self):
         from src.providers.comfyui import _Principal, ComfyUIProviderError
         principal = _Principal(organization_id=ORG_A, user_id=USER_A, caller_verified=True)

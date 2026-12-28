@@ -18,6 +18,7 @@ import httpx
 
 from ..artifacts import ArtifactError, ArtifactNotFound, ArtifactStore
 from ..channel_authority import CALLER
+from ..execution_fields import obsolete
 from .channel import ChannelRejected, decode_receipt
 
 _UUID7_RE = re.compile(
@@ -754,7 +755,9 @@ class ComfyUIWorkflowProvider:
             raise ValueError("invalid_comfyui_project_id")
         if not self.is_configured():
             raise ValueError("comfyui_not_configured")
-        if params.get("channel_account_id") is not None or params.get("budget_limit") is not None:
+        if obsolete(params):
+            raise ValueError("unsupported_parameter")
+        if params.get("channel_account_id") is not None:
             raise ValueError("channel_parameters_not_supported")
 
         model_id = str(params.get("model") or "").strip()
@@ -878,6 +881,9 @@ class ComfyUIWorkflowProvider:
                 raise ValueError("unsupported_mask_parameter")
             mapped[free_mask_slots[0]] = mask_ref
 
+        # Media slots can be assigned by the published workflow, not the caller.
+        if obsolete(mapped):
+            raise ValueError("unsupported_parameter")
         validated_inputs: dict[str, Any] = {}
         media_slot_types: dict[str, str] = {}
         for slot in exposed_list:
@@ -1147,6 +1153,10 @@ class ComfyUIWorkflowProvider:
             if cancel_marker.exists() and not journal.get("submitted"):
                 raise ComfyUIProviderError("canceled_by_caller", uncertain=False)
             resolved_params = dict(wf_info.get("resolved_params") or {})
+            # A prior invoke may have lost its response. Keep its journal intact
+            # and never replay a retired control or drop it to create a new order.
+            if obsolete(params) or obsolete(resolved_params):
+                raise ComfyUIProviderError("unsupported_parameter", uncertain=bool(journal.get("submitted")))
             media_slots = dict(wf_info.get("media_slot_types") or {})
             bridged_inputs = dict(journal.get("bridged_inputs") or {})
             for slot_name in media_slots:
@@ -1367,6 +1377,8 @@ class ComfyUIWorkflowProvider:
                 if not slug or not version:
                     slug, version = parse_comfyui_model_id(params.get("model"))
                 resolved_params = dict(wf_info.get("resolved_params") or {})
+                if obsolete(params) or obsolete(resolved_params):
+                    return ComfyUICancelResult(confirmed_terminal=False, reason="unsupported_parameter")
                 media_slots = dict(wf_info.get("media_slot_types") or {})
                 bridged_inputs = dict(journal.get("bridged_inputs") or {})
                 for slot_name in media_slots:
