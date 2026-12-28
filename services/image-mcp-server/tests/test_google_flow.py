@@ -189,9 +189,13 @@ class FlowTests(unittest.TestCase):
         self.assertTrue(manager.tasks.claim_task(job.task_id))
         manager._execute_channel(job)
         self.assertEqual(manager.tasks.get(job.task_id).status, "completed")
-        caps = next(e for e in manager.capabilities()["engines"] if e["engine"] == "google-flow")
+        engines = manager.capabilities()["engines"]
+        for engine in engines:
+            with self.subTest(engine=engine["engine"]):
+                self.assertFalse({"budget_currency", "budget_unit", "budget_limit_required"} & engine.keys())
+        caps = next(e for e in engines if e["engine"] == "google-flow")
         self.assertTrue(caps["enabled"])
-        self.assertEqual(caps["budget_currency"], "credits")
+        self.assertTrue(caps["project_write_authorization_required"])
         self.assertEqual(caps["supported_models"], ["nano3"])
         self.assertEqual(caps["model_catalog"][0]["display_name"], "Nano Banana 3")
         self.assertEqual(server._infer_engine_from_model("codex", "nano3"), "google-flow")

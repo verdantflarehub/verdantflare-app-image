@@ -726,7 +726,7 @@ class TaskQueueManager:
                             max_reference_images=1, accepts_reference_artifacts=True, adapter_version=google_flow.RUNTIME,
                             enabled=bool(self.flow_channel and (self.channel_directory is None or
                                 self.channel_directory.resolve("google-flow", "image") == self.flow_channel.endpoint)),
-                            budget_currency="credits", project_write_authorization_required=True))
+                            project_write_authorization_required=True))
         mj_catalog = []
         if self.midjourney_channel is not None:
             checked = False

@@ -4554,11 +4554,7 @@
           const dispName = channelDisplayName(targetId, eng.channel_name);
           const billing = targetId === 'local'
             ? '本地算力队列 · 免外部积分'
-            : eng.budget_currency === 'credits'
-              ? '按实际积分结算'
-              : eng.budget_currency === 'USD'
-                ? '按量/按次计费 (USD)'
-                : '按渠道规则计费';
+            : '按渠道规则计费';
           grp = {
             id: targetId,
             name: dispName,
