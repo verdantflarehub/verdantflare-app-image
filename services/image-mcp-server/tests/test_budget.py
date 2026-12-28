@@ -526,7 +526,8 @@ def test_pinned_workflow_budget():
         assert read()["error"]["code"] == "project_access_denied"
 
 
-def test_tryon_spec_matches_full_edit_without_opening_inputs():
+def test_tryon_spec_matches_full_edit_without_opening_inputs(monkeypatch):
+    monkeypatch.setenv("IMAGE_FACE_FUSION_API_URL", "http://image-face-fusion:8000")
     from src.providers.codex import DEFAULT_IMAGE_MODEL
     from src.providers.gemini import DEFAULT_GEMINI_MODEL
     ids = ["vfa1_01990000-0000-7000-8000-%012d" % i for i in range(5)]
@@ -540,12 +541,15 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
               patch.object(server.tasks, "create") as create,
               patch.object(server.artifacts, "get", side_effect=AssertionError("media read"))):
             args = dict(engine=engine, model=model, project_id="p")
-            for count in range(1, 5):
+            for count, operator in enumerate(("", "http://image-face-fusion-control:8080/mcp",
+                                              "https://remote.invalid/mcp", "http://unknown:8080/mcp"), 1):
+                monkeypatch.setenv("FACEFUSION_OPERATOR_MCP_URL", operator)
                 full = call("image.edit", **args, source_artifact_id=ids[0], prompt="secret",
                             reference_artifact_ids=ids[1:count + 1])
                 expected = channel._request.call_args
                 result = call("image.edit", **args, reference_count=count)
-                assert result["basis"] == full["basis"]
+                assert "face_lock_internal" not in full["basis"]
+                assert result["basis"] == full["basis"] | {"face_lock_internal": count in (1, 2)}
                 assert result["status"] == ("unknown" if engine == "codex" else "estimated")
                 assert result["items"] == full["items"]
                 assert channel._request.call_args == expected
@@ -554,7 +558,7 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
             for bad in [True, 0, 5, None, 2.0, "1"]:
                 assert "error" in call("image.edit", **args, reference_count=bad)
             for change in [dict(prompt="secret"), dict(source_artifact_id=ids[0]), dict(engine="grok"),
-                           dict(model="unknown"), dict(project_id="")]:
+                           dict(model="unknown"), dict(project_id=""), dict(face_lock_internal=True)]:
                 assert "error" in call("image.edit", **(args | change), reference_count=1)
             auth.side_effect = ValueError("denied")
             assert call("image.edit", **args, reference_count=1)["error"]["code"] == "project_access_denied"

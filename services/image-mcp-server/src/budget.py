@@ -366,6 +366,9 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         if engine in {"codex", "gemini"}:
             # The channel submission deduplicates the source and all reference aliases.
             if spec_only:
+                # TryOn may add a face swap after the edit. Report its route
+                # separately, without adding it to the provider request.
+                basis["face_lock_internal"] = internal_gpu("faceswap", queue)
                 image_count = reference_count + 1
             else:
                 ids = [args.get("source_artifact_id"), *(args.get("reference_artifact_ids") or []),
