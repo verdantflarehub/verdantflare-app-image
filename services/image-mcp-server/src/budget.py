@@ -266,7 +266,7 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         bind_inputs(args, lambda project, ids: {i: i for i in ids})
     except ValueError:
         return invalid("media")
-    engine = infer(args.get("engine", "codex"), args.get("model"))
+    engine = "muse" if personal else infer(args.get("engine", "codex"), args.get("model"))
     if tool == "image.create_set":
         prompts = args.get("prompts", [])
         if not 1 <= len(prompts) <= 12 or not all(p.strip() for p in prompts):
@@ -278,26 +278,24 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         engine = "faceswap" if tool == "image.faceswap" else "image-sr"
     elif not spec_only and not args.get("prompt", "").strip():
         return invalid("prompt")
-    if personal:
-        basis["reference_count"] = len(args.get("reference_artifact_ids") or args.get("reference_images") or [])
-        return muse_budget.quote(result, actor, project, args)
     sources = {"codex": ("chatgpt", None), "gemini": ("google", "USD"),
                "grok": ("grok", "USD"), "apimart": ("apimart", "USD"),
                "google-flow": ("google-flow", "credits"), "midjourney": ("midjourney", "gpu_minutes"),
                "comfyui": ("comfyui", None), "moss-image": ("image-moss", None),
                "faceswap": ("image-face-fusion", None), "image-sr": ("image-sr", None)}
-    if engine not in sources:
+    if not personal and engine not in sources:
         return invalid("engine")
-    source, unit = sources[engine]
     action = {"image.edit": "edit", "image.inpaint": "inpaint", "image.upscale": "upscale",
               "image.faceswap": "faceswap"}.get(tool, "generate")
     refs = args.get("reference_artifact_ids") or args.get("reference_images") or []
     reference_count = args["reference_count"] if spec_only else len(refs)
     basis.update(engine=engine, action=action, reference_count=reference_count)
-    model = args.get("model") or default_model(engine, action)
+    model = args.get("model")
+    if not model and not personal:
+        model = default_model(engine, action)
     if model and re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", model):
         basis["model"] = model
-    if action == "generate" and engine != "comfyui":
+    if not personal and action == "generate" and engine != "comfyui":
         basis["aspect_ratio"] = "16:9"
         if engine not in {"google-flow", "midjourney"}:
             basis["resolution"] = "2k"
@@ -307,6 +305,9 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         value = args.get(key)
         if type(value) is int or isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,32}", value):
             basis[key] = value
+    if personal:
+        return muse_budget.quote(result, actor, project, args)
+    source, unit = sources[engine]
     if args.get("upscale") is not None and engine not in {"google-flow", "apimart"}:
         return invalid("upscale")
     account = args.get("channel_account_id")

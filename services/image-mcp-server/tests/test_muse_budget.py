@@ -49,3 +49,34 @@ def test_private_budget_never_sends_material_or_crosses_domains():
         duplicate = response(reply).content.replace(b'"amount":', b'"amount":"5","amount":')
         client.post.side_effect = [response(catalog), muse_budget.httpx.Response(200, content=duplicate)]
         assert muse_budget.quote(result, actor, "p", args)["reason"] == "estimate_unavailable"
+
+
+def test_muse_quote_preserves_requested_specs_without_other_engine_defaults():
+    import asyncio
+    import json
+    from src import server
+
+    args = dict(project_id="p", prompt="private", engine="muse")
+    fixed = "vfa1_00000000-0000-7000-8000-000000000001"
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server, "_channel_for_engine") as provider):
+        def quote(tool, **params):
+            request = dict(args, **params)
+            if tool == "image.create_set":
+                request["prompts"] = [request.pop("prompt"), "another"]
+            result = asyncio.run(server.mcp.call_tool(
+                "image.budget", {"tool": tool, "arguments": request})).structured_content
+            assert result["status"] == "unknown" and result["points"] is None
+            assert fixed not in json.dumps(result) and "private" not in json.dumps(result)
+            return result["basis"]
+
+        base = dict(count=1, engine="muse", action="generate", reference_count=0)
+        assert quote("image.create") == base
+        assert quote("image.create", model="muse-image-2", aspect_ratio="9:16") == dict(
+            base, model="muse-image-2", aspect_ratio="9:16")
+        assert quote("image.edit", source_artifact_id=fixed, model="muse-image-2") == dict(
+            base, action="edit", model="muse-image-2")
+        assert quote("image.edit", source_artifact_id=fixed,
+                     reference_artifact_ids=[fixed[:-1] + "2"]) == dict(base, action="edit", reference_count=1)
+        assert quote("image.create_set", model="muse-image-2") == dict(base, count=2, model="muse-image-2")
+        assert not provider.mock_calls
