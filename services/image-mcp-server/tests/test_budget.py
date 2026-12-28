@@ -628,6 +628,44 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs(monkeypatch):
     assert "reference_count" not in edit["inputSchema"]["properties"]
 
 
+def test_archive_face_and_revoke_quote_validate_locators_without_accessing_media():
+    fixed = "01990000-0000-7000-8000-000000000001"
+    archive = dict(project_id="p", task_id="imgtask-" + "a" * 16, expected_sha256="b" * 64)
+    face = dict(project_id="p", request_id="f" * 32)
+    revoke = dict(project_id="p", import_id="imp_" + "c" * 32)
+    original = dict(project_id="p", idempotency_key="private-key", sha256="d" * 64, source_version_id=fixed)
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth,
+          patch.object(server, "tasks") as tasks, patch.object(server, "imports") as imports,
+          patch.object(server, "_face_delivery") as delivery, patch("src.video_archive.publish") as publish):
+        for tool, args, field in [
+            ("image.archive_for_video", archive | {"project_id": ""}, "project_id"),
+            ("image.archive_for_video", archive | {"task_id": "invalid"}, "task_id"),
+            ("image.archive_for_video", archive | {"expected_sha256": "b" * 64 + "\n"}, "expected_sha256"),
+            ("image.faceswap_status", face | {"request_id": "bad"}, "request_id"),
+            ("image.import_delete", revoke | {"import_id": "bad"}, "import_id"),
+            ("image.import_delete", revoke | {"sha256": "d" * 64}, "import_id"),
+            ("image.import_delete", original | {"sha256": "bad"}, "sha256"),
+            ("image.import_delete", original | {"source_version_id": "bad"}, "source_version_id"),
+            ("image.import_delete", original | {"idempotency_key": ""}, "idempotency_key"),
+            ("image.import", dict(project_id=" ", artifact_id="vfa1_" + fixed, purpose="source"), "project_id"),
+        ]:
+            error = call(tool, **args)["error"]
+            assert error["code"] == "invalid_argument" and error["field"] == "arguments." + field
+        auth.assert_not_called()
+        for tool, args, write in [("image.archive_for_video", archive, True), ("image.faceswap_status", face, False),
+                                  ("image.import_delete", revoke, True), ("image.import_delete", original, True)]:
+            q = call(tool, **args)
+            assert q["status"] == "free" and q["basis"] == {"count": 1}
+            assert "private-key" not in json.dumps(q)
+            auth.assert_called_once_with(server.authority_client, "p", None, require_write=write, quote=True)
+            auth.reset_mock()
+        auth.side_effect = ValueError("denied")
+        assert call("image.archive_for_video", **archive)["error"]["code"] == "project_access_denied"
+        assert not tasks.mock_calls and not imports.mock_calls
+        delivery.assert_not_called()
+        publish.assert_not_called()
+
+
 def test_lookup_quote_requires_one_locator_without_querying_tasks():
     with patch.object(server, "authorize", return_value={"organization_id": "org"}) as auth, patch.object(server, "tasks") as tasks:
         for op in ("status", "result", "cancel", "wait"):

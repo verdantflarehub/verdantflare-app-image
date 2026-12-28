@@ -254,8 +254,29 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
         if not args.get("task_id", "").strip():
             return invalid("task_id")
     project = args.get("project_id")
-    if tool in TOOLS and not (project or "").strip():
+    if (tool in TOOLS or "project_id" in schema.get("required", ())) and not (project or "").strip():
         return invalid("project_id")
+    # Match the execution locators without opening task, photo or import stores.
+    if tool == "image.archive_for_video":
+        if not re.fullmatch(r"imgtask-[0-9a-f]{16}", args["task_id"]):
+            return invalid("task_id")
+        if not re.fullmatch(r"[0-9a-f]{64}", args["expected_sha256"]):
+            return invalid("expected_sha256")
+    elif tool == "image.faceswap_status":
+        if not re.fullmatch(r"[0-9a-f]{32}", args["request_id"]):
+            return invalid("request_id")
+    elif tool == "image.import_delete":
+        from .imports import IMPORT_ID, SHA256, UUID7
+        if "import_id" in args:
+            if not IMPORT_ID.fullmatch(args["import_id"]) or set(args) - {"project_id", "import_id"}:
+                return invalid("import_id")
+        else:
+            if not args.get("idempotency_key"):
+                return invalid("idempotency_key")
+            if not SHA256.fullmatch(args.get("sha256", "")):
+                return invalid("sha256")
+            if not UUID7.fullmatch(args.get("source_version_id", "")):
+                return invalid("source_version_id")
     if project:
         try:
             actor = authorize(project)
