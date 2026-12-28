@@ -18,14 +18,14 @@ class ChannelUnavailable(Exception):
     pass
 
 
-def decode_budget(content):
-    """Never resolve ambiguous prices by accepting the last duplicate field."""
+def decode_receipt(content):
+    """Reject duplicate keys before reading prices or binding an order identity."""
     import json
 
     def unique(pairs):
         obj = dict(pairs)
         if len(obj) != len(pairs):
-            raise ValueError("duplicate budget field")
+            raise ValueError("duplicate receipt field")
         return obj
 
     try:
@@ -105,7 +105,7 @@ class ImageChannel:
                         raise ChannelRejected(code)
                     raise ChannelUnavailable('channel_response_unavailable')
             if path == "/v1/budget":
-                return decode_budget(content)
+                return decode_receipt(content)
             import json
             value = json.loads(content)
             if not isinstance(value, dict):

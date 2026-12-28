@@ -8,8 +8,20 @@ from uuid import UUID
 import httpx
 from PIL import Image
 from ..execution_fields import check_pending
-from .channel import ImageChannel, ChannelRejected, ChannelUnavailable, decode_budget
+from .channel import ImageChannel, ChannelRejected, ChannelUnavailable, decode_receipt
 from .comfyui import new_uuid7
+
+
+def valid_job_state(state, accepted):
+    # A timeout is not a refusal. Only a definite receipt can close the order.
+    if state in ("dispatching", "submission_unknown"):
+        return accepted is None
+    if state in ("pending", "rejected"):
+        return accepted is False
+    if state in ("running", "succeeded"):
+        return accepted is True
+    return state == "failed" and type(accepted) is bool
+
 
 DEFAULT_FLOW_MODEL = "nano3"
 MODELS = (DEFAULT_FLOW_MODEL,)
@@ -84,7 +96,7 @@ class FlowChannel(ImageChannel):
                 raise ChannelRejected("authorization_required" if reply.status_code == 401 else "forbidden")
             if reply.status_code != 200:
                 raise ChannelUnavailable("channel_unavailable")
-            return decode_budget(reply.content)
+            return decode_receipt(reply.content)
         except (httpx.HTTPError, ValueError):
             raise ChannelUnavailable("channel_unavailable") from None
 
@@ -142,9 +154,14 @@ class FlowChannel(ImageChannel):
                 if not tasks.flow_intent(job.task_id):
                     return
                 response = self.client.post(self.endpoint+"/v1/calls",headers=headers,json=payload)
-            result = response.raise_for_status().json()
+            response.raise_for_status()
+            result = decode_receipt(response.content)
             cid = result.get("call_id")
             if result.get("request_id") != job.task_id or not isinstance(cid,str) or not re.fullmatch("[a-f0-9]{32}",cid):
+                raise ChannelUnavailable("invalid_channel_response")
+            if (result.get("model", job.params["model"]) != job.params["model"]
+                    or result.get("capability", "image") != "image"
+                    or "accepted" not in result or not valid_job_state(result.get("state"), result["accepted"])):
                 raise ChannelUnavailable("invalid_channel_response")
             tasks.flow_call(job.task_id, cid)
             if result["state"] in ("failed","rejected"):

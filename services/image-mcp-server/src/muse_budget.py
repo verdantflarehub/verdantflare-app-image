@@ -4,7 +4,7 @@ import re
 
 import httpx
 
-from .providers.channel import ChannelUnavailable, decode_budget
+from .providers.channel import ChannelUnavailable, decode_receipt
 
 ENDPOINT = "http://muse-channel.verdantflare-app.svc.cluster.local:8000/v1/budget"
 
@@ -45,7 +45,7 @@ def quote(result, actor, project, args):
             response.raise_for_status()
         if response.status_code != 200:
             return {}
-        value = decode_budget(response.content)
+        value = decode_receipt(response.content)
         expected = ({"source", "models"} if action == "list" else
                     {"source", "model_id", "operation", "count", "status", "unit", "amount", "reason"})
         return value if value.keys() == expected and value["source"] == "muse" else {}

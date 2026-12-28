@@ -140,6 +140,37 @@ class FlowTests(unittest.TestCase):
                 ChannelDiscoveryClient.from_environment()
         self.assertEqual(constructor.call_args.args[-1]["google-flow"], self.url)
 
+    def test_ambiguous_flow_receipts_only_recover_original_call(self):
+        from src.providers.channel import ChannelUnavailable
+        manager = self.manager()
+        params = manager.prepare("google-flow", self.project, dict(prompt="square", action="generate"))
+        task = manager.tasks.create(self.project, "key", "google-flow", params)
+        manager.tasks.claim_task(task.task_id)
+        job = TaskJob(task.task_id, self.project, "google-flow", "generate", params)
+        self.lost = "submit"
+        with self.assertRaises(httpx.ReadError):
+            manager._execute_channel(job)
+        body = dict(request_id=self.key, call_id="b"*32, accepted=False, state="failed")
+        raw = json.dumps(body).encode()
+        bad = [b'{"request_id":"other",' + raw[1:], b'{"accepted":true,' + raw[1:],
+               json.dumps(dict(body, accepted=None)).encode(),
+               json.dumps(dict(body, capability="video")).encode(),
+               json.dumps(dict(body, model="other")).encode()]
+        with patch.object(self.client, "get") as get:
+            for content in bad:
+                get.return_value = httpx.Response(200, content=content, request=httpx.Request("GET", self.url))
+                with self.assertRaises(ChannelUnavailable):
+                    manager._recover_channel_unknown(manager.tasks.get(task.task_id))
+                self.assertEqual(manager.tasks.get(task.task_id).status, "running")
+                self.assertTrue(get.call_args.args[0].endswith("/by-idempotency/" + self.key))
+            get.return_value = httpx.Response(307, content=raw, request=httpx.Request("GET", self.url))
+            with self.assertRaises(httpx.HTTPStatusError):
+                manager._recover_channel_unknown(manager.tasks.get(task.task_id))
+            self.assertEqual(manager.tasks.get(task.task_id).status, "running")
+        manager._recover_channel_unknown(manager.tasks.get(task.task_id))
+        self.assertEqual(manager.tasks.get(task.task_id).status, "completed")
+        self.assertEqual(self.submissions, 1)
+
     def test_restart_after_lost_submission_recovers_original_call(self):
         self.recover_after("submit")
 
