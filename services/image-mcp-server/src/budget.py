@@ -1,6 +1,5 @@
 """Read-only Image cost estimates. Never download or upload media for pricing."""
 from datetime import datetime, timezone
-from decimal import Decimal, localcontext
 import json
 import os
 import re
@@ -132,7 +131,7 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         return result
     item = result["items"][0]
     source = item["source"]
-    allowed = ("requests", "credits", "USD", None) if source == "chatgpt" else (item["unit"],)
+    allowed = (item["unit"],)
     request = dict(action="quote", operation=operation, model_id=model,
                    count=result["basis"]["count"], spec=spec)
 
@@ -194,44 +193,6 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
             result["items"][:0] = [dict(source=source, unit=part["unit"], amount=part["amount"]) for part in parts]
         item.update(unit=unit)
         result.update(status=status, reason=reason)
-    return result
-
-
-def reference_set_quote(result, channel, actor, model, spec):
-    """Only the first turn uploads references. Each quote already covers its group."""
-    basis = result["basis"]
-    basis.pop("channel_operation")
-    groups = [
-        dict(operation="image.edit", count=1, reference_count=spec["reference_count"]),
-        dict(operation="image.generate", count=basis["count"] - 1, reference_count=0),
-    ]
-    basis["groups"] = groups
-    totals, missing, reasons = {}, {}, set()
-    for group in groups:
-        part = dict(result, basis={"count": group["count"]}, items=[result["items"][0].copy()])
-        quote = channel_quote(part, channel, actor, model, group["operation"],
-                              dict(spec, reference_count=group["reference_count"]))
-        if "error" in quote:
-            return quote
-        if quote["reason"]:
-            reasons.add(quote["reason"])
-        for item in quote["items"]:
-            unit, amount = item["unit"], item["amount"]
-            if amount is None:
-                missing[unit] = item
-            elif unit not in totals:
-                totals[unit] = item
-            else:
-                previous = totals[unit]["amount"]
-                with localcontext() as context:
-                    context.prec = len(previous) + len(amount) + 1
-                    totals[unit]["amount"] = format(Decimal(previous) + Decimal(amount), "f")
-    result["items"] = [*totals.values(), *missing.values()]
-    if missing:
-        result["status"] = "partial" if totals else "unknown"
-        result["reason"] = next(iter(reasons)) if len(reasons) == 1 else "estimate_unavailable"
-    else:
-        result.update(status="estimated", reason=None)
     return result
 
 
@@ -407,10 +368,11 @@ def estimate(tool, args, schema, authorize, infer, default_model, channel_for, c
             basis["channel_operation"] = "image." + action
             basis["reference_count"] = image_count - int(tool in {"image.edit", "image.inpaint"})
         if engine == "codex":
-            spec = dict(quality=basis["quality"], reference_count=image_count)
-            if tool == "image.create_set" and image_count and basis["count"] > 1:
-                return reference_set_quote(result, channel_for(engine), actor, model, spec)
-        elif engine == "gemini":
+            # Explicit inquiries still receive a typed reply. No membership lookup
+            # or quote is needed to create, edit, inpaint or submit a set.
+            result["reason"] = "chatgpt_budget_exempt"
+            return result
+        if engine == "gemini":
             basis.setdefault("resolution", "2k")
             spec = dict(resolution=basis["resolution"].lower(), reference_count=image_count)
             if "aspect_ratio" in basis:

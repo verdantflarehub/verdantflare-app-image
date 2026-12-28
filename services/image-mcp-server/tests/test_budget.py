@@ -154,68 +154,34 @@ def test_proxy_set_and_free():
     assert call("image.capabilities")["status"] == "free"
 
 
-def test_member_group_uses_number_of_calls_without_assuming_dollars():
-    channel = Mock()
-    rate_channel(channel, "chatgpt", server.DEFAULT_IMAGE_MODEL, None)
-    channel._request.return_value = dict(status="unknown", count=2, unit=None, amount=None,
-                                         reason="membership_rate_unknown")
-    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
-          patch.object(server.queue_manager, "chatgpt_channel", channel)):
-        result = call("image.create_set", project_id="p", prompts=["abc", "def"])
-        assert result["items"] == [dict(source="chatgpt", unit=None, amount=None)]
-        assert result["reason"] == "membership_rate_unknown"
-        channel._request.assert_called_with("POST", "/v1/budget", "org", {
-            "model_id": server.DEFAULT_IMAGE_MODEL, "count": 2, "action": "quote",
-            "operation": "image.generate", "spec": {"quality": "high", "reference_count": 0}}, timeout=3)
-        for unit in ("requests", "credits", "USD"):
-            channel._request.return_value = dict(unit=unit, amount="1.25")
-            priced = call("image.create_set", project_id="p", prompts=["abc", "def"])
-            assert priced["items"] == [dict(source="chatgpt", unit=unit, amount="1.25")]
-        channel._request.return_value = dict(unit="USD", amount="1", count=1)
-        assert call("image.create_set", project_id="p", prompts=["abc", "def"])["status"] == "unknown"
-        channel.submit.assert_not_called()
-
-
-def test_reference_set_prices_first_edit_then_remaining_generations():
-    channel = Mock()
-    rate_channel(channel, "chatgpt", server.DEFAULT_IMAGE_MODEL, None)
-    reply = channel._request.side_effect
-    edit = dict(amount="0.00000000000000000000000000001", unit="USD")
-    rest = dict(amount="2.35", unit="USD")
-
-    def grouped(method, path, org, data, **kw):
-        channel._request.return_value = edit if data["operation"] == "image.edit" else rest
-        return reply(method, path, org, data, **kw)
-
-    channel._request.side_effect = grouped
+def test_codex_explicit_budget_is_local_and_not_free():
     ref = "vfa1_01990000-0000-7000-8000-000000000001"
+    channel = Mock()
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
-          patch.object(server.queue_manager, "chatgpt_channel", channel)):
-        def query():
-            return call("image.create_set", project_id="p", prompts=["a", "b", "c"],
-                        reference_artifact_ids=[ref])
-        result = query()
-        assert result["basis"]["count"] == 3
-        requests = [c.args[3] for c in channel._request.call_args_list if c.args[3]["action"] == "quote"]
-        assert [(r["operation"], r["count"], r["spec"]["reference_count"]) for r in requests] == [
-            ("image.edit", 1, 1), ("image.generate", 2, 0)]
-        assert ref not in str(requests)
-        assert result["items"] == [dict(source="chatgpt", unit="USD", amount="2.35000000000000000000000000001")]
-        rest.update(status="unknown", amount=None, unit=None, reason="membership_rate_unknown")
-        partial = query()
-        assert partial["status"] == "partial" and [i["amount"] for i in partial["items"]] == [edit["amount"], None]
-        edit.update(rest)
-        unknown = query()
-        assert unknown["status"] == "unknown" and unknown["reason"] == "membership_rate_unknown"
-        assert unknown["items"] == [dict(source="chatgpt", unit=None, amount=None)]
-        channel.submit.assert_not_called()
+          patch.object(server.queue_manager, "chatgpt_channel", channel),
+          patch.object(server.tasks, "create") as create,
+          patch.object(server.artifacts, "get", side_effect=AssertionError("media read"))):
+        for tool, args in [
+            ("image.create", dict(prompt="private")),
+            ("image.generate", dict(prompt="private", engine="codex")),
+            ("image.create_set", dict(prompts=["private"] * 12, reference_artifact_ids=[ref])),
+            ("image.edit", dict(prompt="private", source_artifact_id=ref)),
+            ("image.inpaint", dict(prompt="private", source_artifact_id=ref, mask_artifact_id=ref[:-1] + "2")),
+        ]:
+            result = call(tool, project_id="p", **args)
+            assert result.get("reason") == "chatgpt_budget_exempt", (tool, result)
+            assert result["status"] == "unknown" and result["points"] is None
+            assert result["items"] == [dict(source="chatgpt", unit=None, amount=None)]
+            assert result["basis"]["count"] == (12 if tool == "image.create_set" else 1)
+            assert "private" not in str(result) and ref not in str(result)
+        assert not channel.mock_calls
+        create.assert_not_called()
 
 
 def test_reference_creation_uses_edit_price_and_counts_each_input_once():
     from src.providers.gemini import DEFAULT_GEMINI_MODEL
     ref = "vfa1_01990000-0000-7000-8000-000000000001"
-    for engine, source, model in [("codex", "chatgpt", server.DEFAULT_IMAGE_MODEL),
-                                  ("gemini", "google", DEFAULT_GEMINI_MODEL)]:
+    for engine, source, model in [("gemini", "google", DEFAULT_GEMINI_MODEL)]:
         channel = Mock()
         rate_channel(channel, source, model, "USD")
         channel._request.return_value = dict(amount="0.002")
@@ -580,9 +546,10 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
                 expected = channel._request.call_args
                 result = call("image.edit", **args, reference_count=count)
                 assert result["basis"] == full["basis"]
-                assert result["status"] == "estimated" and result["items"] == full["items"]
+                assert result["status"] == ("unknown" if engine == "codex" else "estimated")
+                assert result["items"] == full["items"]
                 assert channel._request.call_args == expected
-            assert channel._request.call_count == 16
+            assert channel._request.call_count == (0 if engine == "codex" else 16)
             auth.assert_called_with(server.authority_client, "p", None, require_write=True, quote=True)
             for bad in [True, 0, 5, None, 2.0, "1"]:
                 assert "error" in call("image.edit", **args, reference_count=bad)
@@ -591,7 +558,7 @@ def test_tryon_spec_matches_full_edit_without_opening_inputs():
                 assert "error" in call("image.edit", **(args | change), reference_count=1)
             auth.side_effect = ValueError("denied")
             assert call("image.edit", **args, reference_count=1)["error"]["code"] == "project_access_denied"
-            assert channel._request.call_count == 16
+            assert channel._request.call_count == (0 if engine == "codex" else 16)
             create.assert_not_called()
             channel.submit.assert_not_called()
     edit = next(t for t in server.IMAGE_TOOLS_SCHEMA if t["name"] == "image.edit")
