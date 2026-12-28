@@ -92,3 +92,24 @@ test('verified discovery alone never enables Muse', () => {
   assert.doesNotMatch(render(engine).body, /已验证|data-open-operator/);
   assert.match(render({...engine, enabled: false}).body, /未启用/);
 });
+
+test('Muse model IDs stay separate when the first display name is another model ID', () => {
+  const render = catalog();
+  const first = {model_id:'muse-image-a',display_name:'muse-image-b',operations:['image.edit']};
+  const second = {model_id:'muse-image-b',display_name:'Second',available:false,operations:['image.create']};
+  for (const models of [[first,second],[second,first]]) {
+    const {body,count} = render({model_catalog:models});
+    assert.equal(count,'1 渠道 / 2 张模型卡');
+    assert.equal(body.match(/data-model-id="muse-image-[ab]"/g).length,2);
+    const cards = body.split('data-model-id=').slice(1);
+    const a = cards.find(x => x.startsWith('"muse-image-a"'));
+    const b = cards.find(x => x.startsWith('"muse-image-b"'));
+    assert.match(a,/仅目录/);
+    assert.doesNotMatch(a,/暂不可用|文生图/);
+    assert.match(b,/暂不可用/);
+    assert.doesNotMatch(b,/图生图/);
+  }
+  const remaining = render({model_catalog:[second]});
+  assert.equal(remaining.count,'1 渠道 / 1 张模型卡');
+  assert.doesNotMatch(remaining.body,/muse-image-a|图生图/);
+});

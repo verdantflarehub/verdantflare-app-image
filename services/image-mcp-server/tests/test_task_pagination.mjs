@@ -99,6 +99,8 @@ function setup(extra = {}) {
       return reply;
     },
     loadCapabilities() {},
+    latestRuntimeEngines: [],
+    showMuseImage: false,
     actionModeCode: () => 'T2I',
     parseEpochMs: value => value ? Date.parse(value) : null,
     formatTaskDurationSlot: () => ({text:''}),
@@ -110,6 +112,8 @@ function setup(extra = {}) {
     renderChannelCatalog() {},
     ...extra
   });
+  vm.runInContext(html.slice(html.indexOf('    function catalogLoadFailed('),
+    html.indexOf('    function loadCapabilities(')), context);
   vm.runInContext(source, context);
   vm.runInContext(ratingSource, context);
   return { context, calls, replies, nodes, getNode };
@@ -306,6 +310,21 @@ test('search is sent to backend; changed query discards stale response', async (
   c.taskSearchQuery = ''; c.taskQueryEpoch++;
   await c.syncBackendTasks();
   assert.equal(calls[2], '/api/tasks?limit=50&offset=0&cleanup_summary=1');
+});
+
+test('losing dashboard access during pagination withdraws the previous Muse catalog', async () => {
+  let renders = 0;
+  const {context:c, replies, getNode} = setup({renderChannelCatalog: () => renders++});
+  replies.push(page(0, 50));
+  await c.syncBackendTasks();
+  c.latestRuntimeEngines = [{engine:'muse',model:'muse-image-2'}];
+  c.showMuseImage = true;
+  replies.push(new Error('SESSION_EXPIRED'));
+  await c.loadMoreTasks();
+  assert.equal(c.latestRuntimeEngines.length, 0);
+  assert.equal(c.showMuseImage, false);
+  assert.equal(renders, 1);
+  assert.equal(getNode('catalogRetry').hidden, false);
 });
 
 test('page failure retains tasks and cursor; manual retry succeeds; concurrent requests are blocked', async () => {

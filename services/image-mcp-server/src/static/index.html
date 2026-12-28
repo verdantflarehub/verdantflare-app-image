@@ -4600,7 +4600,7 @@
           const existing = grp.items.find(m =>
             String(m.modelId || '').toLowerCase() === lowerCode ||
             String(m.title || '').toLowerCase() === lowerCode ||
-            String(m.displayName || '').toLowerCase() === String(rawTitle).toLowerCase()
+            (!isMuse && String(m.displayName || '').toLowerCase() === String(rawTitle).toLowerCase())
           );
           const deriveCapsFromOperations = (ops) => {
             if (!Array.isArray(ops) || ops.length === 0) {
