@@ -1037,15 +1037,21 @@ class TaskStore:
                  task.task_id, task.project_id, artifact.artifact_id),
             ).fetchone() is not None
 
-    def station_output(self, task, actor, index):
+    def station_output(self, task, actor, index, *, dashboard_read=False):
         self.ensure_ready()
         with self.short_transaction() as db:
             row = db.execute("SELECT * FROM image_station_outputs WHERE task_id=? AND idx=?",
                              (task.task_id, index)).fetchone()
         if not row:
             return None
+        # Only the already-authorized dashboard can read a peer's pinned slot.
+        # Upload, recovery and order operations still match the current actor.
+        issuer = (task.request_params or {}).get("channel_authority") or {}
+        shared = (dashboard_read and task.status == "completed"
+                  and issuer.get("organization_id") == row["organization_id"]
+                  and issuer.get("user_id") == row["user_id"])
         if (row["project_id"] != task.project_id or row["organization_id"] != actor["organization_id"]
-                or row["user_id"] != actor["user_id"]):
+                or not actor.get("user_id") or (row["user_id"] != actor["user_id"] and not shared)):
             raise ValueError("project_access_denied")
         return dict(sha256=row["sha256"], size=row["size"], mime=row["mime"], filename=row["filename"],
                     content_ref=json.loads(row["content_ref"]))
@@ -1084,12 +1090,17 @@ class TaskStore:
                               task.task_id, task.artifact_id)).fetchone()
         return row["sha256"] if row else None
 
-    def archived_moss_ref(self, actor, task, sha256):
+    def archived_moss_ref(self, actor, task, sha256, *, dashboard_read=False):
         self.ensure_ready()
+        issuer = (task.request_params or {}).get("channel_authority") or {}
+        user = actor["user_id"]
+        if (dashboard_read and user and task.status == "completed"
+                and issuer.get("organization_id") == actor["organization_id"] and issuer.get("user_id")):
+            user = issuer["user_id"]
         with self._get_conn() as conn:
             row = conn.execute("SELECT content_ref FROM moss_video_archives WHERE organization_id=? "
                                "AND user_id=? AND project_id=? AND task_id=? AND artifact_id=? AND sha256=?",
-                               (actor["organization_id"], actor["user_id"], task.project_id,
+                               (actor["organization_id"], user, task.project_id,
                                 task.task_id, task.artifact_id, sha256)).fetchone()
         return json.loads(row["content_ref"]) if row and row["content_ref"] else None
 

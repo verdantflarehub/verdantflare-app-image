@@ -816,6 +816,7 @@ def _enrich_task_dict(
     tasks_store: Any = None,
     include_outputs: bool = False,
     include_nsfw: bool = True,
+    viewer: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     value = record.to_dict()
     sort_cursor = getattr(record, "sort_cursor", None)
@@ -921,6 +922,16 @@ def _enrich_task_dict(
                 if task_rating.get("rating") != "unrated":
                     rec_rating = task_rating
             value.update(ratings_store.format_ui_fields(rec_rating, can_write=True))
+    owner = (record.request_params or {}).get("channel_authority") or {}
+    if viewer and owner.get("user_id") != viewer.get("user_id"):
+        # Keep the visible result and creative settings, never the original
+        # submission identity, retry key, private inputs or channel metadata.
+        value["request_params"] = {k: v for k, v in (record.request_params or {}).items()
+                                   if k in {"prompt", "model", "aspect_ratio", "resolution", "size"}}
+        for key in ("idempotency_key", "metadata", "channel_call_id", "provider_response_id"):
+            value.pop(key, None)
+        for item in [value, *value.get("outputs", [])]:
+            item.update(can_mark_rating=False, can_clear_rating=False)
     return value
 
 
@@ -1074,6 +1085,7 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
                     })
             return {"sr_items": items, "next": offset + len(records), "more": has_more}
 
+        viewer = _extract_verified_caller(request)
         values = [
             _enrich_task_dict(
                 record,
@@ -1083,6 +1095,7 @@ async def _list_tasks_from_params(request: Request, params: Mapping[str, Any]) -
                 tasks_store=tasks_store,
                 include_outputs=False,
                 include_nsfw=include_nsfw,
+                viewer=viewer,
             )
             for record in records
         ]
@@ -1149,7 +1162,7 @@ def _attach_output_receipts(tasks: TaskStore, record, actor, outputs) -> None:
     from .providers.comfyui import is_uuid7
     for slot in outputs:
         index = slot["index"]
-        pinned = tasks.station_output(record, actor, index)
+        pinned = tasks.station_output(record, actor, index, dashboard_read=True)
         ref = None
         if pinned:
             if ((slot["sha256"], slot["size_bytes"], slot["media_type"]) !=
@@ -1157,7 +1170,7 @@ def _attach_output_receipts(tasks: TaskStore, record, actor, outputs) -> None:
                 raise ValueError("image_archive_mismatch")
             ref = pinned["content_ref"]
         elif record.engine == "moss-image" and index == 0 and slot["artifact_id"] == record.artifact_id:
-            ref = tasks.archived_moss_ref(actor, record, slot["sha256"])
+            ref = tasks.archived_moss_ref(actor, record, slot["sha256"], dashboard_read=True)
         if ref is None and not pinned:
             continue
         if not isinstance(ref, dict) or not is_uuid7(ref.get("version_id")):
@@ -1206,6 +1219,7 @@ async def api_get_task(request: Request) -> Response:
             tasks_store=tasks_store,
             include_outputs=True,
             include_nsfw=include_nsfw,
+            viewer=_extract_verified_caller(request),
         )
         if _is_project_auth_active() and record.status == "completed" and value.get("outputs"):
             try:

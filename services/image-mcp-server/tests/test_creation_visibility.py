@@ -78,6 +78,29 @@ class CreationVisibilityTests(unittest.TestCase):
             "prompt": "night " + key, "channel_authority": {"organization_id": org},
         }).task_id
 
+    def test_peer_reads_fixed_output_after_project_check_but_cannot_resume_it(self):
+        author = {"organization_id": "a", "user_id": "alice"}
+        peer = dict(author, user_id="bob")
+        task = self.store.create("team", "fixed", "gemini", {"channel_authority": author})
+        item = self.client.app.state.artifacts.create_from_bytes("team", "one.png", b"result")
+        task = self.store.update_status(task.task_id, "completed", artifact_id=item.artifact_id)
+        ref = {key: f"01900000-0000-7000-8000-{n:012d}"
+               for n, key in enumerate(("store_id", "artifact_id", "version_id"), 1)}
+        self.store.pin_station_output(task, author, 0, item.sha256, item.size_bytes, item.media_type, ref)
+        path = "/api/tasks/" + task.task_id
+        first = self.client.get(path).json()["outputs"][0]["station_receipt"]
+        self.client.headers.update({"X-User-Id": "bob"})
+        detail = self.client.get(path).json()
+        self.assertEqual(detail["outputs"][0]["station_receipt"], first)
+        self.assertNotIn("channel_authority", detail["request_params"])
+        self.assertNotIn("idempotency_key", detail)
+        with self.assertRaisesRegex(ValueError, "project_access_denied"):
+            self.store.station_output(task, peer, 0)
+        with self.assertRaisesRegex(ValueError, "project_access_denied"):
+            self.store.station_output(task, dict(peer, organization_id="b"), 0, dashboard_read=True)
+        self.grants[("a", "bob")].remove("team")
+        self.assertEqual(self.client.get(path).status_code, 403)
+
     def test_organization_works_ignore_obsolete_creator_filter_before_pagination(self):
         first = self.seed("mine","old")
         unattributed = self.seed("team","unattributed")
