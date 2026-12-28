@@ -53,11 +53,11 @@ _NON_ADMISSION_EXCLUDED = frozenset({'idempotency_conflict'})
 
 def _rejection_code(status, content):
     try:
-        import json
-        value = json.loads(bytes(content))
-    except ValueError:
+        value = decode_receipt(content)
+    except ChannelUnavailable:
         return None
-    if not isinstance(value, dict):
+    if ("call_id" in value or "accepted" in value and value["accepted"] is not False
+            or "state" in value and value["state"] != "rejected"):
         return None
     error = value.get('error')
     if status in (400, 409, 422) and isinstance(error, str) and error and error not in _NON_ADMISSION_EXCLUDED:
@@ -104,22 +104,21 @@ class ImageChannel:
                     if code:
                         raise ChannelRejected(code)
                     raise ChannelUnavailable('channel_response_unavailable')
-            if path == "/v1/budget":
-                return decode_receipt(content)
-            import json
-            value = json.loads(content)
-            if not isinstance(value, dict):
-                raise ValueError()
-            return value
+            return decode_receipt(content)
         except (httpx.HTTPError, ValueError):
             raise ChannelUnavailable('channel_response_unavailable') from None
 
     @staticmethod
     def _status(value, task_id):
-        if (value.get('schema_version') != 1 or value.get('task_id') != task_id
-                or not isinstance(value.get('call_id'), str) or not value['call_id']
-                or 'accepted' not in value
-                or not (value['accepted'] is None or type(value['accepted']) is bool)):
+        state = value.get('state')
+        accepted = value.get('accepted')
+        if (type(value.get('schema_version')) is not int or value['schema_version'] != 1
+                or value.get('task_id') != task_id
+                or not isinstance(value.get('call_id'), str) or not value['call_id'].strip()
+                or 'accepted' not in value or not (
+                    (state == 'acceptance_unknown' and accepted is None)
+                    or (state == 'rejected' and accepted is False)
+                    or (state in ('queued', 'in_queue', 'in_progress', 'completed', 'failed') and accepted is True))):
             raise ChannelUnavailable('invalid_channel_response')
         return value
 
@@ -157,11 +156,13 @@ class ImageChannel:
         if response.status_code != 404:
             return False
         try:
-            error = response.json().get('error')
-        except ValueError:
+            receipt = decode_receipt(response.content)
+        except ChannelUnavailable:
             return False
-        code = error.get('code') if isinstance(error, dict) else error
-        return isinstance(code, str) and code.lower() == 'call_not_found'
+        # Python channels and the Go channel use distinct error envelopes.
+        return (receipt == {"error": "call_not_found"} or
+                (type(receipt.get("schema_version")) is int and
+                 receipt == {"schema_version": 1, "error": {"code": "call_not_found"}}))
 
     def cleanup_unknown(self, organization, operation_ids=None):
         payload = {'operation_ids': list(operation_ids)} if operation_ids is not None else {}

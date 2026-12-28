@@ -1176,23 +1176,17 @@ class TaskQueueManager:
                     finally:
                         active_queue.task_done()
 
-    _CHANNEL_TERMINAL_UNKNOWN_REASONS = frozenset({
-        "upstream_timeout",
-        "upstream_transport_error",
-        "upstream_http_error",
-        "invalid_image_response",
-        "request_preparation_failed",
-        "proxy_unavailable",
-    })
+    @staticmethod
+    def _check_recovered_acceptance(record, result):
+        if record.phase in ("channel_running", "collecting", "collect_retry") and result.get("accepted") is not True:
+            raise ChannelUnavailable("channel_acceptance_mismatch")
 
-    @classmethod
-    def _is_channel_terminal_diagnostic(cls, result: dict[str, Any]) -> bool:
-        if not isinstance(result, dict):
-            return False
-        if result.get("state") != "acceptance_unknown" or result.get("accepted") is not None:
-            return False
-        reason = str(result.get("reason_code") or "").strip()
-        return reason in cls._CHANNEL_TERMINAL_UNKNOWN_REASONS
+    @staticmethod
+    def _channel_failed(result):
+        # Diagnostic codes describe the transport, not whether the supplier
+        # accepted the order. Only a definitive channel state closes it.
+        return ((result.get("state") == "rejected" and result.get("accepted") is False)
+                or (result.get("state") == "failed" and result.get("accepted") is True))
 
     @staticmethod
     def _format_channel_failure(result: dict[str, Any]) -> str:
@@ -1271,6 +1265,7 @@ class TaskQueueManager:
             organization = actor['organization_id']
             if recovery or record.phase is not None:
                 result = channel.recover(organization, job.task_id, job.task_id)
+                self._check_recovered_acceptance(record, result)
             else:
                 check_pending(job.params, record.request_params)
                 if runtime == 'google-channel-v1' and (
@@ -1393,11 +1388,7 @@ class TaskQueueManager:
             if runtime == 'apimart-channel-v1' and isinstance(result, dict) and 'concurrent_limit' in result:
                 self.apimart_gate.update_limit(result.get('concurrent_limit'))
                 self._wake_inflight_waiters()
-            if (
-                result['accepted'] is False
-                or result.get('state') in ('failed', 'rejected')
-                or self._is_channel_terminal_diagnostic(result)
-            ):
+            if self._channel_failed(result):
                 err = self._format_channel_failure(result)
                 existing_outputs = self.tasks.list_task_outputs(job.task_id)
                 if existing_outputs:
@@ -1566,13 +1557,10 @@ class TaskQueueManager:
             )
             return
         result = channel.recover(org, rec.task_id, rec.task_id)
+        self._check_recovered_acceptance(rec, result)
         if result.get("call_id"):
             self.tasks.record_channel_call_meta(rec.task_id, self._extract_channel_meta(result["call_id"], result))
-        if (
-            result.get("accepted") is False
-            or result.get("state") in ("failed", "rejected")
-            or self._is_channel_terminal_diagnostic(result)
-        ):
+        if self._channel_failed(result):
             err = self._format_channel_failure(result)
             existing_outputs = self.tasks.list_task_outputs(rec.task_id)
             if existing_outputs:

@@ -33,7 +33,10 @@ class TestCallAbsentProbe(unittest.TestCase):
         self.assertTrue(_channel(_not_found_go).call_absent("org-1", "imgtask-1"))
 
     def test_other_answers_are_not_absent(self):
-        for resp in (httpx.Response(404, text="gateway"),
+        for resp in (httpx.Response(404, content=b'{"error":"other","error":"call_not_found"}'),
+                     httpx.Response(404, json={"error": "call_not_found", "call_id": "existing"}),
+                     httpx.Response(404, json={"error": "call_not_found", "accepted": True}),
+                     httpx.Response(404, text="gateway"),
                      httpx.Response(404, json={"error": "account_not_found"}),
                      httpx.Response(503, json={"error": "call_not_found"}),
                      httpx.Response(200, json={"schema_version": 1})):
@@ -132,7 +135,9 @@ class TestSubmitStructuredRejection(unittest.TestCase):
             self.assertEqual(result["reason_code"], code)
 
     def test_ambiguous_failures_stay_unknown(self):
-        for resp in (httpx.Response(409, json={"error": "idempotency_conflict"}),
+        for resp in (httpx.Response(409, content=b'{"error":"idempotency_conflict","error":"blocked"}'),
+                     httpx.Response(422, json={"error": "blocked", "accepted": True}),
+                     httpx.Response(409, json={"error": "idempotency_conflict"}),
                      httpx.Response(404, json={"error": "call_not_found"}),
                      httpx.Response(500, text="boom"),
                      httpx.Response(503, json={"error": "channel_unavailable"}),

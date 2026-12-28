@@ -325,49 +325,41 @@ class ChatGPTChannelQueueTests(unittest.TestCase):
         self.assertEqual(self.artifacts.content_path(extra).read_bytes(), img2)
         self.assertEqual(extra.metadata['session_id'], 'sess-multi')
 
-    def test_diagnosed_acceptance_unknown_transitions_to_failed_on_submit_and_recover(self):
-        # 1) Direct submit returns acceptance_unknown with terminal diagnostic reason_code
-        job1 = self.job()
-        self.channel.submit.return_value = {
-            'accepted': None,
-            'state': 'acceptance_unknown',
-            'call_id': 'call-timeout-1',
-            'reason_code': 'upstream_timeout',
-        }
-        self.queue._execute_channel(job1)
-        rec1 = self.tasks.get(job1.task_id)
-        self.assertEqual(rec1.status, 'failed')
-        self.assertEqual(rec1.phase, 'failed')
-        self.assertEqual(rec1.error, 'channel_call_failed: upstream_timeout')
+    def test_recovery_cannot_reverse_confirmed_acceptance(self):
+        job = self.job()
+        self.channel.submit.return_value = dict(accepted=True, state="queued", call_id="call")
+        self.queue._execute_channel(job)
+        record = self.tasks.get(job.task_id)
+        self.channel.recover.return_value = dict(accepted=False, state="rejected", call_id="call")
+        with self.assertRaises(ChannelUnavailable):
+            self.queue._recover_channel_unknown(record)
+        with self.assertRaises(ChannelUnavailable):
+            self.queue._execute_channel(job, recovery=True)
+        self.assertEqual(self.tasks.get(job.task_id).phase, "channel_running")
+        self.channel.recover.return_value = dict(accepted=True, state="failed", call_id="call")
+        self.queue._recover_channel_unknown(record)
+        self.assertEqual(self.tasks.get(job.task_id).status, "failed")
+        self.channel.submit.assert_called_once()
 
-        # 2) Initially unknown without reason_code stays submission_unknown, then converges once diagnosed
-        params2 = self.queue.prepare('codex', 'project-test', {
-            'action': 'generate', 'prompt': 'Diagnosed later'})
-        rec2_init = self.tasks.create('project-test', 'op-diag-recover', 'codex', params2)
-        self.tasks.claim_task(rec2_init.task_id)
-        job2 = TaskJob(rec2_init.task_id, 'project-test', 'codex', 'generate', params2)
-        self.channel.submit.return_value = {
-            'accepted': None,
-            'state': 'acceptance_unknown',
-            'call_id': 'call-unknown-2',
-            'reason_code': None,
-        }
-        self.queue._execute_channel(job2)
-        rec2_mid = self.tasks.get(job2.task_id)
-        self.assertEqual(rec2_mid.status, 'running')
-        self.assertEqual(rec2_mid.phase, 'submission_unknown')
-
-        self.channel.recover.return_value = {
-            'accepted': None,
-            'state': 'acceptance_unknown',
-            'call_id': 'call-unknown-2',
-            'reason_code': 'upstream_http_error',
-        }
-        self.queue._recover_channel_unknown(rec2_mid)
-        rec2_done = self.tasks.get(job2.task_id)
-        self.assertEqual(rec2_done.status, 'failed')
-        self.assertEqual(rec2_done.phase, 'failed')
-        self.assertEqual(rec2_done.error, 'channel_call_failed: upstream_http_error')
+    def test_diagnostic_does_not_decide_acceptance(self):
+        job = self.job()
+        receipt = dict(accepted=None, state="acceptance_unknown", call_id="call-timeout",
+                       provider_request_id="remote", reason_code="upstream_timeout")
+        self.channel.submit.return_value = receipt
+        self.queue._execute_channel(job)
+        for reason in ("upstream_timeout", "upstream_transport_error", "upstream_http_error",
+                       "invalid_image_response", "request_preparation_failed", "proxy_unavailable"):
+            self.channel.recover.return_value = dict(receipt, reason_code=reason)
+            self.queue._recover_channel_unknown(self.tasks.get(job.task_id))
+            rec = self.tasks.get(job.task_id)
+            self.assertEqual((rec.status, rec.phase), ("running", "submission_unknown"))
+            self.assertEqual(rec.request_params["channel_result_meta"]["provider_request_id"], "remote")
+            self.assertEqual(self.channel.recover.call_args.args[1:], (job.task_id, job.task_id))
+        self.channel.recover.return_value = dict(receipt, state="completed", accepted=True, reason_code=None)
+        self.queue._recover_channel_unknown(rec)
+        self.assertEqual(self.tasks.get(job.task_id).status, "completed")
+        self.channel.submit.assert_called_once()
+        self.legacy.generate.assert_not_called()
 
 
 class ChannelWorkerFailureTests(unittest.IsolatedAsyncioTestCase):

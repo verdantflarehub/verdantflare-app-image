@@ -42,6 +42,17 @@ class GoogleChannelTests(unittest.TestCase):
             channel = self.adapter(lambda request: httpx.Response(200, json=value))
             self.assertIsNone(channel.submit('org', 'task', 'op', 'model', {})['accepted'])
 
+    def test_contradictions_and_duplicate_fields_never_close_an_order(self):
+        for raw in (b'{"schema_version":1,"task_id":"task","call_id":"call","accepted":true,'
+                    b'"accepted":false,"state":"rejected"}',
+                    *(json.dumps(dict(self.status(), state=state, accepted=accepted)).encode()
+                      for state, accepted in (("failed", None), ("completed", False), ("rejected", True),
+                                              ("acceptance_unknown", False), ("invalid", True)))):
+            channel = self.adapter(lambda request: httpx.Response(200, content=raw))
+            self.assertIsNone(channel.submit("org", "task", "op", "model", {})["accepted"])
+            with self.assertRaises(ChannelUnavailable):
+                channel.recover("org", "task", "op")
+
     def test_valid_image_and_corruption(self):
         buffer = io.BytesIO()
         Image.new('RGB', (2, 2)).save(buffer, format='PNG')
