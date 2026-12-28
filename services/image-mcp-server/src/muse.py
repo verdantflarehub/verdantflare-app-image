@@ -1,6 +1,11 @@
 """Personal Muse is catalog-only. Never infer a different execution channel."""
 import re
 
+from .execution_fields import LIMITS
+
+
+_ORDER_CONTROLS = frozenset(LIMITS)
+
 
 def selected(channel, model):
     if isinstance(channel, str) and channel.strip().lower() == "muse":
@@ -55,7 +60,7 @@ def submit_intent(orders, *, task, key, account, model, operation, parameters):
     if (not isinstance(model, str) or model != parameters.get("model")
             or not re.fullmatch(r"muse-image(?:-[a-z0-9]+)*", model)):
         raise ValueError("wrong_model")
-    if parameters.keys() & {"budget", "points", "budget_limit", "approval", "approved", "approval_id"}:
+    if not _ORDER_CONTROLS.isdisjoint(parameters):
         raise ValueError("unsupported_parameter")
     return orders.submit(task=task, key=key, account=account, model=model,
                          operation=operation, parameters=parameters)

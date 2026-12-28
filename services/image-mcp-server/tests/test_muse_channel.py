@@ -105,3 +105,19 @@ def test_catalog_invalid_snapshot_and_stale_notice():
     caps = {"catalog_notices": notices, "engines": [{"engine": "Muse", "model": "photo"}]}
     assert muse.catalog_notices(caps) == [other]
     assert len(notices) == 2
+
+
+@pytest.mark.parametrize("operation", ["generate", "edit"])
+@pytest.mark.parametrize("field", [
+    "budget_limit", "budget_unit", "price_ceiling", "budget_per_call", "total_budget",
+    "points", "platform_points", "budget", "approval", "approved", "approval_id",
+    "quote_id", "budget_approved",
+])
+def test_no_pricing_controls_reach_private_orders(field, operation):
+    orders = Mock(media="image")
+    model = "muse-image-2"
+    parameters = {"engine": "muse", "model": model, field: None}
+    with pytest.raises(ValueError, match="unsupported_parameter"):
+        muse.submit_intent(orders, task="t", key="k", account="a", model=model,
+                           operation=operation, parameters=parameters)
+    orders.submit.assert_not_called()
