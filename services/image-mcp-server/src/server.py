@@ -84,7 +84,7 @@ from .style_api import ImageServer, StyleAPI
 from .channel_authority import CALLER, authorize, create_client as create_authority_client
 from .providers.google_channel import GoogleChannel
 from .providers.google_flow import DEFAULT_FLOW_MODEL, FlowChannel
-from . import budget
+from . import budget, photocraft_spec
 from .providers.midjourney import ImageWeightError, MidjourneyChannel
 from .providers.channel import ImageChannel
 from .channel_discovery_client import ChannelDiscoveryClient
@@ -828,6 +828,9 @@ async def image_budget(tool: str, arguments: dict[str, Any]) -> types.CallToolRe
     For TryOn edit pricing only, image.edit accepts project_id, engine, model
     and reference_count (1-4, excluding the source) instead of media and text.
     """
+    if tool in photocraft_spec.OUTPUTS:
+        result = await asyncio.to_thread(photocraft_spec.quote, authority_client, CALLER.get(), tool, arguments)
+        return _result(result, is_error="error" in result)
     schema = next((entry["inputSchema"] for entry in IMAGE_TOOLS_SCHEMA if entry["name"] == tool), None)
     if schema is None:
         schema = next((t.input_schema for t in await mcp.list_tools() if t.name == tool), None)
@@ -2643,9 +2646,15 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         caller = {'user_id': request.headers.get('X-User-Id', ''),
                   'organization_id': request.headers.get('X-Organization-Id', '')}
         context = CALLER.set(caller if valid else None)
+        binding = None
+        if valid and all(len(request.headers.getlist(k)) == 1 for k in
+                         ("X-User-Id", "X-Organization-Id", "X-Request-Id", "X-PhotoCraft-Version", "Authorization")):
+            binding = (request.headers["X-Request-Id"], request.headers["X-PhotoCraft-Version"])
+        spec_context = photocraft_spec.CONTEXT.set(binding)
         try:
             return await self._dispatch(request, call_next)
         finally:
+            photocraft_spec.CONTEXT.reset(spec_context)
             CALLER.reset(context)
 
     async def _dispatch(self, request: Request, call_next):
