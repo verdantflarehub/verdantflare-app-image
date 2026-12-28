@@ -12,7 +12,7 @@ from urllib.parse import quote
 import httpx
 
 from ..execution_fields import check_pending
-from .channel import ImageChannel, ChannelUnavailable
+from .channel import ImageChannel, ChannelUnavailable, decode_receipt
 from .google_flow import image_info
 from .apimart import normalize_apimart_params
 
@@ -192,16 +192,19 @@ def normalize(params):
 
 def _submit_rejection(response):
     try:
-        payload = response.json()
-    except ValueError:
+        payload = decode_receipt(response.content)
+    except ChannelUnavailable:
         return None
-    if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+    if (type(payload.get("schema_version")) is not int or payload["schema_version"] != 1
+            or any(k in payload for k in ("account_id", "accepted", "call_id", "state"))):
         return None
     error = payload.get("error")
     if not isinstance(error, dict) or not isinstance(error.get("code"), str):
         return None
     code, reason = error["code"], error.get("reason")
-    if 400 <= response.status_code < 500:
+    if code == "idempotency_conflict" or reason == "idempotency_conflict":
+        return None
+    if 400 <= response.status_code < 500 and response.status_code != 408:
         return reason if isinstance(reason, str) and reason else code
     if (response.status_code == 503 and code == "channel_unavailable"
             and isinstance(reason, str) and reason in PRE_ADMISSION_REASONS):
@@ -255,10 +258,24 @@ class MidjourneyChannel(ImageChannel):
 
     @staticmethod
     def status(value):
-        if (value.get("schema_version") != 1 or "accepted" not in value
-                or not (value["accepted"] is None or type(value["accepted"]) is bool)
-                or not re.fullmatch(r"call_[0-9a-f]+", value.get("call_id", ""))
-                or not isinstance(value.get("account_id"), str)):
+        state, accepted = value.get("state"), value.get("accepted")
+        if ("error" in value or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+                or "accepted" not in value or (accepted is not None and type(accepted) is not bool)
+                or not isinstance(value.get("call_id"), str) or not re.fullmatch(r"call_[0-9a-f]+", value["call_id"])
+                or not isinstance(value.get("account_id"), str) or not value["account_id"].strip()
+                or type(value.get("account_pinned", False)) is not bool):
+            raise ChannelUnavailable("invalid_channel_response")
+        if state == "queued":
+            valid = accepted is not True
+        elif state in ("submitting", "acceptance_unknown"):
+            valid = accepted is None
+        elif state in ("running", "succeeded"):
+            valid = accepted is True
+        elif state == "failed":
+            valid = accepted is not None
+        else:
+            valid = state in ("canceled", "cancelled", "rejected") and accepted is False
+        if not valid:
             raise ChannelUnavailable("invalid_channel_response")
         return value
 
@@ -351,10 +368,20 @@ class MidjourneyChannel(ImageChannel):
                         tasks.midjourney_rejected(job.task_id)
                         tasks.update_status(job.task_id, "failed", phase="failed", error=reason, expected_status="running")
                         return
-            value = self.status(response.raise_for_status().json())
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ChannelUnavailable("invalid_channel_response")
+            value = self.status(decode_receipt(response.content))
+            requested = rec.request_params.get("channel_account_id")
+            if (requested and (requested != value["account_id"] or value.get("account_pinned") is False)) or (
+                    rec.request_params.get("account_locked") and rec.request_params.get("account_id") != value["account_id"]):
+                raise ChannelUnavailable("channel_account_mismatch")
             tasks.flow_call(job.task_id, value["call_id"])
-            tasks.midjourney_account(job.task_id, value["account_id"], locked=value["accepted"] is not False)
-            if value["state"] in ("failed", "canceled", "rejected"):
+            # The channel may reassign an unpinned queued call before claiming it.
+            # Both queued and submitting can have a null acceptance flag.
+            locked = bool(requested or value.get("account_pinned") or value["state"] != "queued")
+            tasks.midjourney_account(job.task_id, value["account_id"], locked=locked)
+            if value["state"] in ("failed", "canceled", "cancelled", "rejected"):
                 tasks.update_status(job.task_id, "failed", phase="failed", error=value.get("reason_code") or "channel_rejected")
                 return
             if value["state"] != "succeeded" or value["accepted"] is not True:

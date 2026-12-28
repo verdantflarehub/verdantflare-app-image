@@ -239,11 +239,14 @@ class MidjourneyTests(unittest.TestCase):
         self.assertEqual((turbo_cfg, turbo_digest), ({}, ""))
 
     def test_three_value_accepted(self):
-        for accepted in (None, False, True):
-            self.channel.status(dict(schema_version=1, call_id="call_abc", account_id="default", accepted=accepted))
+        for state, accepted in (("queued", None), ("queued", False), ("submitting", None),
+                                ("running", True), ("failed", False), ("failed", True), ("cancelled", False)):
+            self.channel.status(dict(schema_version=1, call_id="call_abc", account_id="default",
+                                     state=state, accepted=accepted))
         for accepted in (0, 1, "true"):
             with self.assertRaises(ChannelUnavailable):
-                self.channel.status(dict(schema_version=1, call_id="call_abc", account_id="default", accepted=accepted))
+                self.channel.status(dict(schema_version=1, call_id="call_abc", account_id="default",
+                                         state="running", accepted=accepted))
 
     def test_budget_and_unverified_adapters(self):
         for params in (dict(action="edit"), dict(action="inpaint"), dict(upscale="2k"), dict(budget_limit="1"), dict(budget_limit="1", budget_unit="USD")):
@@ -712,6 +715,79 @@ class MidjourneyTests(unittest.TestCase):
             manager.tasks.claim_task(bad_task.task_id)
             with self.assertRaisesRegex(ValueError, "source_integrity_failed"):
                 manager._execute_channel(TaskJob(bad_task.task_id, self.project, "midjourney", "edit", params))
+
+    def test_unpinned_queue_reassignment_stops_at_submission(self):
+        manager = self.manager()
+        job = self.create(manager)
+        receipt = dict(schema_version=1, call_id="call_1234", account_id="default",
+                       state="queued", accepted=None, account_pinned=False)
+        methods = []
+
+        def handle(req):
+            if req.url.path == "/v1/capabilities":
+                return self.handle(req)
+            methods.append(req.method)
+            if req.method == "GET":
+                self.assertEqual(req.url.path, "/v1/calls/by-idempotency/" + job.task_id)
+            return httpx.Response(200, json=receipt)
+
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client):
+            manager._execute_channel(job)
+            self.assertFalse(manager.tasks.get(job.task_id).request_params["account_locked"])
+            receipt.update(state="submitting", account_id="acct_12345678")
+            manager._execute_channel(job, recovery=True)
+            params = manager.tasks.get(job.task_id).request_params
+            self.assertTrue(params["account_locked"])
+            self.assertEqual(params["account_id"], "acct_12345678")
+            receipt.update(state="running", accepted=True, account_id="default")
+            with self.assertRaises(ChannelUnavailable):
+                manager._execute_channel(job, recovery=True)
+            receipt.update(account_id="acct_12345678", state="failed", accepted=None)
+            with self.assertRaises(ChannelUnavailable):
+                manager._execute_channel(job, recovery=True)
+            receipt.update(state="running", accepted=True)
+            manager._execute_channel(job, recovery=True)
+            self.assertEqual(manager.tasks.get(job.task_id).phase, "channel_running")
+            self.assertEqual(methods, ["POST", "GET", "GET", "GET", "GET"])
+
+    def test_pinned_queue_rejects_reassignment(self):
+        manager = self.manager()
+        job = self.create(manager)
+        job.params["channel_account_id"] = "default"
+        receipt = dict(schema_version=1, call_id="call_1234", account_id="default",
+                       state="queued", accepted=None, account_pinned=True)
+
+        def handle(req):
+            if req.url.path == "/v1/capabilities":
+                return self.handle(req)
+            return httpx.Response(200, json=receipt)
+
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client):
+            manager._execute_channel(job)
+            receipt.update(account_id="acct_12345678")
+            with self.assertRaises(ChannelUnavailable):
+                manager._execute_channel(job, recovery=True)
+            task = manager.tasks.get(job.task_id)
+            self.assertEqual(task.request_params["account_id"], "default")
+            self.assertTrue(task.request_params["account_locked"])
+            self.assertEqual(task.phase, "channel_queued")
+
+    def test_conflicting_submit_is_not_non_admission(self):
+        manager = self.manager()
+        job = self.create(manager)
+        def handle(req):
+            if req.url.path == "/v1/capabilities":
+                return self.handle(req)
+            if req.method == "POST":
+                return httpx.Response(409, json=dict(schema_version=1, error={"code": "idempotency_conflict"}))
+            return httpx.Response(200, content=b'{"state":"running","state":"failed","schema_version":1,'
+                                  b'"account_id":"default","accepted":false,"call_id":"call_1234"}')
+        with httpx.Client(transport=httpx.MockTransport(handle)) as client, patch.object(self.channel, "client", client):
+            with self.assertRaises(httpx.HTTPStatusError):
+                manager._execute_channel(job)
+            with self.assertRaises(ChannelUnavailable):
+                manager._execute_channel(job, recovery=True)
+            self.assertEqual(manager.tasks.get(job.task_id).phase, "submitting")
 
     def test_channel_queued_phase_and_transition_to_running(self):
         import asyncio
