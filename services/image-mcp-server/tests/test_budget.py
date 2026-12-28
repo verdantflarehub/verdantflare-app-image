@@ -634,7 +634,9 @@ def test_flow_budget_model_absence_requires_valid_catalog_or_explicit_denial():
     with binding, patch.object(server, "authorize", return_value=dict(organization_id="org", user_id="user")):
         client.post.side_effect = [listing(row)]
         assert check() == expected
-        for rows in ([], [row, row], [dict(row, unit="USD")], [dict(row, reference_count=[False])]):
+        for rows in ([], [row, row], [dict(row, unit="USD")], [dict(row, reference_count=[False])],
+                     [dict(row, extra=True)], [dict(row, aspect_ratio=["16:9", "16:9"])],
+                     [dict(row, upscale=[" "])]):
             client.post.side_effect = [listing(*rows)]
             assert check()["status"] == "unknown"
         current = listing(dict(row, model_id=target))

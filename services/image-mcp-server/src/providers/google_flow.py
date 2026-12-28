@@ -87,21 +87,24 @@ def image_info(data, mime, digest):
 def catalog_excludes(rows, operation, model):
     """Only a complete, unambiguous Flow listing can establish absence."""
     dimensions = dict(aspect_ratio=str, reference_count=int, upscale=str)
+    fields = {"operation", "unit", "model_id", *dimensions}
+    option = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,159}")
     seen = set()
     for row in rows:
-        if (not isinstance(row, dict) or row.get("operation") != operation
+        if (not isinstance(row, dict) or row.keys() != fields
+                or row.get("operation") != operation
                 or row.get("unit") != "credits"):
             return False
         name = row.get("model_id")
-        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,159}", name)
-                or name in seen):
+        if (not isinstance(name, str) or not option.fullmatch(name) or name in seen):
             return False
         seen.add(name)
         for key, kind in dimensions.items():
             values = row.get(key)
             if (not isinstance(values, list) or (not values and key != "upscale")
                     or any(type(v) is not kind for v in values)
-                    or (kind is str and not all(values))
+                    or len(set(values)) != len(values)
+                    or (kind is str and not all(option.fullmatch(v) for v in values))
                     or (kind is int and min(values) < 0)):
                 return False
     return bool(seen) and model not in seen
