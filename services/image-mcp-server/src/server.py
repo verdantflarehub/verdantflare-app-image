@@ -1872,6 +1872,8 @@ def _resolve_rating_target(version_id: str, project_id: str | None = None) -> tu
 
 def _is_task_nsfw(task_id: str, artifact_id: str | None, *, task: Any = None) -> bool:
     store = _active_ratings()
+    if getattr(task, "engine", None) == "muse" and store.is_nsfw(task_id, allow_task_fallback=False):
+        return True
     if task is not None:
         try:
             specs, _, _ = collect_ordered_output_specs(task, artifacts, tasks, strict_primary=False)
@@ -1930,6 +1932,12 @@ def image_rate_content(
 
 
 def _authorize_task_operation(task, *, require_write: bool) -> None:
+    if getattr(task, "engine", None) == "muse":
+        actor = authorize(authority_client, task.project_id, require_write=require_write)
+        saved = task.request_params.get("channel_authority") or {}
+        if any(not actor.get(k) or saved.get(k) != actor[k] for k in ("organization_id", "user_id")):
+            raise TaskNotFound("submission_not_found")
+        return
     if getattr(task, "engine", None) == "google-flow":
         actor = authorize(authority_client, task.project_id, None, require_write=require_write)
         if actor["organization_id"] != task.request_params["channel_authority"]["organization_id"]:
@@ -2097,7 +2105,18 @@ def _order_identity(task):
             "reconciliation_required": task.phase in {"submitting", "submission_unknown"}}
 
 
+def _muse_phase(value):
+    return value if value in (
+        "muse_queued", "muse_acceptance_unknown", "muse_running", "muse_collecting",
+        "muse_collection_failed", "muse_awaiting_collection", "muse_awaiting_import",
+        "muse_failed", "muse_cancelled", "muse_registered",
+    ) else None
+
+
 def _build_status_payload(task, *, include_result: bool = False) -> dict[str, Any]:
+    if task.engine == "muse":
+        return dict(task_id=task.task_id, project_id=task.project_id, engine="muse", status=task.status,
+                    phase=_muse_phase(task.phase))
     payload: dict[str, Any] = {
         **_order_identity(task),
         "task_id": task.task_id,
@@ -2156,6 +2175,8 @@ def _build_status_payload(task, *, include_result: bool = False) -> dict[str, An
 
 
 def _refresh_attention_task(task):
+    if task.engine == "muse":
+        return task
     if task.status == "running" and task.phase in _ATTENTION_TASK_PHASES:
         try:
             if task.engine == "comfyui":
@@ -2183,7 +2204,10 @@ async def _wait_for_task(
         return rec
 
     def _poll_once():
-        rec = _refresh_attention_task(tasks.get(task_id))
+        rec = tasks.get(task_id)
+        if rec.engine == "muse":
+            _authorize_task_operation(rec, require_write=False)
+        rec = _refresh_attention_task(rec)
         if _is_task_nsfw(rec.task_id, rec.artifact_id, task=rec):
             raise TaskNotFound(f"NOT_FOUND: {task_id}")
         return rec
@@ -2198,7 +2222,8 @@ async def _wait_for_task(
         while True:
             event.clear()
             task = await asyncio.to_thread(_poll_once)
-            if task.status in _TERMINAL_TASK_STATUSES or task.phase in _ATTENTION_TASK_PHASES:
+            muse_attention = task.engine == "muse" and task.phase in ("muse_acceptance_unknown", "muse_collection_failed")
+            if task.status in _TERMINAL_TASK_STATUSES or task.phase in _ATTENTION_TASK_PHASES or muse_attention:
                 payload = await asyncio.to_thread(_build_status_payload, task, include_result=True)
                 payload["timed_out"] = False
                 return payload
@@ -2226,13 +2251,14 @@ def image_status(task_id: str = "", project_id: str | None = None,
         actor = authorize(authority_client, project_id, require_write=False)
         task = tasks.find_submission(project_id, idempotency_key)
         saved = (task.request_params.get("channel_authority") or {}) if task else {}
-        if (not task or any(saved.get(k) != actor[k] for k in ("organization_id", "user_id"))
+        if (not task or any(not actor.get(k) or saved.get(k) != actor[k] for k in ("organization_id", "user_id"))
                 or _is_task_nsfw(task.task_id, task.artifact_id, task=task)):
             raise TaskNotFound("submission_not_found")
         if task.project_id != project_id or task.idempotency_key != idempotency_key:
             raise TaskNotFound("submission_not_found")
         return _result(dict(project_id=task.project_id, idempotency_key=task.idempotency_key,
-                            task_id=task.task_id, status=task.status))
+                            task_id=task.task_id, status=task.status,
+                            **({"phase": _muse_phase(task.phase)} if task.engine == "muse" else {})))
     if not task_id:
         raise ValueError("task_id_required")
     task = tasks.get(task_id)
@@ -2260,6 +2286,9 @@ def image_cancel(task_id: str, project_id: str | None = None) -> types.CallToolR
     _authorize_task_operation(task, require_write=True)
     if _is_task_nsfw(task.task_id, task.artifact_id):
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
+    if task.engine == "muse":
+        from . import muse
+        return _result(muse.unavailable(), is_error=True)
     if getattr(task, "order_id", None):
         current = tasks.cancel_order(task)
         outcome = ("confirmed" if current.status == "canceled" else "already_terminal"
@@ -2394,6 +2423,21 @@ def image_result(task_id: str, execution_proof_only: bool = False, original: boo
         _authorize_task_operation(task, require_write=False)
     if _is_task_nsfw(task.task_id, task.artifact_id, task=task):
         raise TaskNotFound(f"NOT_FOUND: {task_id}")
+    if task.engine == "muse":
+        from . import muse
+        if execution_proof_only or task.phase != "muse_registered" or not _has_registered_outputs(task):
+            return _result(muse.unavailable(), is_error=True)
+        result = _registered_result(task, original, output_index)
+        current = tasks.get(task_id)
+        _authorize_task_operation(current, require_write=False)
+        if current != task:
+            raise TaskNotFound("output_not_found")
+        if (result.get("status") != "completed" or not result.get("outputs")
+                or _is_task_nsfw(task.task_id, task.artifact_id, task=task)
+                or any(_active_ratings().is_nsfw(item["artifact_id"], allow_task_fallback=False)
+                       for item in result["outputs"])):
+            raise TaskNotFound("output_not_found")
+        return _result(result)
     if execution_proof_only:
         from .execution_proof import proof
         authorize(authority_client, task.project_id, require_write=False)
@@ -2441,7 +2485,9 @@ def image_list(
     allowed = []
     checked = {}
     for record in records:
-        key = (record.project_id, record.engine, (record.request_params.get("channel_authority") or {}).get("organization_id"))
+        authority = record.request_params.get("channel_authority") or {}
+        key = (record.project_id, record.engine, authority.get("organization_id"),
+               authority.get("user_id") if record.engine == "muse" else None)
         if key not in checked:
             try:
                 _authorize_task_operation(record, require_write=False)

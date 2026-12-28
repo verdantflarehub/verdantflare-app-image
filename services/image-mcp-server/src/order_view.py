@@ -115,10 +115,17 @@ def registered_result(task, tasks, ratings, actor, *, original, index):
     rows = tasks.list_task_outputs(task.task_id)
     expected = 4 if task.engine == "midjourney" else (
         (task.request_params.get("channel_result_meta") or {}).get("expected_output_count") or 1)
+    if task.engine == "muse":
+        if task.phase != "muse_registered" or not rows or rows[0]["artifact_id"] != task.artifact_id:
+            raise ValueError("original_receipt_required")
+        expected = tasks.muse_output_count(task.task_id)
     owner = task.request_params.get("channel_authority") or {}
     if any(not actor.get(k) or actor[k] != owner.get(k) for k in ("organization_id", "user_id")):
         raise TaskNotFound("output_not_found")
     if not rows or len(rows) != expected or any(row["output_index"] != i for i, row in enumerate(rows)):
+        raise ValueError("original_receipt_required")
+    measured = tasks.muse_image_specs(task.task_id) if task.engine == "muse" else {}
+    if measured and len(measured) != expected:
         raise ValueError("original_receipt_required")
     available = []
     hidden = 0
@@ -131,6 +138,9 @@ def registered_result(task, tasks, ratings, actor, *, original, index):
         if ratings.is_nsfw(row["artifact_id"], allow_task_fallback=False):
             continue
         pinned = tasks.station_output(task, actor, slot)
+        if task.engine == "muse" and (not pinned or not pinned.get("content_ref")
+                or row["artifact_id"] != "vfa1_" + pinned["content_ref"].get("version_id", "")):
+            raise ValueError("original_receipt_required")
         if pinned is None:
             pinned = dict(sha256=row["sha256"], size=row["size_bytes"], mime=row["media_type"])
         if (row["sha256"], row["size_bytes"], row["media_type"]) != (
@@ -140,13 +150,20 @@ def registered_result(task, tasks, ratings, actor, *, original, index):
         if not original and validation != "passed":
             hidden += 1
             continue
+        specs = {}
+        if measured:
+            from .muse import display_specs
+            info = measured.get(slot)
+            if not info or any(info[k] != row[k] for k in ("sha256", "width", "height")):
+                raise ValueError("original_receipt_required")
+            specs = display_specs(info)
         ref = verify_original(tasks, task, actor, slot, pinned)
         if not pinned.get("content_ref"):
             tasks.pin_station_output(task, actor, slot, pinned["sha256"], pinned["size"], pinned["mime"], ref)
         receipt = dict(artifact_id="vfa1_"+ref["version_id"], sha256=pinned["sha256"], size=pinned["size"])
         available.append(dict(index=slot, station_receipt=receipt, artifact_id=receipt["artifact_id"],
                               sha256=pinned["sha256"], size_bytes=pinned["size"], media_type=pinned["mime"],
-                              width=row["width"], height=row["height"], validation=validation,
+                              width=row["width"], height=row["height"], validation=validation, **specs,
                               delivery="validated" if validation == "passed" else "original_only"))
     if not available and not hidden:
         raise TaskNotFound("output_not_found")

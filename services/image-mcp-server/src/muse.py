@@ -1,5 +1,6 @@
 """Personal Muse is catalog-only. Never infer a different execution channel."""
 import re
+from fractions import Fraction
 
 from .execution_fields import LIMITS
 
@@ -14,6 +15,17 @@ def selected(channel, model):
         return False
     name = model.strip().lower()
     return bool(re.fullmatch(r"muse(?:[-_ .:]+(?:image|video)(?:[-_ .:]+[a-z0-9]+)*)?", name))
+
+
+def display_specs(info):
+    """Keep encoded dimensions intact. EXIF 5 through 8 exchange the display axes."""
+    w, h, orientation = (info.get(k) for k in ("width", "height", "orientation"))
+    if any(type(v) is not int or v < 1 for v in (w, h, orientation)) or orientation > 8:
+        raise ValueError("invalid_image_specs")
+    ratio = Fraction(h, w) if orientation >= 5 else Fraction(w, h)
+    if info.get("aspect_ratio") != f"{ratio.numerator}:{ratio.denominator}":
+        raise ValueError("invalid_image_specs")
+    return dict(orientation=orientation, aspect_ratio=info["aspect_ratio"])
 
 
 def catalog_notices(capabilities):

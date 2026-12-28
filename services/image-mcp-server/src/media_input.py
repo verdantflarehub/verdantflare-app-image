@@ -127,6 +127,12 @@ def public_result(payload):
     fixed = receipt.get("artifact_id") if isinstance(receipt, dict) else None
     if isinstance(fixed, str) and re.fullmatch(FIXED, fixed):
         result["artifact_id"] = fixed
+        if "orientation" in payload and "aspect_ratio" in payload:
+            from .muse import display_specs
+            try:
+                result.update(display_specs(payload))
+            except ValueError:
+                pass  # Never copy malformed metadata through the public field filter.
     elif "artifact_id" in (result.get("result") or {}):
         result["artifact_id"] = result["result"]["artifact_id"]
     elif payload.get("artifact_id") and "outputs" in payload:

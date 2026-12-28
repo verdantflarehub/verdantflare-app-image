@@ -654,16 +654,32 @@ def _project_config_error() -> JSONResponse | None:
     return None
 
 
+def _muse_viewer() -> tuple[str, str]:
+    # Only the middleware can attest the caller. Query tokens and raw headers
+    # alone must not expose a personal order.
+    actor = CALLER.get() or {}
+    if not _is_project_auth_active():
+        return "", ""
+    return actor.get("organization_id") or "", actor.get("user_id") or ""
+
+
 def _authorize_dashboard_project(
     request: Request,
     project_id: str,
     *,
     saved_org: str | None = None,
+    task: Any = None,
     require_write: bool = False,
 ) -> JSONResponse | None:
     """Enforce project-level authorization when Project service or caller identity context is active."""
     no_store = {"Cache-Control": "no-store"}
     caller = _extract_verified_caller(request)
+    personal = getattr(task, "engine", None) == "muse"
+    if personal:
+        org, user = _muse_viewer()
+        owner = (task.request_params or {}).get("channel_authority") or {}
+        if not org or not user or (owner.get("organization_id"), owner.get("user_id")) != (org, user):
+            return JSONResponse({"code": "ACCESS_DENIED", "error": "access_denied"}, status_code=403, headers=no_store)
     error = _project_config_error()
     if error is not None:
         return error
@@ -682,6 +698,8 @@ def _authorize_dashboard_project(
             if code == "project_access_denied":
                 return JSONResponse({"code": "ACCESS_DENIED", "error": "access_denied"}, status_code=403, headers=no_store)
             return JSONResponse({"code": "AUTHORITY_UNAVAILABLE", "error": code}, status_code=503, headers=no_store)
+        if personal and (verified.get("organization_id"), verified.get("user_id")) != (org, user):
+            return JSONResponse({"code": "ACCESS_DENIED", "error": "access_denied"}, status_code=403, headers=no_store)
         if saved_org and str(verified.get("organization_id") or "").strip() != saved_org:
             return JSONResponse({"code": "ACCESS_DENIED", "error": "access_denied"}, status_code=403, headers=no_store)
         return None
@@ -709,7 +727,7 @@ def _infer_recent_writable_project(request: Request) -> str:
     if tasks_store is None or not hasattr(tasks_store, "list_tasks"):
         return "default"
     try:
-        records, _ = tasks_store.list_tasks(limit=50, include_nsfw=True)
+        records, _ = tasks_store.list_tasks(limit=50, include_nsfw=True, muse_viewer=_muse_viewer())
     except TypeError:
         records, _ = tasks_store.list_tasks(limit=50)
     checked: set[tuple[str, str | None]] = set()
@@ -969,6 +987,7 @@ def _history_scope(request: Request, project_id: str | None = None, *, orders: b
         allowed(project_id)
     return {
         "organization_id": caller["organization_id"] if caller else None,
+        "muse_viewer": _muse_viewer(),
         "project_allowed": allowed if not project_id and (orders or _is_project_auth_active()) else None,
     }
 
@@ -1192,7 +1211,7 @@ async def api_get_task(request: Request) -> Response:
             _authorize_dashboard_project,
             request,
             record.project_id,
-            saved_org=_saved_task_org(record),
+            task=record, saved_org=_saved_task_org(record),
             require_write=False,
         )
         if denied is not None:
@@ -1561,7 +1580,7 @@ async def _resolve_and_authorize_artifact(
         _authorize_dashboard_project,
         request,
         target_project_id,
-        saved_org=_saved_task_org(matched_task) if matched_task is not None else None,
+        task=matched_task, saved_org=_saved_task_org(matched_task) if matched_task is not None else None,
         require_write=False,
     )
     if denied is not None:
@@ -1873,7 +1892,7 @@ async def api_update_task_title(request: Request) -> Response:
             _authorize_dashboard_project,
             request,
             existing.project_id,
-            saved_org=_saved_task_org(existing),
+            task=existing, saved_org=_saved_task_org(existing),
             require_write=True,
         )
         if denied is not None:
@@ -1958,6 +1977,8 @@ async def api_cleanup_tasks(request: Request) -> Response:
     if clean_failed:
         failed_records, _ = tasks_store.list_tasks(status="failed", engine=engine, limit=10000, include_nsfw=True)
         for rec in failed_records:
+            if rec.engine == "muse":
+                continue
             if selection and rec.task_id not in selection["task_ids"]:
                 continue
             try:
@@ -1992,7 +2013,7 @@ async def api_order_delivery(request: Request) -> Response:
         if _saved_task_org(task) and not _is_project_auth_active():
             return JSONResponse({"code":"AUTHORITY_UNAVAILABLE"}, status_code=503)
         denied = await asyncio.to_thread(_authorize_dashboard_project, request, task.project_id,
-                                         saved_org=_saved_task_org(task), require_write=kind != "read")
+                                         task=task, saved_org=_saved_task_org(task), require_write=kind != "read")
         if denied is not None:
             return denied
         ratings = _get_ratings_store(request)
@@ -2034,7 +2055,7 @@ async def api_recover_order(request: Request) -> Response:
         if not os.getenv("IMAGE_PROJECT_SERVICE_URL") or not os.getenv("IMAGE_PROJECT_SERVICE_TOKEN"):
             return JSONResponse({"code": "AUTHORITY_UNAVAILABLE"}, status_code=503)
         denied = await asyncio.to_thread(_authorize_dashboard_project, request, rec.project_id,
-                                         saved_org=_saved_task_org(rec), require_write=True)
+                                         task=rec, saved_org=_saved_task_org(rec), require_write=True)
         if denied is not None:
             return denied
         ratings = _get_ratings_store(request)
@@ -2064,12 +2085,12 @@ async def api_delete_task(request: Request) -> Response:
             _authorize_dashboard_project,
             request,
             rec.project_id,
-            saved_org=_saved_task_org(rec),
+            task=rec, saved_org=_saved_task_org(rec),
             require_write=True,
         )
         if denied is not None:
             return denied
-        if rec.order_id:
+        if rec.engine == "muse" or rec.order_id:
             return JSONResponse({"code": "GENERATION_ORDER_RETAINED"}, status_code=409)
         queue_mgr = getattr(request.app.state, "queue_manager", None)
         confirmed_terminal = False
@@ -2180,7 +2201,7 @@ async def api_task_content_rating(request: Request) -> Response:
             _authorize_dashboard_project,
             request,
             task.project_id,
-            saved_org=_saved_task_org(task),
+            task=task, saved_org=_saved_task_org(task),
             require_write=True,
         )
         if denied is not None:

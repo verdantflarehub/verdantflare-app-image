@@ -293,6 +293,8 @@ class TaskQueueManager:
         # 3. 恢复历史未消费的 queued 任务
         pending = self.tasks.get_queued_tasks()
         for rec in pending:
+            if rec.engine == "muse":
+                continue  # Only the private host can resume an original Muse order.
             action = rec.request_params.get("action", "generate")
             await self.enqueue(rec.task_id, rec.project_id, rec.engine, action, rec.request_params)
 
@@ -321,6 +323,8 @@ class TaskQueueManager:
         action: str,
         params: dict[str, Any],
     ) -> None:
+        if engine.strip().lower() == "muse":
+            raise ValueError("channel_unavailable")
         job = TaskJob(
             task_id=task_id,
             project_id=project_id,
@@ -1508,6 +1512,8 @@ class TaskQueueManager:
                     print(f"[TaskQueue] _collect_channels 巡检异常: {exc!r}", flush=True)
 
     def _recover_channel_unknown(self, rec: TaskRecord) -> None:
+        if rec.engine == "muse":
+            return
         if rec.phase == "archive_pending":
             finish = self._finish_moss_archive if rec.engine == "moss-image" else self._finish_local_archive
             self._track_recovery(rec.task_id, lambda: finish(rec.task_id))
@@ -1907,6 +1913,7 @@ class TaskQueueManager:
         def records_for(status, *, include_orders: bool = False):
             records, _ = self.tasks.list_tasks(status=status, engine=engine,
                                               limit=-1 if task_ids is not None else 10000, include_nsfw=True)
+            records = [rec for rec in records if rec.engine != "muse"]
             if not include_orders:
                 # Never send an active/unknown order to destructive legacy cleanup endpoints.
                 records = [rec for rec in records if not rec.order_id]

@@ -205,6 +205,12 @@ CREATE TABLE IF NOT EXISTS moss_video_archives (
     write_id TEXT NOT NULL UNIQUE, content_ref TEXT,
     PRIMARY KEY(organization_id, user_id, project_id, task_id)
 );
+CREATE TABLE IF NOT EXISTS muse_image_specs (
+    task_id TEXT NOT NULL, output_index INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+    orientation INTEGER NOT NULL CHECK(orientation BETWEEN 1 AND 8),
+    aspect_ratio TEXT NOT NULL, PRIMARY KEY(task_id, output_index)
+);
 CREATE TABLE IF NOT EXISTS image_station_outputs (
     task_id TEXT NOT NULL, idx INTEGER NOT NULL, project_id TEXT NOT NULL,
     organization_id TEXT NOT NULL, user_id TEXT NOT NULL,
@@ -1615,6 +1621,59 @@ class TaskStore:
                     return rec
             return None
 
+    def muse_image_specs(self, task_id):
+        with self.short_transaction() as conn:
+            return {r["output_index"]: dict(r) for r in conn.execute(
+                "SELECT * FROM muse_image_specs WHERE task_id=?", (task_id,))}
+
+    def muse_output_count(self, task_id):
+        with self.short_transaction() as conn:
+            return conn.execute("SELECT COUNT(*) FROM image_station_outputs WHERE task_id=?", (task_id,)).fetchone()[0]
+
+    def sync_muse_history(self, task_id, project):
+        """Apply a private receipt projection to the locked original only."""
+        self.ensure_ready()
+        with self.short_transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            if not row or row["engine"] != "muse":
+                raise TaskNotFound(task_id)
+            change = project(TaskRecord.from_row(row))
+            if not change:
+                return
+            fixed = None
+            if len(change) == 3:
+                outputs = change[2]
+                actor = TaskRecord.from_row(row).request_params["channel_authority"]
+                now = datetime.now(timezone.utc).isoformat()
+                from .muse import display_specs
+                for slot, item in enumerate(outputs):
+                    info = item["info"]
+                    specs = display_specs(info)
+                    conn.execute("""INSERT INTO muse_image_specs
+                                 (task_id,output_index,sha256,width,height,orientation,aspect_ratio)
+                                 VALUES(?,?,?,?,?,?,?)""",
+                                 (task_id, slot, item["sha256"], info["width"], info["height"],
+                                  specs["orientation"], specs["aspect_ratio"]))
+                    if info["output_count"] != len(outputs):
+                        raise ValueError("invalid_output_count")
+                    ref = json.dumps(item["content_ref"], sort_keys=True, separators=(",", ":"))
+                    conn.execute("""INSERT INTO task_outputs(task_id,project_id,output_index,artifact_id,
+                                  sha256,media_type,width,height,size_bytes,state,created_at,updated_at)
+                                  VALUES(?,?,?,?,?,?,?,?,?,'committed',?,?)""",
+                                 (task_id, row["project_id"], slot, "vfa1_" + item["content_ref"]["version_id"],
+                                  item["sha256"], info["mime"], info["width"], info["height"], info["size"], now, now))
+                    conn.execute("INSERT INTO image_originals(task_id,idx,sha256,write_id,upload_id,put_started) "
+                                 "VALUES(?,?,?,?,?,1)", (task_id, slot, item["sha256"], item["write_id"], item["upload_id"]))
+                    conn.execute("INSERT INTO image_station_outputs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                 (task_id, slot, row["project_id"], actor["organization_id"], actor["user_id"],
+                                  item["sha256"], info["size"], info["mime"], ref, ""))
+                fixed = "vfa1_" + outputs[0]["content_ref"]["version_id"]
+            conn.execute("UPDATE tasks SET status=?, phase=?, updated_at=?,artifact_id=COALESCE(?,artifact_id) "
+                         "WHERE task_id=?", (*change[:2], datetime.now(timezone.utc).isoformat(), fixed, task_id))
+            conn.commit()
+        self.notify_task_updated(task_id)
+
     def update_status(
         self,
         task_id: str,
@@ -1697,6 +1756,7 @@ class TaskStore:
         orders_only: bool = False,
         organization_id: str | None = None,
         project_allowed: Callable[[str], bool] | None = None,
+        muse_viewer: tuple[str, str] | None = None,
     ) -> tuple[list[TaskRecord], int]:
         self.ensure_ready()
         conditions: list[str] = []
@@ -1704,7 +1764,19 @@ class TaskStore:
 
         if orders_only:
             conditions.append("order_id IS NOT NULL AND order_id != ''")
+        if muse_viewer is not None:
+            # Restrict both the count and the cursor page before grouping by project.
+            org, user = muse_viewer
+            if not org or not user:
+                conditions.append("engine != 'muse'")
+            else:
+                authority = "CASE WHEN json_valid(request_params) THEN request_params ELSE '{}' END"
+                conditions.append(
+                    f"(engine != 'muse' OR (json_extract({authority}, '$.channel_authority.organization_id') = ? "
+                    f"AND json_extract({authority}, '$.channel_authority.user_id') = ?))")
+                params.extend((org, user))
         if cleanup_only:
+            conditions.append("engine != 'muse'")
             conditions.append("(status = 'failed' OR (status = 'running' AND phase IN ('submission_unknown', 'collect_retry')))")
         if project_id:
             conditions.append("project_id = ?")
@@ -1809,6 +1881,9 @@ class TaskStore:
                 ")"
             )
         )
+        # This aggregate has no verified owner. Scoped dashboard stats
+        # use list_tasks with the authenticated Muse viewer instead.
+        where_clause += (" AND " if where_clause else "WHERE ") + "engine != 'muse'"
         with self._get_conn() as conn:
             cur = conn.execute(
                 f"""
@@ -1933,7 +2008,7 @@ class TaskStore:
         with self._get_conn() as conn:
             conn.execute("UPDATE tasks SET status='failed', phase='collection_failed', "
                          "error='result_collection_failed', updated_at=? "
-                         "WHERE order_id IS NOT NULL AND status='running' AND phase='collecting'", (now,))
+                         "WHERE engine != 'muse' AND order_id IS NOT NULL AND status='running' AND phase='collecting'", (now,))
             conn.execute(
                 """
                 UPDATE tasks
@@ -1946,14 +2021,14 @@ class TaskStore:
                 (now,),
             )
             conn.execute("UPDATE tasks SET phase='submission_unknown', error='submission_unknown', "
-                         "updated_at=? WHERE status='running' AND order_id IS NOT NULL AND phase='submitting'", (now,))
+                         "updated_at=? WHERE engine != 'muse' AND status='running' AND order_id IS NOT NULL AND phase='submitting'", (now,))
             cur = conn.execute(
                 """
                 UPDATE tasks
                 SET phase = 'submission_unknown',
                     error = '服务重启，原调用结果待确认；未重新提交',
                     updated_at = ?
-                WHERE status = 'running' AND phase IS NULL AND engine NOT IN ('grok', 'moss-image', 'comfyui')
+                WHERE status = 'running' AND phase IS NULL AND engine NOT IN ('grok', 'moss-image', 'comfyui', 'muse')
                   AND COALESCE(json_extract(request_params, '$.channel_runtime'), '') NOT IN ('google-channel-v1', 'chatgpt-channel-v1', 'google-flow-channel-v1', 'midjourney-channel-v1')
                 """,
                 (now,),
@@ -2005,7 +2080,7 @@ class TaskStore:
         with self._get_conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
-                "SELECT status, phase, error, artifact_id, request_params, order_id FROM tasks WHERE task_id = ?",
+                "SELECT engine, status, phase, error, artifact_id, request_params, order_id FROM tasks WHERE task_id = ?",
                 (task_id,),
             )
             row = cur.fetchone()
@@ -2021,7 +2096,7 @@ class TaskStore:
             receipt_rows = conn.execute(
                 "SELECT artifact_id FROM channel_output_receipts WHERE task_id = ?", (task_id,)
             ).fetchall()
-            if is_generation_order_retained(
+            if row["engine"] == "muse" or is_generation_order_retained(
                 order_id=row["order_id"],
                 status=row["status"],
                 phase=row["phase"],
