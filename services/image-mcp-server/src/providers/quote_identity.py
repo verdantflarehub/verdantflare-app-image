@@ -8,7 +8,8 @@ def budget_token(source, execution_token):
     prefix = {"google": "GOOGLE", "grok": "GROK", "google-flow": "GOOGLE_FLOW"}[source]
     key = prefix + "_IMAGE_BUDGET_TOKEN"
     mode = os.getenv(prefix + "_BUDGET_MODE", "shared")
-    if mode == "shared":
+    # A partially mounted binding must never select the execution credential.
+    if mode == "shared" and key not in os.environ:
         return execution_token
     token = os.getenv(key, "")
     if (mode != "dedicated" or len(token) < 32 or not token.isascii()

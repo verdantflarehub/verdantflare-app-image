@@ -142,11 +142,12 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         return channel._request("POST", "/v1/budget", actor["organization_id"], data, timeout=3)
 
     try:
-        if source in {"google", "grok"} and os.getenv(source.upper() + "_BUDGET_MODE", "shared") != "shared":
-            if not isinstance(channel, ImageChannel):
-                raise ChannelRejected("authorization_required")
-            token = budget_token(source, channel.token)
-            if token != channel.token:
+        if source in {"google", "grok"}:
+            execution = getattr(channel, "token", None)
+            token = budget_token(source, execution)
+            if token != execution:
+                if not isinstance(channel, ImageChannel):
+                    raise ChannelRejected("authorization_required")
                 channel = ImageChannel(channel.endpoint, token, channel.client)
         catalog = read(dict(action="list", operation=operation))
         if (not isinstance(catalog, dict) or catalog.keys() != {"source", "models"}
