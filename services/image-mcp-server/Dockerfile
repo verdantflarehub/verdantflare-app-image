@@ -1,3 +1,6 @@
+FROM scratch AS muse-client
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#416a32a9329386745d08c076b4bbd91b230b5e7b:clients/python /client/
+
 FROM docker.io/library/python:3.11.10-slim
 
 ARG PYPI_INDEX_URL=https://pypi.org/simple
@@ -14,6 +17,9 @@ ENV IMAGE_MCP_SERVICE_VERSION=${SERVICE_VERSION}
 RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" . && pip check
 
 COPY src ./src
+COPY --from=muse-client /client/muse_*.py /opt/muse-client/
+ENV PYTHONPATH=/opt/muse-client
+RUN python3 -B -c "from muse_installation import text_host, image_reader; from src.channel_authority import authorize; from src.tasks import TaskRecord; import muse_output, muse_studio, muse_video"
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
