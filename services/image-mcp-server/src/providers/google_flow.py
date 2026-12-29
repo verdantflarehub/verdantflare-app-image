@@ -93,8 +93,8 @@ def image_info(data, mime, digest):
         return image.size
 
 
-def catalog_excludes(rows, operation, model):
-    """Only a complete, unambiguous Flow listing can establish absence."""
+def catalog_models(rows, operation):
+    """Return the model IDs only for a complete, unambiguous Flow listing."""
     dimensions = dict(aspect_ratio=str, reference_count=int, upscale=str)
     fields = {"operation", "unit", "model_id", *dimensions}
     option = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,159}")
@@ -103,10 +103,10 @@ def catalog_excludes(rows, operation, model):
         if (not isinstance(row, dict) or row.keys() != fields
                 or row.get("operation") != operation
                 or row.get("unit") != "credits"):
-            return False
+            return None
         name = row.get("model_id")
         if (not isinstance(name, str) or not option.fullmatch(name) or name in seen):
-            return False
+            return None
         seen.add(name)
         for key, kind in dimensions.items():
             values = row.get(key)
@@ -115,8 +115,8 @@ def catalog_excludes(rows, operation, model):
                     or len(set(values)) != len(values)
                     or (kind is str and not all(option.fullmatch(v) for v in values))
                     or (kind is int and min(values) < 0)):
-                return False
-    return bool(seen) and model not in seen
+                return None
+    return seen or None
 
 
 class FlowChannel(ImageChannel):

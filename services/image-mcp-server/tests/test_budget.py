@@ -395,7 +395,7 @@ def test_flow_budget_stops_at_gateway_denial():
     from src.providers.google_flow import FlowChannel
     actor = dict(organization_id="org", user_id="user")
     row = dict(model_id="nano3", operation="image.generate", unit="credits",
-               reference_count=[0], aspect_ratio=["16:9"])
+               reference_count=[0], aspect_ratio=["16:9"], upscale=[])
     for status, code in [(401, "authorization_required"), (403, "forbidden")]:
         for phase in ("list", "quote"):
             calls = []
@@ -426,7 +426,8 @@ def test_untrusted_budget_replies_never_set_a_price():
             ("google-flow", "flow_channel", FlowChannel, "google-flow", "nano3", "credits"),
             ("gemini", "google_channel", ImageChannel, "google", DEFAULT_GEMINI_MODEL, "USD")):
         row = dict(model_id=model, operation="image.generate", unit=unit)
-        listing = dict(source=source, models=[dict(row, reference_count=[0], aspect_ratio=["16:9"], resolution=["2k"])])
+        sizes = {"upscale": ["2k", "4k"]} if source == "google-flow" else {"resolution": ["2k"]}
+        listing = dict(source=source, models=[dict(row, reference_count=[0], aspect_ratio=["16:9"], **sizes)])
         quote = dict(row, source=source, count=1, status="estimated", amount="0", reason=None)
         part = dict(unit=unit, amount="0.01", source="other")
         for phase, bad in [
@@ -464,7 +465,7 @@ def test_flow_quotes_without_staging_references():
           patch.object(server.queue_manager, "flow_channel", channel)):
         for credits in (0, 17, None):
             row = dict(model_id="nano3", operation="image.edit", unit="credits")
-            listing = dict(source="google-flow", models=[dict(row, reference_count=[1], aspect_ratio=["16:9"])])
+            listing = dict(source="google-flow", models=[dict(row, reference_count=[1], aspect_ratio=["16:9"], upscale=["2k", "4k"])])
             quote = dict(row, source="google-flow", count=1, status="unknown" if credits is None else "estimated",
                          amount=None if credits is None else str(credits), reason="rate_unknown" if credits is None else None)
             client.post.side_effect = [httpx.Response(200, json=value) for value in (listing, quote)]
@@ -713,6 +714,19 @@ def test_flow_budget_model_absence_requires_valid_catalog_or_explicit_denial():
                      [dict(row, upscale=[" "])]):
             client.post.side_effect = [listing(*rows)]
             assert check()["status"] == "unknown"
+        # A matching model in a malformed listing cannot authorize a price lookup.
+        match = dict(row, model_id=target)
+        for rows in ([{k: v for k, v in match.items() if k != "upscale"}],
+                     [dict(match, reference_count=[0, False])],
+                     [dict(match, aspect_ratio=["16:9", "16:9"])],
+                     [dict(match, upscale=[" "])], [dict(match, points=0)],
+                     [match, dict(match, operation="other")], [match, dict(row, unit="USD")]):
+            client.post.reset_mock()
+            client.post.side_effect = [listing(*rows), httpx.Response(503)]
+            result = check()
+            assert result["status"] == "unknown" and result["items"][0]["amount"] is None
+            assert client.post.call_count == 1
+            assert client.post.call_args.kwargs["json"]["action"] == "list"
         current = listing(dict(row, model_id=target))
         client.post.side_effect = [current, httpx.Response(422, json=error)]
         assert check() == expected

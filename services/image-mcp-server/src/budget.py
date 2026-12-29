@@ -152,8 +152,12 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         if (not isinstance(catalog, dict) or catalog.keys() != {"source", "models"}
                 or catalog["source"] != source or not isinstance(catalog["models"], list)):
             return result
-        if source == "google-flow" and google_flow.catalog_excludes(catalog["models"], operation, model):
-            return {"error": {"code": "capability_not_supported", "field": "arguments.model"}}
+        if source == "google-flow":
+            models = google_flow.catalog_models(catalog["models"], operation)
+            if models is None:
+                return result
+            if model not in models:
+                return {"error": {"code": "capability_not_supported", "field": "arguments.model"}}
         rows = [row for row in catalog["models"] if isinstance(row, dict)
                 and row.get("model_id") == model and row.get("operation") == operation]
         if len(rows) != 1 or "unit" not in rows[0] or rows[0]["unit"] not in allowed:
