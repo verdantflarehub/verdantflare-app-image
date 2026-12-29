@@ -2683,6 +2683,12 @@ _SR_PUBLIC_PATH_RE = re.compile(
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
+        if request.url.path == "/internal/muse/collect":
+            notice = getattr(request.app.state, "muse_notice", None)
+            if notice is None:
+                from starlette.responses import Response as EmptyResponse
+                return EmptyResponse(status_code=404)
+            return await notice.handle(request)
         # Trust identity headers only when Studio's internal bearer is verified.
         tokens = expected_dashboard_tokens()
         auth_header = request.headers.get('authorization', '')
@@ -2746,15 +2752,25 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 @contextlib.asynccontextmanager
 async def _muse_collection(app):
     policy = getattr(mcp, "muse_collection_policy", None)
+    notice = None
+    if os.getenv("MUSE_IMAGE_COLLECT_TOKEN"):
+        if policy is not None:
+            raise ValueError("ambiguous_collection_policy")
+        from muse_notice import Notice
+        policy = notice = Notice("image", expected_dashboard_tokens())
     if policy is None:
         yield
         return
     from muse_collection import collection_session
     async with collection_session("image", policy) as dispatch:
         app.state.muse_collect = dispatch
+        if notice is not None:
+            app.state.muse_notice = notice
         try:
             yield
         finally:
+            if notice is not None:
+                del app.state.muse_notice
             del app.state.muse_collect
 
 
