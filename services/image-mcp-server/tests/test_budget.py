@@ -152,6 +152,59 @@ def test_fixed_style_references_only_validate_quote_dimensions():
             normalize(dict(args, action="generate", style_references=[ref]))
 
 
+def test_midjourney_catalog_evidence_before_quote():
+    channel = Mock()
+    row = dict(model_id="midjourney-v8.2", operation="image.generate", unit="gpu_minutes",
+               speed=["fast", "relax"], stealth=[False, True])
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "midjourney_channel", channel),
+          patch.object(server.tasks, "create") as create,
+          patch.object(server.queue_manager, "enqueue") as enqueue):
+        def query(rows, model="midjourney-v9", speed="fast"):
+            channel._request.reset_mock()
+            channel._request.return_value = dict(source="midjourney", models=rows)
+            reply = call("image.create", engine="midjourney", model=model, project_id="p",
+                         prompt="private", speed=speed)
+            channel._request.assert_called_once_with("POST", "/v1/budget", "org",
+                                                     dict(action="list", operation="image.generate"), timeout=3)
+            return reply
+
+        empty = query([])
+        assert empty["reason"] == "budget_catalog_empty" and empty["status"] == "unknown"
+        assert empty["items"] == [dict(source="midjourney", unit="gpu_minutes", amount=None)]
+        assert empty["points"] is None
+        assert query([row])["error"] == {"code": "capability_not_supported", "field": "arguments.model"}
+        assert query([row], row["model_id"], "turbo")["error"]["field"] == "arguments.speed"
+        for rows in ([row, row], [None], [dict(row, operation="image.edit")], [dict(row, unit="USD")],
+                     [dict(row, speed=["fast", "fast"])], [dict(row, stealth=[0, 1])],
+                     [dict(row, extra=True)], [dict(row, model_id="")], [dict(row, speed=[{}])]):
+            assert query(rows)["reason"] == "estimate_unavailable"
+        create.assert_not_called()
+        enqueue.assert_not_called()
+
+
+def test_midjourney_inpaint_uses_its_own_catalog_without_speed():
+    channel = Mock()
+    src, guide, mask = [f"vfa1_01990000-0000-7000-8000-00000000000{i}" for i in (1, 2, 3)]
+    args = dict(project_id="p", engine="midjourney", model="midjourney-v8.2", prompt="private",
+                source_artifact_id=src, reference_artifact_ids=[guide], mask_artifact_id=mask, wait_seconds=0)
+    with (patch.object(server, "authorize", return_value={"organization_id": "org"}),
+          patch.object(server.queue_manager, "midjourney_channel", channel)):
+        assert "error" in call("image.inpaint", **args, speed="fast")
+        channel._request.assert_not_called()
+        channel._request.return_value = dict(source="midjourney", models=[])
+        assert call("image.inpaint", **args)["reason"] == "budget_catalog_empty"
+        channel._request.assert_called_once_with("POST", "/v1/budget", "org",
+                                                 dict(action="list", operation="image.inpaint"), timeout=3)
+        rate_channel(channel, "midjourney", args["model"], "gpu_minutes")
+        channel._request.return_value = dict(amount="0")
+        result = call("image.inpaint", **args)
+        assert result["items"] == [dict(source="midjourney", unit="gpu_minutes", amount="0")]
+        assert channel._request.call_args.args[3] == dict(action="quote", operation="image.inpaint",
+                                                          model_id=args["model"], count=1, spec={})
+        channel.submit.assert_not_called()
+
+
 def test_read_only_midjourney_budget():
     channel = Mock()
     with (patch.object(server, "authorize", return_value={"organization_id": "org"}),

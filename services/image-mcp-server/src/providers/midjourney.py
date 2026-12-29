@@ -108,6 +108,27 @@ def image_weight_schema(cap):
     return (cap.get("parameter_schema") or {}).get("properties", {}).get("iw")
 
 
+def budget_models(rows, operation):
+    """Only a complete operation-specific list can establish model absence."""
+    models = set()
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {"model_id", "operation", "unit", "speed", "stealth"}
+                or row["operation"] != operation or row["unit"] != "gpu_minutes"):
+            return None
+        model, speeds, stealth = row["model_id"], row["speed"], row["stealth"]
+        if (not isinstance(model, str) or model not in CAPABILITY_PREFIX_BY_MODEL or model in models
+                or (operation == "image.inpaint" and model != "midjourney-v8.2")
+                or (operation == "image.edit" and model == "midjourney-v9")
+                or not isinstance(speeds, list) or not speeds
+                or any(speed not in ("fast", "relax", "turbo") for speed in speeds)
+                or len(set(speeds)) != len(speeds)
+                or not isinstance(stealth, list) or len(stealth) != 2
+                or any(type(flag) is not bool for flag in stealth) or stealth[0] == stealth[1]):
+            return None
+        models.add(model)
+    return models
+
+
 def normalize(params, *, style_id_pattern=LOCAL_STYLE_ID):
     p = dict(params)
     if p.get("action") not in ("generate", "edit", "inpaint") or p.get("upscale") is not None:

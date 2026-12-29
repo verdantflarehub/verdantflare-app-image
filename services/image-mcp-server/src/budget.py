@@ -152,8 +152,11 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         if (not isinstance(catalog, dict) or catalog.keys() != {"source", "models"}
                 or catalog["source"] != source or not isinstance(catalog["models"], list)):
             return result
-        if source == "google-flow":
-            models = google_flow.catalog_models(catalog["models"], operation)
+        if source in {"google-flow", "midjourney"}:
+            if source == "midjourney" and not catalog["models"]:
+                return dict(result, reason="budget_catalog_empty")
+            parse = midjourney.budget_models if source == "midjourney" else google_flow.catalog_models
+            models = parse(catalog["models"], operation)
             if models is None:
                 return result
             if model not in models:
@@ -166,6 +169,8 @@ def channel_quote(result, channel, actor, model, operation, spec, *, flow_projec
         for key, value in spec.items():
             choices = row.get(key)
             if not isinstance(choices, list) or not any(type(x) is type(value) and x == value for x in choices):
+                if source == "midjourney":
+                    return invalid(key)
                 return result
         quote = read(request)
     except ChannelRejected as exc:
