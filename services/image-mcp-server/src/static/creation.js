@@ -456,8 +456,11 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
     } catch (error) {
       if (!activeDraft()) return
       entry.retry = true
-      note.textContent = /CHECK_PREVIOUS_SUBMISSION/.test(error?.message || error?.code || '')
-        ? '请先查回上次未确认的任务。' : '无法取得报价，已保留输入。请核对模型和素材后重查。'
+      const code = error?.message || error?.code
+      note.textContent = code === 'QUOTE_OPTION_UNAVAILABLE'
+        ? '当前渠道不支持所选型号或规格。输入已保留，请调整后重新查询。'
+        : /CHECK_PREVIOUS_SUBMISSION/.test(code || '')
+          ? '请先查回上次未确认的任务。' : '无法取得报价，已保留输入。请核对模型和素材后重查。'
     } finally {
       if (estimate === entry) {
         entry.busy = false
