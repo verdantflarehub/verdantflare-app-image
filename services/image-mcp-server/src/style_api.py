@@ -139,7 +139,21 @@ class ImageServer(MCPServer):
         if name in TOOLS:
             from . import muse
             if isinstance(arguments, dict) and muse.selected(arguments.get("engine"), arguments.get("model")):
-                data = muse.unavailable()
+                host = getattr(self, "muse_host", None)
+                if host is not None and name in {"image.create", "image.generate"}:
+                    import sqlite3
+                    from . import server
+                    from .tasks import TaskConflict
+                    try:
+                        data = await asyncio.to_thread(
+                            host.create, "image", dict(arguments), server.tasks,
+                            lambda project: server.authorize(server.authority_client, project, require_write=True))
+                        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
+                                                    structured_content=data, is_error=False)
+                    except (ValueError, RuntimeError, OSError, sqlite3.Error, TaskConflict, TaskNotFound, httpx.HTTPError):
+                        data = {"error": {"code": "muse_submission_unconfirmed", "retryable": False}}
+                else:
+                    data = muse.unavailable()
                 return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(data))],
                                             structured_content=data, is_error=True)
             try:

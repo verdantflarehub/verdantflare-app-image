@@ -927,7 +927,7 @@ class TaskStore:
                 "SELECT status, engine FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
-            if not row or row["status"] != "queued":
+            if not row or row["engine"] == "muse" or row["status"] != "queued":
                 return "skipped"
             if max_inflight is not None:
                 target_engine = (engine or row["engine"] or "").lower()
