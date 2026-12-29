@@ -2749,6 +2749,15 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
+def _muse_creation():
+    if getattr(mcp, "muse_execution_policy", None) is None:
+        if getattr(mcp, "muse_host", None) is not None:
+            raise ValueError("unmanaged_muse_host")
+        return contextlib.nullcontext()
+    from muse_installation import creation_session
+    return creation_session(mcp, "image", expected_dashboard_tokens())
+
+
 @contextlib.asynccontextmanager
 async def _muse_collection(app):
     policy = getattr(mcp, "muse_collection_policy", None)
@@ -2801,7 +2810,8 @@ async def lifespan(app: Starlette):
             if getattr(mcp.session_manager, "_has_started", False):
                 mcp.session_manager._has_started = False
             async with mcp.session_manager.run(), _muse_collection(app):
-                yield
+                with _muse_creation():
+                    yield
         finally:
             if faceswap_recovery is not None:
                 faceswap_recovery.cancel()
