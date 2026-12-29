@@ -1,5 +1,12 @@
+FROM docker.io/library/golang:1.25-bookworm AS muse-proxy
+WORKDIR /src
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#e6f8b839d8215a171f148d128e63e85696e76bc7:internal/domainproxy /src/
+ENV CGO_ENABLED=0 GOWORK=off GOPROXY=off
+RUN go mod init github.com/verdantflarehub/verdantflare-app-muse/internal/domainproxy && \
+    go test ./... && go build -trimpath -buildvcs=false -o /muse-domain-proxy ./cmd
+
 FROM scratch AS muse-client
-ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#8b85ffb7beb4dbbd381211a3a39cc9de3d55b131:clients/python /client/
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#e6f8b839d8215a171f148d128e63e85696e76bc7:clients/python /client/
 
 FROM docker.io/library/python:3.11.10-slim
 
@@ -17,6 +24,7 @@ ENV IMAGE_MCP_SERVICE_VERSION=${SERVICE_VERSION}
 RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" . && pip check
 
 COPY src ./src
+COPY --from=muse-proxy --chmod=0555 /muse-domain-proxy /usr/local/bin/muse-domain-proxy
 COPY --from=muse-client /client/muse_*.py /opt/muse-client/
 ENV PYTHONPATH=/opt/muse-client
 RUN python3 -B -c "from muse_notice import Notice; from muse_collection import collection_session; from muse_execution import installed_creation; from muse_installation import creation_session, collect_original, private_server, text_host, image_reader, image_input_reader, image_frame_reader; from src.channel_authority import authorize; from src.tasks import TaskRecord; import muse_output, muse_studio, muse_video"
