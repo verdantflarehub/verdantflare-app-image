@@ -372,6 +372,8 @@ class MidjourneyChannel(ImageChannel):
             if response.status_code != 200:
                 raise ChannelUnavailable("invalid_channel_response")
             value = self.status(decode_receipt(response.content))
+            if rec.phase == "collecting" and value["state"] != "succeeded":
+                raise ChannelUnavailable("invalid_channel_response")
             requested = rec.request_params.get("channel_account_id")
             if (requested and (requested != value["account_id"] or value.get("account_pinned") is False)) or (
                     rec.request_params.get("account_locked") and rec.request_params.get("account_id") != value["account_id"]):

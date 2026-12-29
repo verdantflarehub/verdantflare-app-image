@@ -24,6 +24,15 @@ def valid_job_state(state, accepted):
     return state == "failed" and type(accepted) is bool
 
 
+def completed_credits(result):
+    """Read only a confirmed completion amount. A reservation is not a charge."""
+    amount = result.get("credits")
+    if (result.get("state") == "succeeded" and result.get("accepted") is True
+            and result.get("reason_code") is None and type(amount) is int and 0 <= amount < 2**31):
+        return amount
+    return None
+
+
 DEFAULT_FLOW_MODEL = "nano3"
 MODELS = (DEFAULT_FLOW_MODEL,)
 UPSCALES = ("2k", "4k")
@@ -196,6 +205,8 @@ class FlowChannel(ImageChannel):
                     or result.get("capability", "image") != "image"
                     or "accepted" not in result or not valid_job_state(result.get("state"), result["accepted"])):
                 raise ChannelUnavailable("invalid_channel_response")
+            if rec.phase == "collecting" and result["state"] != "succeeded":
+                raise ChannelUnavailable("invalid_channel_response")
             tasks.flow_call(job.task_id, cid)
             if result["state"] in ("failed","rejected"):
                 tasks.update_status(job.task_id,"failed",phase="failed",error="channel_rejected")
@@ -229,7 +240,7 @@ class FlowChannel(ImageChannel):
                 raise ValueError("image_aspect_mismatch")
             ref = self.publish(tasks,job,cid,actor,data,mime,digest)
             meta = {"engine":"google-flow","channel_call_id":cid,"content_ref":ref,"task_id":job.task_id,
-                    "width":width,"height":height,"credits":result.get("credits")}
+                    "width":width,"height":height,"credits":completed_credits(result)}
             from ..order_media import derivative
             meta.update(derivative(job.params, width, height))
             if result.get("upscale_status"):

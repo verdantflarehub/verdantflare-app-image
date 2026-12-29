@@ -209,6 +209,13 @@ class MidjourneyTests(unittest.TestCase):
                 manager.tasks.recover_hanging_tasks()
                 manager._recover_channel_unknown(manager.tasks.get(job.task_id))
                 self.assertEqual(len(self.commits), count)
+                stale = dict(schema_version=1, call_id="call_abcdef", account_id="default",
+                             accepted=None, state="queued")
+                response = httpx.Response(200, json=stale, request=httpx.Request("GET", self.channel.endpoint))
+                with patch.object(self.client, "get", return_value=response):
+                    current = manager.recover_original(job.task_id, self.actor, "b"*32)
+                    self.assertEqual(current.phase, "collection_failed")
+                    self.assertEqual(len(self.commits), count)
                 manager.recover_original(job.task_id, self.actor, "a"*32)
                 task = manager.tasks.get(job.task_id)
                 rows = manager.tasks.channel_outputs(job.task_id)

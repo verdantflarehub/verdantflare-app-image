@@ -171,6 +171,50 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(manager.tasks.get(task.task_id).status, "completed")
         self.assertEqual(self.submissions, 1)
 
+    def test_flow_completion_credit_evidence(self):
+        from src.providers.google_flow import completed_credits
+        receipt = dict(state="succeeded", accepted=True, reserved=7)
+        for value in (0, 3):
+            self.assertEqual(completed_credits(dict(receipt, credits=value)), value)
+        for value in (None, True, -1, 2**31, 0.5, "0"):
+            self.assertIsNone(completed_credits(dict(receipt, credits=value)))
+        self.assertIsNone(completed_credits(dict(receipt, credits=0, reason_code="charge_unconfirmed")))
+        self.assertIsNone(completed_credits(dict(receipt, credits=0, state="submission_unknown", accepted=None)))
+
+    def test_recovery_keeps_completed_flow_generation_and_unknown_charge(self):
+        manager = self.manager()
+        params = manager.prepare("google-flow", self.project, dict(prompt="square", action="generate"))
+        task = manager.tasks.create(self.project, "key", "google-flow", params)
+        manager.tasks.claim_task(task.task_id)
+        job = TaskJob(task.task_id, self.project, "google-flow", "generate", params)
+        self.lost = "prepare"
+        with self.assertRaises(httpx.ReadError):
+            manager._execute_channel(job)
+        manager = self.manager()
+        self.assertEqual(manager.tasks.get(self.key).phase, "collection_failed")
+        original = self.client.get
+        receipt = dict(call_id=self.call, request_id=self.key)
+
+        def lookup(url, **kwargs):
+            if "/by-idempotency/" not in url:
+                return original(url, **kwargs)
+            self.assertTrue(url.endswith("/by-idempotency/" + self.key))
+            return httpx.Response(200, json=receipt, request=httpx.Request("GET", url))
+
+        with patch.object(self.client, "get", side_effect=lookup):
+            for index, (state, accepted) in enumerate((
+                ("submission_unknown", None), ("pending", False), ("running", True), ("failed", False)
+            )):
+                receipt.update(state=state, accepted=accepted, credits=0)
+                current = manager.recover_original(self.key, self.actor, str(index) * 32)
+                self.assertEqual(current.phase, "collection_failed")
+                self.assertEqual(current.order_id, task.order_id)
+            receipt.update(state="succeeded", accepted=True, reason_code="charge_unconfirmed", credits=0)
+            current = manager.recover_original(self.key, self.actor, "a"*32)
+        self.assertEqual(current.status, "completed")
+        self.assertIsNone(manager.artifacts.get(current.artifact_id, self.project).metadata["credits"])
+        self.assertEqual((self.submissions, len(self.uploads), len(self.versions)), (1, 1, 1))
+
     def test_restart_after_lost_submission_recovers_original_call(self):
         self.recover_after("submit")
 
