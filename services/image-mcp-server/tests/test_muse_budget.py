@@ -26,9 +26,26 @@ def test_private_budget_never_sends_material_or_crosses_domains():
             operation=row["operation"], spec=dict(reference_count=1, size="1024x1024"))
         assert constructor.call_args.kwargs["headers"]["X-Caller-Id"] == "image-mcp"
         assert muse_budget.quote(result, actor, "p", args)["reason"] == "estimate_unavailable"
-        assert muse_budget.quote(result, actor, "p", args)["status"] == "unknown"
+        empty = muse_budget.quote(result, actor, "p", args)
+        assert empty["status"] == "unknown" and empty["reason"] == "budget_catalog_empty"
+        assert empty["items"] == [dict(source="muse", amount=None, unit=None)]
+        assert empty["points"] is None
         assert client.post.call_count == 5
         assert all(call.args == (muse_budget.ENDPOINT,) for call in client.post.call_args_list)
+
+        # A grant can change after list. Do not treat a refusal as an unpriced quote.
+        error = {"error": {"code": "capability_not_supported"}}
+        for status, body in [(422, error), (503, error), (422, dict(error, extra=True)),
+                             (422, {"error": {"code": "invalid_argument"}})]:
+            client.post.reset_mock()
+            client.post.side_effect = [response(catalog), muse_budget.httpx.Response(
+                status, json=body, request=muse_budget.httpx.Request("POST", muse_budget.ENDPOINT))]
+            answer = muse_budget.quote(result, actor, "p", args)
+            if status == 422 and body == error:
+                assert answer == {"error": {"code": "capability_not_supported", "field": "arguments.model"}}
+            else:
+                assert answer["reason"] == "estimate_unavailable"
+            assert client.post.call_count == 2
 
         for status, code in [(401, "authorization_required"), (403, "forbidden")]:
             denied = muse_budget.httpx.Response(status, text="private",

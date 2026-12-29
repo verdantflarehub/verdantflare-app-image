@@ -41,6 +41,11 @@ def quote(result, actor, project, args):
 
     def read(action, **fields):
         response = client.post(ENDPOINT, json=dict(action=action, operation=operation, **fields))
+        if action == "quote" and response.status_code == 422:
+            # Only the exact refusal is authoritative. A 503 can carry the same code.
+            if decode_receipt(response.content) == {"error": {"code": "capability_not_supported"}}:
+                return {"error": {"code": "capability_not_supported", "field": "arguments.model"}}
+            return {}
         if response.status_code in (401, 403):
             response.raise_for_status()
         if response.status_code != 200:
@@ -55,6 +60,8 @@ def quote(result, actor, project, args):
             rows = read("list").get("models")
             if not isinstance(rows, list):
                 return result
+            if not rows:
+                return dict(result, reason="budget_catalog_empty")
             matches = [row for row in rows if isinstance(row, dict)
                        and row.get("operation") == operation and row.get("model_id") == model]
             if len(matches) != 1 or matches[0].get("unit", False) is not None:
@@ -65,6 +72,8 @@ def quote(result, actor, project, args):
                         type(v) is type(value) and v == value for v in row[key])):
                     return result
             value = read("quote", model_id=model, count=count, spec=spec)
+            if "error" in value:
+                return value
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code in (401, 403):
             code = "authorization_required" if exc.response.status_code == 401 else "forbidden"
