@@ -1,5 +1,5 @@
 FROM scratch AS muse-client
-ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#d2a5805652644a0595dcc5afdce22d17fc233e02:clients/python /client/
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#1cdbee332d1e6cc79f5ea831e493ba2b75ce1da5:clients/python /client/
 
 FROM docker.io/library/python:3.11.10-slim
 
@@ -19,7 +19,7 @@ RUN pip install --no-cache-dir --index-url "${PYPI_INDEX_URL}" . && pip check
 COPY src ./src
 COPY --from=muse-client /client/muse_*.py /opt/muse-client/
 ENV PYTHONPATH=/opt/muse-client
-RUN python3 -B -c "from muse_installation import collect_original, private_server, text_host, image_reader, image_input_reader, image_frame_reader; from src.channel_authority import authorize; from src.tasks import TaskRecord; import muse_output, muse_studio, muse_video"
+RUN python3 -B -c "from muse_collection import collection_session; from muse_installation import collect_original, private_server, text_host, image_reader, image_input_reader, image_frame_reader; from src.channel_authority import authorize; from src.tasks import TaskRecord; import muse_output, muse_studio, muse_video"
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \

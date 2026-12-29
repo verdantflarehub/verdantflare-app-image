@@ -2744,6 +2744,21 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
 
 @contextlib.asynccontextmanager
+async def _muse_collection(app):
+    policy = getattr(mcp, "muse_collection_policy", None)
+    if policy is None:
+        yield
+        return
+    from muse_collection import collection_session
+    async with collection_session("image", policy) as dispatch:
+        app.state.muse_collect = dispatch
+        try:
+            yield
+        finally:
+            del app.state.muse_collect
+
+
+@contextlib.asynccontextmanager
 async def lifespan(app: Starlette):
     artifacts.ensure_ready()
     tasks.ensure_ready()
@@ -2769,7 +2784,7 @@ async def lifespan(app: Starlette):
         try:
             if getattr(mcp.session_manager, "_has_started", False):
                 mcp.session_manager._has_started = False
-            async with mcp.session_manager.run():
+            async with mcp.session_manager.run(), _muse_collection(app):
                 yield
         finally:
             if faceswap_recovery is not None:
