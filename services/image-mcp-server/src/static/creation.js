@@ -455,10 +455,12 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
           (input.reference || input.references ? '将上传或导入所选素材，再查询消耗。' : '') + '此步骤不会生成作品。'
         return
       }
-      if (reply?.status !== 'quoted' || !reply.project || !reply.lines?.length) throw Error('INVALID_QUOTE')
-      entry.project = reply.project
-      entry.uncertain = reply.uncertain
+      if (reply?.status !== 'quoted' || typeof reply.project !== 'string' || !reply.project.trim() ||
+          typeof reply.uncertain !== 'boolean' || !Array.isArray(reply.lines) || !reply.lines.length ||
+          reply.lines.some(line => typeof line !== 'string' || !line.trim())) throw Error('INVALID_QUOTE')
       note.textContent = reply.lines.join('\n')
+      entry.uncertain = reply.uncertain
+      entry.project = reply.project
     } catch (error) {
       if (!activeDraft()) return
       entry.retry = true
