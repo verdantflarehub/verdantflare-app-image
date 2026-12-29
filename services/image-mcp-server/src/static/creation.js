@@ -418,6 +418,7 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   $('.cr-budget button').onclick = () => { discardCost(); check() }
   function costLabel() {
     if (sending) return '正在提交…'
+    if (model?.path === 'codex') return estimate?.busy ? '正在准备…' : '生成图片'
     if (estimate?.busy) return estimate.prepare ? '正在准备…' : '正在查询…'
     if (estimate?.prepare) return '准备后询价'
     if (estimate?.retry) return '重新查询'
@@ -426,7 +427,8 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   }
   async function requestCost() {
     const input = costInput()
-    const entry = {input, key:JSON.stringify(input), busy:true, prepare:!!estimate?.prepare}
+    const exempt = input.path === 'codex'
+    const entry = {input, key:JSON.stringify(input), busy:true, prepare:exempt || !!estimate?.prepare}
     estimate = entry
     const activeDraft = () => active && estimate === entry && model && JSON.stringify(costInput()) === entry.key
     costs.hidden = false
@@ -439,6 +441,10 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
         const prepared = await call({ action:'prepareReferences', intentId, ...input })
         if (!activeDraft()) return
         if (prepared?.status !== 'prepared') throw Error('PREPARATION_FAILED')
+        if (exempt) {
+          if (!prepared.project) throw Error('PREPARATION_FAILED')
+          return {input, project:prepared.project}
+        }
         entry.prepare = false
       }
       const reply = await call({ action:'quote', intentId, ...input })
@@ -460,7 +466,8 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
       note.textContent = code === 'QUOTE_OPTION_UNAVAILABLE'
         ? '当前渠道不支持所选型号或规格。输入已保留，请调整后重新查询。'
         : /CHECK_PREVIOUS_SUBMISSION/.test(code || '')
-          ? '请先查回上次未确认的任务。' : '无法取得报价，已保留输入。请核对模型和素材后重查。'
+          ? '请先查回上次未确认的任务。' : exempt ? '准备失败，未提交。请核对创作空间和素材。'
+            : '无法取得报价，已保留输入。请核对模型和素材后重查。'
     } finally {
       if (estimate === entry) {
         entry.busy = false
@@ -1407,8 +1414,11 @@ function mountCreation(root, { call, blob, detail, preview, openVideo }) {
   $('form').onsubmit=async event=>{
     event.preventDefault()
     if (sending || submit.disabled || !active || !syncSpecs(true)) return
-    if (!estimate?.project || estimate.key !== JSON.stringify(costInput())) return requestCost()
-    const confirmed = estimate
+    let confirmed = estimate
+    if (model.path === 'codex') {
+      confirmed = await requestCost()
+      if (!confirmed || estimate?.input !== confirmed.input || !active || submit.disabled) return
+    } else if (!estimate?.project || estimate.key !== JSON.stringify(costInput())) return requestCost()
     const serial=clear()
     intent=crypto.randomUUID()
     sending=true
