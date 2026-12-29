@@ -1,5 +1,5 @@
 FROM scratch AS muse-client
-ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#7897b6e093a63c52f84cd16735d93fbd57768ed6:clients/python /client/
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#c3bd452cbd94bfeb136143557436c9ba71d55851:clients/python /client/
 
 FROM docker.io/library/python:3.11.10-slim
 

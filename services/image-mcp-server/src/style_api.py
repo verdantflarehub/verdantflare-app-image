@@ -140,7 +140,8 @@ class ImageServer(MCPServer):
             from . import muse
             if isinstance(arguments, dict) and muse.selected(arguments.get("engine"), arguments.get("model")):
                 host = getattr(self, "muse_host", None)
-                if host is not None and name in {"image.create", "image.generate"}:
+                if (host is not None and name in {"image.create", "image.generate", "image.edit"}
+                        and (name == "image.edit") == ("source_artifact_id" in arguments)):
                     import sqlite3
                     from . import server
                     from .tasks import TaskConflict
