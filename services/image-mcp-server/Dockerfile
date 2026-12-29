@@ -1,12 +1,12 @@
 FROM docker.io/library/golang:1.25-bookworm AS muse-proxy
 WORKDIR /src
-ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#e6f8b839d8215a171f148d128e63e85696e76bc7:internal/domainproxy /src/
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#b66825ba043967c4c04ea668fe5616d52e5e02d1:internal/domainproxy /src/
 ENV CGO_ENABLED=0 GOWORK=off GOPROXY=off
 RUN go mod init github.com/verdantflarehub/verdantflare-app-muse/internal/domainproxy && \
     go test ./... && go build -trimpath -buildvcs=false -o /muse-domain-proxy ./cmd
 
 FROM scratch AS muse-client
-ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#e6f8b839d8215a171f148d128e63e85696e76bc7:clients/python /client/
+ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#b66825ba043967c4c04ea668fe5616d52e5e02d1:clients/python /client/
 
 FROM docker.io/library/python:3.11.10-slim
 
