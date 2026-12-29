@@ -4,10 +4,10 @@ ADD https://github.com/mengkzhaoyun/verdantflare-app-muse.git#be3dabe61d5a2156cc
 FROM docker.io/library/python:3.11.10-slim
 
 ARG PYPI_INDEX_URL=https://pypi.org/simple
-ARG SERVICE_VERSION=v0.3.33
+ARG SERVICE_VERSION=v0.3.34
 LABEL org.opencontainers.image.source="https://github.com/verdantflarehub/verdantflare-app-image"
 LABEL org.opencontainers.image.title="VerdantFlare Image MCP Server"
-LABEL org.opencontainers.image.version="0.3.33"
+LABEL org.opencontainers.image.version="0.3.34"
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends libgl1 && rm -rf /var/lib/apt/lists/*
