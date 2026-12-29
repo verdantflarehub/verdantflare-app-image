@@ -2704,6 +2704,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
             binding = (request.headers["X-Request-Id"], request.headers["X-PhotoCraft-Version"])
         spec_context = photocraft_spec.CONTEXT.set(binding)
         try:
+            dispatch = getattr(mcp, "muse_execution_dispatch", None)
+            if dispatch is not None and valid:
+                return await dispatch(request, caller, lambda req: self._dispatch(req, call_next))
             return await self._dispatch(request, call_next)
         finally:
             photocraft_spec.CONTEXT.reset(spec_context)
@@ -2750,6 +2753,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
 
 
 def _muse_creation():
+    if os.getenv("MUSE_IMAGE_CREATION"):
+        from muse_execution import installed_creation
+        return installed_creation(mcp, "image", CALLER, expected_dashboard_tokens())
     if getattr(mcp, "muse_execution_policy", None) is None:
         if getattr(mcp, "muse_host", None) is not None:
             raise ValueError("unmanaged_muse_host")
